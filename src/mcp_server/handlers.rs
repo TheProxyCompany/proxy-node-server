@@ -600,15 +600,27 @@ pub async fn message_handler(
     )
     .await;
     if let Some(error) = response.error.as_ref() {
-        tracing::warn!(
-            method = %request_method,
-            request_id = ?request_id_for_log,
-            accepts_sse,
-            is_notification,
-            error_code = error.code,
-            error_message = %error.message,
-            "MCP request handled with error"
-        );
+        if error.code == -32601 && request_method == "server/discover" {
+            tracing::debug!(
+                method = %request_method,
+                request_id = ?request_id_for_log,
+                accepts_sse,
+                is_notification,
+                error_code = error.code,
+                error_message = %error.message,
+                "MCP capability probe unsupported"
+            );
+        } else {
+            tracing::warn!(
+                method = %request_method,
+                request_id = ?request_id_for_log,
+                accepts_sse,
+                is_notification,
+                error_code = error.code,
+                error_message = %error.message,
+                "MCP request handled with error"
+            );
+        }
     } else {
         tracing::trace!(method = %request_method, request_id = ?request_id_for_log, accepts_sse, is_notification, "MCP request handled");
     }
