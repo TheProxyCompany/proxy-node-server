@@ -269,11 +269,11 @@ async fn main() {
             // dropped off) after we drained it still counts once its last
             // observed head has been stable for the window — otherwise the
             // fastest node's exit strands everyone still watching it.
-            if let Ok(head) = peer.source.fetch_head().await {
-                if head != peer.last_head {
-                    peer.last_head = head;
-                    peer.head_changed_at = Instant::now();
-                }
+            if let Ok(head) = peer.source.fetch_head().await
+                && head != peer.last_head
+            {
+                peer.last_head = head;
+                peer.head_changed_at = Instant::now();
             }
             let stable = peer.head_changed_at.elapsed() >= settle;
             let nonempty = peer.last_head != OrderKey::MIN;
@@ -533,13 +533,13 @@ async fn run_trickle(
             }
         }
         for (payload, author) in batch.into_iter().zip(authors) {
-            if let Ok(KvOp::Put { value, .. }) = template.decode(&payload) {
-                if value.len() >= TS_BYTES {
-                    let mut ts = [0u8; TS_BYTES];
-                    ts.copy_from_slice(&value[..TS_BYTES]);
-                    let commit_ns = u128::from_be_bytes(ts);
-                    latencies.push(arrival_ns.saturating_sub(commit_ns) as f64 / 1e6);
-                }
+            if let Ok(KvOp::Put { value, .. }) = template.decode(&payload)
+                && value.len() >= TS_BYTES
+            {
+                let mut ts = [0u8; TS_BYTES];
+                ts.copy_from_slice(&value[..TS_BYTES]);
+                let commit_ns = u128::from_be_bytes(ts);
+                latencies.push(arrival_ns.saturating_sub(commit_ns) as f64 / 1e6);
             }
             *received.entry(author).or_default() += 1;
         }

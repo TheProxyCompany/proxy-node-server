@@ -453,10 +453,8 @@ impl<'a, S: Store + Send> MeshPullSocket for OpLogPullSocket<'a, S> {
                 }
                 admitted += 1;
             }
-            if appended {
-                if let Err(e) = replay(&log, &mut *store) {
-                    error = Some(format!("replay store: {e}"));
-                }
+            if appended && let Err(e) = replay(&log, &mut *store) {
+                error = Some(format!("replay store: {e}"));
             }
         }
         let cb_res = after_quantum(admitted, admitted);

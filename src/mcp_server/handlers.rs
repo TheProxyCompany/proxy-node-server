@@ -535,19 +535,17 @@ pub async fn message_handler(
         None
     };
 
-    if !is_initialize && agent_id.is_none() {
-        if let Some(session_id) = session_id.as_ref() {
-            if let Some((pid, adopted_agent_id)) =
-                state.resolver.correlate_agent_by_port(addr.port())
-            {
-                if let Ok(mut session_agent_ids) = state.session_agent_ids.lock() {
-                    session_agent_ids.insert(session_id.clone(), adopted_agent_id.clone());
-                }
-                tracing::debug!(session_id = %session_id, agent_id = %adopted_agent_id, pid, "Adopted unknown MCP session via TCP/PID correlation");
-                agent_id_from_session = true;
-                agent_id = Some(adopted_agent_id);
-            }
+    if !is_initialize
+        && agent_id.is_none()
+        && let Some(session_id) = session_id.as_ref()
+        && let Some((pid, adopted_agent_id)) = state.resolver.correlate_agent_by_port(addr.port())
+    {
+        if let Ok(mut session_agent_ids) = state.session_agent_ids.lock() {
+            session_agent_ids.insert(session_id.clone(), adopted_agent_id.clone());
         }
+        tracing::debug!(session_id = %session_id, agent_id = %adopted_agent_id, pid, "Adopted unknown MCP session via TCP/PID correlation");
+        agent_id_from_session = true;
+        agent_id = Some(adopted_agent_id);
     }
 
     let mut participant_id = if let Some(participant_id) = participant_id_from_header.clone() {
@@ -625,19 +623,17 @@ pub async fn message_handler(
     };
 
     let initialize_succeeded = is_initialize && response.error.is_none();
-    if initialize_succeeded {
-        if let Some(session_id) = response_session_id.as_ref() {
-            if let Err(response) = record_initialized_session(
-                &state,
-                session_id,
-                &response_protocol_version,
-                agent_id.as_deref(),
-            ) {
-                return response;
-            }
-            if let Some(participant_id) = participant_id_from_header.as_deref() {
-                store_session_participant(&state, session_id, participant_id).await;
-            }
+    if initialize_succeeded && let Some(session_id) = response_session_id.as_ref() {
+        if let Err(response) = record_initialized_session(
+            &state,
+            session_id,
+            &response_protocol_version,
+            agent_id.as_deref(),
+        ) {
+            return response;
+        }
+        if let Some(participant_id) = participant_id_from_header.as_deref() {
+            store_session_participant(&state, session_id, participant_id).await;
         }
     }
     if is_notification {

@@ -181,11 +181,11 @@ where
                 break;
             }
             if !log.contains(&op.id) {
-                if let Some(writer) = durability {
-                    if let Err(e) = writer.lock().expect("oplog writer poisoned").append(&op) {
-                        abort = Some(e.into());
-                        break;
-                    }
+                if let Some(writer) = durability
+                    && let Err(e) = writer.lock().expect("oplog writer poisoned").append(&op)
+                {
+                    abort = Some(e.into());
+                    break;
                 }
                 log.append(op.clone());
                 appended += 1;
@@ -193,13 +193,13 @@ where
             highest = key;
         }
     }
-    if highest != *cursor {
-        if let Some(writer) = durability {
-            writer
-                .lock()
-                .expect("oplog writer poisoned")
-                .sync_after_batch()?;
-        }
+    if highest != *cursor
+        && let Some(writer) = durability
+    {
+        writer
+            .lock()
+            .expect("oplog writer poisoned")
+            .sync_after_batch()?;
     }
     if highest != *cursor {
         let log = log.lock().expect("oplog mutex poisoned");
@@ -298,11 +298,11 @@ where
                 break;
             }
             if !log.contains(&op.id) {
-                if let Some(writer) = durability {
-                    if let Err(e) = writer.lock().expect("oplog writer poisoned").append(&op) {
-                        abort = Some(e.into());
-                        break;
-                    }
+                if let Some(writer) = durability
+                    && let Err(e) = writer.lock().expect("oplog writer poisoned").append(&op)
+                {
+                    abort = Some(e.into());
+                    break;
                 }
                 log.append(op);
                 appended += 1;

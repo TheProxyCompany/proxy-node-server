@@ -145,3 +145,14 @@ pub mod mcp_protocol;
 
 #[cfg(feature = "pull-http")]
 pub mod mcp_server;
+
+#[cfg(feature = "node-host")]
+pub mod agent_host;
+#[cfg(feature = "node-host")]
+pub mod data_root;
+#[cfg(all(feature = "node-host", unix))]
+pub mod herdr;
+#[cfg(feature = "node-host")]
+pub mod inference_gateway;
+#[cfg(feature = "node-host")]
+pub mod worksite;

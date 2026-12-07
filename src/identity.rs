@@ -168,11 +168,13 @@ pub(crate) fn encode_hex(bytes: &[u8]) -> String {
 /// Hex, either case, back to bytes; `None` for an odd length or a character
 /// that is not hex.
 pub(crate) fn decode_hex(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return None;
     }
     s.as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| Some((hex_val(pair[0])? << 4) | hex_val(pair[1])?))
         .collect()
 }

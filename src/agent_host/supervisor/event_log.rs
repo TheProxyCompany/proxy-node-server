@@ -1,0 +1,318 @@
+use super::supervise::resolve_retryable_input_id_from_outcomes;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Seek, Write};
+use std::path::Path;
+
+use serde_json::Value;
+
+use super::{HostError, HostEvent};
+
+pub(crate) struct EventLog {
+    pub(super) file: File,
+    pub(super) sequence: u64,
+    pub(super) bytes: u64,
+    pub(super) offsets: BTreeMap<u64, u64>,
+    pub(super) input_starts: HashMap<String, u64>,
+    pub(super) input_outcomes: HashMap<String, String>,
+    pub(super) settled_inputs: HashSet<String>,
+    pub(super) completed_dispatches: HashSet<String>,
+    pub(super) recent: std::collections::VecDeque<HostEvent>,
+    pub(super) deadline_at: Option<u64>,
+    pub(super) deadline_configured: bool,
+    pub(super) deadline_expired: bool,
+    pub(super) stop_reason: Option<String>,
+    pub(super) cleanup_confirmed: Option<bool>,
+    pub(super) work_stopped: bool,
+    pub(super) resource_stopped: bool,
+    pub(super) work_outcome: Option<String>,
+    pub(super) retired: bool,
+    pub(super) admitted: bool,
+    pub(super) registered: bool,
+    pub(super) creator_id: Option<String>,
+}
+
+impl EventLog {
+    pub(super) fn append(
+        &mut self,
+        agent_id: &str,
+        event: &Value,
+        durable: bool,
+    ) -> Result<HostEvent, HostError> {
+        let record = HostEvent {
+            sequence: self.sequence + 1,
+            agent_id: agent_id.into(),
+            event: event.clone(),
+        };
+        let bytes = serde_json::to_vec(&record)?;
+        self.file.write_all(&bytes)?;
+        self.file.write_all(b"\n")?;
+        if durable {
+            self.file.sync_data()?;
+        }
+        self.index(&record, self.bytes);
+        self.bytes += bytes.len() as u64 + 1;
+        self.sequence = record.sequence;
+        if self.recent.len() >= 512 {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(record.clone());
+        Ok(record)
+    }
+
+    pub(super) fn deadline_passed(&self) -> bool {
+        self.deadline_at.is_some_and(|at| {
+            at <= std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64
+        })
+    }
+
+    pub(super) fn resolve_retryable_input_id(
+        &self,
+        base_input_id: &str,
+    ) -> Result<String, HostError> {
+        resolve_retryable_input_id_from_outcomes(
+            &self.input_starts,
+            &self.input_outcomes,
+            &self.completed_dispatches,
+            base_input_id,
+            false,
+            |_| Ok(false),
+        )
+    }
+
+    pub(super) fn resolve_spent_input_id(
+        &self,
+        base_input_id: &str,
+        state_dir: &Path,
+    ) -> Result<String, HostError> {
+        resolve_retryable_input_id_from_outcomes(
+            &self.input_starts,
+            &self.input_outcomes,
+            &self.completed_dispatches,
+            base_input_id,
+            true,
+            |candidate| {
+                Ok(!matches!(
+                    super::input_state::harness_input_state(state_dir, candidate)?,
+                    super::input_state::SeatInputState::Unseen
+                ))
+            },
+        )
+    }
+
+    fn index(&mut self, record: &HostEvent, offset: u64) {
+        if (record.sequence - 1).is_multiple_of(128) {
+            self.offsets.insert(record.sequence, offset);
+        }
+        let event = &record.event;
+        if event["type"] == "accepted" && event["durable"] == true {
+            self.admitted = true;
+        }
+        if event["type"] == "host_instance_registered" {
+            self.registered = true;
+            self.creator_id = event["creator_id"].as_str().map(str::to_owned);
+        }
+        if event["type"] == "host_retired" {
+            self.retired = true;
+        } else if event["type"] == "host_deadline" {
+            self.deadline_configured = true;
+            self.deadline_at = event["deadline_at"].as_u64();
+        } else if event["type"] == "host_deadline_expired" {
+            self.deadline_expired = true;
+            self.work_stopped = true;
+            self.cleanup_confirmed = event["cleanup_confirmed"].as_bool();
+            self.stop_reason = Some(
+                if self.cleanup_confirmed == Some(true) {
+                    "timed_out"
+                } else {
+                    "unknown"
+                }
+                .into(),
+            );
+        } else if event["type"] == "host_cancelled" {
+            self.work_stopped = true;
+            if event["resource_stopped"] == true {
+                self.resource_stopped = true;
+                self.work_outcome = Some("unknown".into());
+                if self.creator_id.is_none() {
+                    self.creator_id = event["creator_id"].as_str().map(str::to_owned);
+                }
+            }
+            self.cleanup_confirmed = event["cleanup_confirmed"].as_bool();
+            self.stop_reason = Some(
+                if self.cleanup_confirmed == Some(true) {
+                    "cancelled"
+                } else {
+                    "unknown"
+                }
+                .into(),
+            );
+        } else if event["type"] == "host_worker_completed" && event["cleanup_confirmed"] == true {
+            self.cleanup_confirmed = Some(true);
+            self.work_stopped = true;
+            self.stop_reason = Some("completed".into());
+        } else if event["type"] == "host_error" && event["work_stopped"] == true {
+            self.work_stopped = true;
+            self.stop_reason = Some("unknown".into());
+        } else if event["type"] == "host_resumed" {
+            self.stop_reason = None;
+            self.cleanup_confirmed = None;
+            self.work_stopped = false;
+            self.resource_stopped = false;
+            self.work_outcome = None;
+        }
+        if event["type"] == "host_dispatch_completed" {
+            if let Some(input) = event.get("input_id").and_then(Value::as_str) {
+                self.completed_dispatches.insert(input.into());
+            }
+            return;
+        }
+        let input = event
+            .get("event_id")
+            .or_else(|| event.get("input_id"))
+            .or_else(|| {
+                matches!(event["type"].as_str(), Some("accepted" | "agent_settled"))
+                    .then(|| &event["id"])
+            });
+        if let Some(input) = input.and_then(Value::as_str) {
+            self.input_starts
+                .entry(input.into())
+                .or_insert(record.sequence - 1);
+            if event["type"] == "agent_settled"
+                && matches!(
+                    event.get("status").and_then(Value::as_str),
+                    Some("done" | "ok")
+                )
+            {
+                self.settled_inputs.insert(input.into());
+            }
+            if matches!(
+                event["type"].as_str(),
+                Some("input_result" | "agent_settled")
+            ) && let Some(status) = event.get("status").and_then(Value::as_str)
+            {
+                self.input_outcomes.insert(input.into(), status.into());
+            }
+        }
+    }
+}
+
+pub(super) fn open_log(path: &Path, id: &str) -> Result<EventLog, HostError> {
+    let mut options = OpenOptions::new();
+    options.create(true).read(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match read_log(options.open(path)?, id, true) {
+        Ok(log) => Ok(log),
+        Err(HostError::Invalid(ref msg)) if msg == "host event log sequence is corrupt" => {
+            repair_log_sequences(path, id)?;
+            read_log(options.open(path)?, id, true)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn repair_log_sequences(path: &Path, id: &str) -> Result<(), HostError> {
+    let raw = std::fs::read_to_string(path)?;
+    let mut repaired = Vec::new();
+    let mut seq = 0u64;
+    let mut creator_id: Option<String> = None;
+    for line in raw.lines() {
+        let Ok(mut event) = serde_json::from_str::<HostEvent>(line) else {
+            continue;
+        };
+        if event.agent_id != id {
+            continue;
+        }
+        if event.event["type"] == "host_instance_registered" {
+            let line_creator = event.event["creator_id"].as_str().map(str::to_owned);
+            if creator_id.is_some() && line_creator != creator_id {
+                continue;
+            }
+            creator_id = line_creator;
+        }
+        seq += 1;
+        event.sequence = seq;
+        let mut encoded = serde_json::to_vec(&event)?;
+        encoded.push(b'\n');
+        repaired.extend_from_slice(&encoded);
+    }
+    let tmp = path.with_extension("jsonl.repair");
+    std::fs::write(&tmp, &repaired)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+pub(super) fn read_log(
+    file: File,
+    id: &str,
+    repair_incomplete_tail: bool,
+) -> Result<EventLog, HostError> {
+    let mut reader = BufReader::new(file.try_clone()?);
+    let mut line = String::new();
+    let mut log = EventLog {
+        file,
+        sequence: 0,
+        bytes: 0,
+        offsets: BTreeMap::new(),
+        input_starts: HashMap::new(),
+        input_outcomes: HashMap::new(),
+        settled_inputs: HashSet::new(),
+        completed_dispatches: HashSet::new(),
+        recent: std::collections::VecDeque::with_capacity(512),
+        deadline_at: None,
+        deadline_configured: false,
+        deadline_expired: false,
+        stop_reason: None,
+        cleanup_confirmed: None,
+        work_stopped: false,
+        resource_stopped: false,
+        work_outcome: None,
+        retired: false,
+        admitted: false,
+        registered: false,
+        creator_id: None,
+    };
+    let mut valid_end = 0;
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        if !line.ends_with('\n') {
+            if repair_incomplete_tail {
+                log.file.set_len(valid_end)?;
+            }
+            break;
+        }
+        let event: HostEvent = serde_json::from_str(&line)?;
+        if event.sequence != log.sequence + 1 || event.agent_id != id {
+            return Err(HostError::Invalid(
+                "host event log sequence is corrupt".into(),
+            ));
+        }
+        if event.event["type"] == "host_instance_registered"
+            && log.registered
+            && event.event["creator_id"].as_str() != log.creator_id.as_deref()
+        {
+            return Err(HostError::Invalid(
+                "recorded instance creator changed".into(),
+            ));
+        }
+        if log.recent.len() >= 512 {
+            log.recent.pop_front();
+        }
+        log.recent.push_back(event.clone());
+        log.index(&event, valid_end);
+        log.sequence = event.sequence;
+        valid_end = reader.stream_position()?;
+    }
+    log.bytes = valid_end;
+    Ok(log)
+}

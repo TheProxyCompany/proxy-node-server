@@ -12,6 +12,7 @@ use proxy_node_server::{DeviceIdentity, ENVELOPE_VERSION};
 const KEY_FILE: &str = "device.key";
 #[cfg(feature = "pull-http")]
 const OPLOG_FILE: &str = "oplog.bin";
+#[cfg(not(feature = "node-host"))]
 const DEFAULT_DATA_DIR: &str = "./pns-data";
 
 #[derive(Parser)]
@@ -171,9 +172,19 @@ fn identity_show(data_dir: PathBuf, json: bool) -> Result<(), String> {
 }
 
 fn resolve_data_dir(explicit: Option<PathBuf>) -> PathBuf {
-    explicit
-        .or_else(|| std::env::var_os("PNS_DATA_DIR").map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_DATA_DIR))
+    if let Some(dir) = explicit.or_else(|| std::env::var_os("PNS_DATA_DIR").map(PathBuf::from)) {
+        return dir;
+    }
+    #[cfg(feature = "node-host")]
+    {
+        let root = proxy_node_server::data_root::default_data_root();
+        let _ = proxy_node_server::data_root::ensure_directory_structure(&root);
+        root
+    }
+    #[cfg(not(feature = "node-host"))]
+    {
+        PathBuf::from(DEFAULT_DATA_DIR)
+    }
 }
 
 fn read_scalar(path: &Path) -> Result<[u8; 32], String> {
@@ -423,6 +434,38 @@ mod serve {
         } else {
             relay_router(state)
         };
+        #[cfg(feature = "node-host")]
+        let app = {
+            let _ = proxy_node_server::data_root::ensure_directory_structure(&data_dir);
+            let agent_host =
+                proxy_node_server::agent_host::AgentHost::open(data_dir.join("agents"))
+                    .map_err(|e| format!("open agent host: {e}"))?;
+            let is_loopback = listen.ip().is_loopback();
+            let bearer = std::env::var("PNS_AGENT_TOKEN").ok();
+            let authority = std::sync::Arc::new(
+                move |headers: &axum::http::HeaderMap,
+                      _agent_id: &str,
+                      _op: proxy_node_server::agent_host::http::HostOperation| {
+                    if let Some(expected) = bearer.as_deref() {
+                        let ok = headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|v| v.strip_prefix("Bearer "))
+                            .is_some_and(|tok| tok == expected);
+                        if ok {
+                            return Ok(());
+                        }
+                    } else if is_loopback {
+                        return Ok(());
+                    }
+                    Err(proxy_node_server::agent_host::HostError::Forbidden)
+                },
+            );
+            app.nest(
+                "/agents",
+                proxy_node_server::agent_host::http::router(agent_host, authority),
+            )
+        };
         let listener = tokio::net::TcpListener::bind(listen)
             .await
             .map_err(|e| format!("bind {listen}: {e}"))?;
@@ -466,20 +509,20 @@ mod serve {
                             .map_err(|e| format!("register relay caller {peer_id}: {e}"))?;
                         newly_added
                     };
-                    if newly_added_relay_caller {
-                        if let Err(e) = save_relay_caller_keys(
+                    if newly_added_relay_caller
+                        && let Err(e) = save_relay_caller_keys(
                             &data_dir,
                             &relay_callers.lock().expect("relay callers poisoned"),
-                        ) {
-                            relay_callers
-                                .lock()
-                                .expect("relay callers poisoned")
-                                .remove(&peer_id);
-                            eprintln!(
-                                "persist direct relay caller: {e}; skipping peer {base} this run"
-                            );
-                            continue;
-                        }
+                        )
+                    {
+                        relay_callers
+                            .lock()
+                            .expect("relay callers poisoned")
+                            .remove(&peer_id);
+                        eprintln!(
+                            "persist direct relay caller: {e}; skipping peer {base} this run"
+                        );
+                        continue;
                     }
                     // Gossip: adopt every device this peer vouches for so ops it
                     // relays from third parties verify. Same durability rule —
@@ -570,12 +613,11 @@ mod serve {
                             Some(&writer),
                         )
                         .await;
-                        if link.legacy_cursor != before {
-                            if let Err(e) =
+                        if link.legacy_cursor != before
+                            && let Err(e) =
                                 save_cursor(&data_dir, &link.peer_id, link.legacy_cursor)
-                            {
-                                eprintln!("save cursor {}: {e}", link.peer_id);
-                            }
+                        {
+                            eprintln!("save cursor {}: {e}", link.peer_id);
                         }
                         let applied = match &result {
                             Ok(n) if *n > 0 => {
@@ -610,12 +652,11 @@ mod serve {
                             Some(&writer),
                         )
                         .await;
-                        if link.relay_cursor != before {
-                            if let Err(e) =
+                        if link.relay_cursor != before
+                            && let Err(e) =
                                 save_relay_cursor(&data_dir, &link.peer_id, link.relay_cursor)
-                            {
-                                eprintln!("save relay cursor {}: {e}", link.peer_id);
-                            }
+                        {
+                            eprintln!("save relay cursor {}: {e}", link.peer_id);
                         }
                         let keep_draining = match &result {
                             Ok(outcome) => {
@@ -625,12 +666,11 @@ mod serve {
                                         outcome.received, link.peer_id
                                     );
                                 }
-                                if outcome.appended > 0 {
-                                    if let Some(head) =
+                                if outcome.appended > 0
+                                    && let Some(head) =
                                         log.lock().expect("oplog mutex poisoned").head()
-                                    {
-                                        head_pub.publish(head);
-                                    }
+                                {
+                                    head_pub.publish(head);
                                 }
                                 outcome.received > 0 || outcome.reset
                             }

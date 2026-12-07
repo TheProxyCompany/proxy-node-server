@@ -1,0 +1,364 @@
+use std::io::{BufReader, Seek, SeekFrom};
+use std::time::Duration;
+
+use super::ops_control::prune_closed_waiters;
+use super::*;
+
+impl AgentHost {
+    pub async fn submit(&self, id: &str, input: AgentInput) -> Result<Value, HostError> {
+        if input.id.is_empty()
+            || input.id.len() > 256
+            || !matches!(input.kind.as_str(), "prompt" | "event" | "observation")
+            || input.message.len() > 4 * 1024 * 1024
+        {
+            return Err(HostError::Invalid(
+                "stable input id, prompt/event/observation type and bounded message are required"
+                    .into(),
+            ));
+        }
+        let agent = self.agent(id)?;
+        self.ensure_started(id).await?;
+        let submission = agent.submission.lock().await;
+        if agent.log.lock().unwrap().stop_reason.as_deref() == Some("completed") {
+            return Err(HostError::Stopped);
+        }
+        let (sender, response) = oneshot::channel();
+        agent
+            .acknowledgements
+            .lock()
+            .unwrap()
+            .entry(input.id.clone())
+            .or_default()
+            .push(sender);
+        let newly_pending = agent.inputs.lock().unwrap().insert(input.id.clone());
+        if newly_pending {
+            agent
+                .input_conversations
+                .lock()
+                .unwrap()
+                .push((input.id.clone(), input.conversation_id.clone()));
+        }
+        let mut wire = serde_json::to_value(&input)?;
+        {
+            let spec = agent.spec.lock().unwrap();
+            wire["agent_id"] = spec
+                .seat_config
+                .get("agent_id")
+                .and_then(Value::as_str)
+                .unwrap_or(&spec.id)
+                .into();
+        }
+        if let Err(error) = agent.write(&wire).await {
+            drop(response);
+            prune_closed_waiters(&agent, &input.id);
+            if newly_pending && matches!(error, HostError::Stopped) {
+                agent.inputs.lock().unwrap().remove(&input.id);
+                agent
+                    .input_conversations
+                    .lock()
+                    .unwrap()
+                    .retain(|(id, _)| id != &input.id);
+            } else if matches!(error, HostError::Stopped) {
+                return Err(HostError::AcceptanceUnknown);
+            }
+            return Err(error);
+        }
+        drop(submission);
+        let result = match tokio::time::timeout(Duration::from_secs(30), response).await {
+            Ok(Ok(Ok(ack))) => Ok(ack),
+            Ok(Ok(Err(error))) => Err(HostError::Rejected(error)),
+            _ => Err(HostError::AcceptanceUnknown),
+        };
+        prune_closed_waiters(&agent, &input.id);
+        result
+    }
+
+    pub fn recorded_status(&self, id: &str) -> Result<Option<Value>, HostError> {
+        if !valid_id(id) {
+            return Err(HostError::Invalid("valid agent id is required".into()));
+        }
+        let file = match File::open(self.root.join(id).join("events.jsonl")) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let log = read_log(file, id, false)?;
+        let expired = log.deadline_expired || log.deadline_passed();
+        Ok(Some(
+            json!({"agent_id":id,"creator_id":log.creator_id,"registered":log.registered,"admitted":log.admitted,"retired":log.retired,
+            "deadline_at":log.deadline_at,"deadline_expired":expired,
+            "runtime":{"status":log.stop_reason.as_deref().unwrap_or(if expired {"unknown"} else {"stopped"}),
+                "cleanup_confirmed":log.cleanup_confirmed,"work_stopped":log.work_stopped,
+                "resource_stopped":log.resource_stopped,"work_outcome":log.work_outcome}}),
+        ))
+    }
+
+    pub async fn status(&self, id: &str) -> Result<Value, HostError> {
+        let agent = self.agent(id)?;
+        let process = agent.process.lock().await;
+        let pid = agent.pid.load(Ordering::SeqCst);
+        let readiness = agent.readiness.lock().unwrap().clone();
+        let workspace = {
+            let spec = agent.spec.lock().unwrap();
+            json!({"root": spec.workspace.clone()})
+        };
+        let retired = agent.retired.load(Ordering::SeqCst);
+        let hosted = !retired && process.stop.is_some();
+        let available =
+            pid != 0 && hosted && readiness.as_ref().is_some_and(RuntimeReadiness::verified);
+        let (runtime, sequence) = {
+            let log = agent.log.lock().unwrap();
+            let mut runtime = agent.state.lock().unwrap().clone();
+            let tracked = agent.input_conversations.lock().unwrap();
+            if runtime.get("input_id").is_none_or(Value::is_null)
+                && let Some((head_id, _)) = tracked.first()
+            {
+                runtime["input_id"] = json!(head_id);
+            }
+            if let Some(active_id) = runtime.get("input_id").and_then(Value::as_str)
+                && let Some((_, Some(conv_id))) = tracked.iter().find(|(id, _)| id == active_id)
+            {
+                runtime["conversation_id"] = json!(conv_id);
+            }
+            runtime["work_stopped"] = json!(log.work_stopped);
+            (runtime, log.sequence)
+        };
+        Ok(
+            json!({"agent_id":id,"pid":if pid==0 {None} else {Some(pid)},"hosted":hosted,"retired":retired,"creator_id":agent.creator,"address":format!("/client/agents/{id}"),
+            "available":available,"readiness":readiness,"handoff":Value::Null,"workspace":workspace,
+            "runtime":runtime,"sequence":sequence,
+            "descriptor":self.descriptor(id)?}),
+        )
+    }
+
+    pub fn subscribe(&self, id: &str, after_sequence: u64) -> Result<EventSubscription, HostError> {
+        let agent = self.agent(id)?;
+        let updates = agent.updates.subscribe();
+        let log = agent.log.lock().unwrap();
+        if after_sequence > log.sequence {
+            return Err(HostError::Invalid(
+                "event cursor is ahead of this agent".into(),
+            ));
+        }
+        let mut reader = BufReader::new(File::open(&agent.log_path)?);
+        if after_sequence == log.sequence {
+            reader.seek(SeekFrom::End(0))?;
+        } else if let Some((_, offset)) = log.offsets.range(..=after_sequence + 1).next_back() {
+            reader.seek(SeekFrom::Start(*offset))?;
+        }
+        drop(log);
+        Ok(EventSubscription {
+            agent,
+            updates,
+            reader,
+            after_sequence,
+        })
+    }
+
+    pub fn input_cursor(&self, id: &str, input_id: &str) -> Result<u64, HostError> {
+        if input_id.is_empty() || input_id.len() > 256 {
+            return Err(HostError::Invalid("bounded input id is required".into()));
+        }
+        let agent = self.agent(id)?;
+        let log = agent.log.lock().unwrap();
+        Ok(log
+            .input_starts
+            .get(input_id)
+            .copied()
+            .unwrap_or(log.sequence))
+    }
+
+    pub fn resolve_retryable_input_id(
+        &self,
+        id: &str,
+        base_input_id: &str,
+    ) -> Result<String, HostError> {
+        self.agent(id)?
+            .log
+            .lock()
+            .unwrap()
+            .resolve_retryable_input_id(base_input_id)
+    }
+
+    pub fn resolve_spent_input_id(
+        &self,
+        id: &str,
+        base_input_id: &str,
+    ) -> Result<String, HostError> {
+        let agent = self.agent(id)?;
+        let state_dir = agent.spec.lock().unwrap().state_dir.clone();
+
+        agent
+            .log
+            .lock()
+            .unwrap()
+            .resolve_spent_input_id(base_input_id, &state_dir)
+    }
+
+    pub fn has_recorded_input_start(&self, id: &str, input_id: &str) -> Result<bool, HostError> {
+        let agent = self.agent(id)?;
+        let recorded = agent
+            .log
+            .lock()
+            .unwrap()
+            .input_starts
+            .contains_key(input_id);
+        Ok(recorded)
+    }
+
+    pub fn has_recorded_input_settlement(
+        &self,
+        id: &str,
+        input_id: &str,
+    ) -> Result<bool, HostError> {
+        let agent = self.agent(id)?;
+        let settled = agent.log.lock().unwrap().settled_inputs.contains(input_id);
+        Ok(settled)
+    }
+
+    pub fn has_completed_dispatch(&self, id: &str, input_id: &str) -> Result<bool, HostError> {
+        let agent = self.agent(id)?;
+        let completed = agent
+            .log
+            .lock()
+            .unwrap()
+            .completed_dispatches
+            .contains(input_id);
+        Ok(completed)
+    }
+
+    pub fn mark_dispatch_completed(&self, id: &str, input_id: &str) -> Result<(), HostError> {
+        if input_id.is_empty() || input_id.len() > 256 {
+            return Err(HostError::Invalid("bounded input id is required".into()));
+        }
+        let agent = self.agent(id)?;
+        publish(
+            &agent,
+            json!({
+                "type": "host_dispatch_completed",
+                "input_id": input_id,
+            }),
+        )
+    }
+
+    pub async fn abort(&self, id: &str) -> Result<(), HostError> {
+        self.abort_with_input(id, None).await
+    }
+
+    pub async fn abort_input(&self, id: &str, input_id: &str) -> Result<(), HostError> {
+        if input_id.is_empty() || input_id.len() > 256 {
+            return Err(HostError::Invalid("bounded input id is required".into()));
+        }
+        self.abort_with_input(id, Some(input_id)).await
+    }
+
+    pub(super) async fn abort_with_input(
+        &self,
+        id: &str,
+        input_id: Option<&str>,
+    ) -> Result<(), HostError> {
+        let agent = self.agent(id)?;
+        agent.check_active()?;
+        let mut pipe = agent.stdin.lock().await;
+        let pipe = pipe.as_mut().ok_or(HostError::Stopped)?;
+        let mut command = json!({"type":"abort"});
+        if let Some(input_id) = input_id {
+            command["input_id"] = input_id.into();
+        }
+        pipe.write_all(format!("{command}\n").as_bytes()).await?;
+        pipe.flush().await?;
+        Ok(())
+    }
+
+    pub async fn stop(&self, id: &str) -> Result<(), HostError> {
+        let stopped_habits = self.stop_spawned_habits(id, false).await;
+        let agent = match self.agent(id) {
+            Ok(agent) => agent,
+            Err(HostError::NotFound(_)) if stopped_habits > 0 => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        let mut process = agent.process.lock().await;
+        Self::stop_locked(&agent, &mut process, ShutdownMode::PreserveShell).await
+    }
+
+    pub async fn cancel_instance(&self, id: &str) -> Result<(), HostError> {
+        let agent = self.agent(id)?;
+        let mut process = agent.process.lock().await;
+        if process.stop.is_none() {
+            agent
+                .shutdown_confirmed
+                .store(ShutdownMode::CancelInstance as u8, Ordering::SeqCst);
+        }
+        Self::stop_locked(&agent, &mut process, ShutdownMode::CancelInstance).await
+    }
+
+    pub(super) async fn stop_locked(
+        agent: &Arc<Agent>,
+        process: &mut ProcessState,
+        mode: ShutdownMode,
+    ) -> Result<(), HostError> {
+        let running = process.stop.is_some() && agent.pid.load(Ordering::SeqCst) != 0;
+        agent.generation.fetch_add(1, Ordering::SeqCst);
+        if let Some(stop) = process.stop.take() {
+            let _ = stop.send(Some(mode));
+        }
+        if let Some(finished) = process.finished.take() {
+            let _ = finished.await;
+        }
+        agent.pid.store(0, Ordering::SeqCst);
+        *agent.stdin.lock().await = None;
+        *agent.readiness.lock().unwrap() = None;
+        {
+            let log = agent.log.lock().unwrap();
+            *agent.state.lock().unwrap() = json!({"status":log.stop_reason.as_deref().unwrap_or("stopped"),
+                "cleanup_confirmed":log.cleanup_confirmed,"work_stopped":log.work_stopped,
+                "resource_stopped":log.resource_stopped,"work_outcome":log.work_outcome,
+                "pending":agent.inputs.lock().unwrap().len()});
+        }
+        if (running || mode == ShutdownMode::CancelInstance)
+            && !mode.confirmed(agent.shutdown_confirmed.load(Ordering::SeqCst))
+        {
+            return Err(HostError::Rejected(
+                "runtime stopped without confirming shell cleanup; work outcome is unknown".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub async fn retire(&self, id: &str) -> Result<(), HostError> {
+        if !valid_id(id) {
+            return Err(HostError::Invalid("valid agent id is required".into()));
+        }
+        self.stop_spawned_habits(id, true).await;
+        self.retired_ids.lock().unwrap().insert(id.into());
+        let agent = self.agents.lock().unwrap().get(id).cloned();
+        if let Some(agent) = agent {
+            let mut process = agent.process.lock().await;
+            agent.retired.store(true, Ordering::SeqCst);
+            Self::stop_locked(&agent, &mut process, ShutdownMode::PreserveShell).await?;
+            publish(&agent, json!({"type":"host_retired"}))?;
+        }
+        Ok(())
+    }
+
+    pub async fn shutdown(&self) {
+        self.closing.store(true, Ordering::SeqCst);
+        let agents: Vec<_> = self.agents.lock().unwrap().values().cloned().collect();
+        futures_util::future::join_all(agents.into_iter().map(|agent| async move {
+            let is_spawned_task = agent.creator.is_some();
+            let mode = if is_spawned_task {
+                ShutdownMode::CancelInstance
+            } else {
+                ShutdownMode::PreserveShell
+            };
+            let mut process = agent.process.lock().await;
+            if let Some(stop) = process.stop.take() {
+                let _ = stop.send(Some(mode));
+            }
+            if let Some(finished) = process.finished.take() {
+                let _ = finished.await;
+            }
+        }))
+        .await;
+    }
+}
