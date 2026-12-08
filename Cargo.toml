@@ -16,7 +16,7 @@ required-features = ["daemon"]
 
 [features]
 default = []
-daemon = ["dep:clap"]
+daemon = ["dep:clap", "dep:hex"]
 pull-http = ["daemon", "dep:axum", "dep:tokio", "dep:reqwest", "dep:futures-util", "dep:tar", "dep:async-trait", "dep:tracing"]
 # Provider-agnostic discovery/transport seams. Lean by construction: the traits
 # and PeerInfo pull in no new deps, only the HTTP transport they build on.
@@ -30,7 +30,7 @@ discovery-tailscale = ["discovery", "dep:futures-util", "tokio?/process"]
 harness = ["pull-http", "dep:clap"]
 sqlite = ["dep:rusqlite", "dep:chrono"]
 node-host = ["pull-http", "sqlite", "dep:async-stream", "dep:bytes", "dep:chrono-tz", "dep:dirs",
-    "dep:futures", "dep:hex", "dep:html2text", "dep:iana-time-zone", "dep:notify", "dep:once_cell", "dep:parking_lot",
+    "dep:futures", "dep:html2text", "dep:iana-time-zone", "dep:notify", "dep:once_cell", "dep:parking_lot",
     "dep:regex", "dep:serde_yaml", "dep:tokio-tungstenite",
     "dep:toml", "dep:tower", "dep:tower-http", "dep:unsafe-libyaml", "dep:urlencoding",
     "dep:core-foundation", "dep:security-framework", "dep:uuid", "dep:worktrunk"]
