@@ -1,29 +1,25 @@
 //! Mesh Codex subscription peer ranking, signed raw-SSE relay, and owning-peer forwarding.
-
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use futures_util::{Stream, StreamExt};
 use reqwest::Client;
 use reqwest::header::{HeaderName, HeaderValue};
-use serde_json::Value;
-use tokio::sync::Mutex as AsyncMutex;
 
 use crate::identity::DeviceIdentity;
 use crate::net::gate::sign_device_request;
-use crate::roster::{CODEX_SUBSCRIPTION_FEATURE, CandidatePeer, decode_sec1};
+use crate::roster::{CODEX_SUBSCRIPTION_FEATURE, CandidatePeer, RECENT_PULL_GRACE, decode_sec1};
 use sha2::{Digest, Sha256};
 
 pub const DEFAULT_CHATGPT_CODEX_RESPONSES_URL: &str =
     "https://chatgpt.com/backend-api/codex/responses";
 pub const DEFAULT_PEER_COOLDOWN: Duration = Duration::from_secs(60);
-const TOKEN_REFRESH_SKEW_SECS: i64 = 60;
+pub const CODEX_HEADER_TIMEOUT: Duration = Duration::from_secs(15);
+pub const CODEX_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
 fn is_forwarded_codex_header(name: &str) -> bool {
     matches!(
@@ -75,9 +71,14 @@ impl CodexRawStream {
             .and_then(|v| v.to_str().ok())
             .map(str::to_string)
             .unwrap_or_else(|| "text/event-stream".to_string());
-        let stream = response
-            .bytes_stream()
-            .map(|item| item.map(|b| b.to_vec()).map_err(|e| e.to_string()));
+        let stream = futures_util::stream::unfold(response.bytes_stream(), |mut st| async move {
+            match tokio::time::timeout(CODEX_STREAM_IDLE_TIMEOUT, st.next()).await {
+                Ok(Some(Ok(b))) => Some((Ok(b.to_vec()), st)),
+                Ok(Some(Err(e))) => Some((Err(e.to_string()), st)),
+                Ok(None) => None,
+                Err(_) => Some((Err("codex upstream stream idle timeout".to_string()), st)),
+            }
+        });
         Self {
             status,
             content_type,
@@ -105,6 +106,7 @@ impl Default for CodexPeerHealth {
         Self::new(DEFAULT_PEER_COOLDOWN)
     }
 }
+
 impl CodexPeerHealth {
     pub fn new(cooldown: Duration) -> Self {
         Self {
@@ -142,15 +144,18 @@ pub fn rank_codex_peers(
     trusted_mesh_ids: &HashSet<String>,
     health: Option<&CodexPeerHealth>,
 ) -> Vec<RankedCodexPeer> {
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
     let mut ranked: Vec<(u8, u8, String, RankedCodexPeer)> = Vec::new();
     for candidate in candidates {
-        if candidate.is_self || !candidate.account_authenticated {
-            continue;
-        }
-        if !candidate
-            .features
-            .iter()
-            .any(|feature| feature == CODEX_SUBSCRIPTION_FEATURE)
+        if candidate.is_self
+            || !candidate.account_authenticated
+            || !candidate
+                .features
+                .iter()
+                .any(|f| f == CODEX_SUBSCRIPTION_FEATURE)
         {
             continue;
         }
@@ -169,6 +174,9 @@ pub fn rank_codex_peers(
             continue;
         }
         let always_on_ready = candidate.always_on == Some(true) && candidate.always_on_ready;
+        if !always_on_ready && !seen_within_grace(candidate.last_seen_at.as_deref(), now_unix) {
+            continue;
+        }
         let tier = if always_on_ready {
             0
         } else if candidate.always_on == Some(true) {
@@ -176,11 +184,10 @@ pub fn rank_codex_peers(
         } else {
             2
         };
-        let seen_key = candidate.last_seen_at.clone().unwrap_or_default();
         ranked.push((
             tier,
             u8::from(candidate.last_seen_at.is_none()),
-            seen_key,
+            candidate.last_seen_at.clone().unwrap_or_default(),
             RankedCodexPeer {
                 registry_device_id: candidate.device_id.clone(),
                 mesh_device_id: mesh_id,
@@ -235,7 +242,6 @@ pub async fn relay_codex_responses(
         &timestamp,
         raw_body,
     );
-
     let mut req = shared_http_client()
         .post(&url)
         .header("x-proxy-device-id", target.local_registry_id)
@@ -246,173 +252,30 @@ pub async fn relay_codex_responses(
     if let Some(bearer) = target
         .tunnel_bearer_token
         .map(str::trim)
-        .filter(|value| !value.is_empty())
+        .filter(|v| !v.is_empty())
     {
         req = req.header("authorization", format!("Bearer {bearer}"));
     }
     req = apply_codex_headers(req, inbound_headers);
-    let resp =
-        req.body(raw_body.to_vec()).send().await.map_err(|error| {
-            format!("mesh codex relay to {}: {error}", target.target_registry_id)
-        })?;
+    let resp = tokio::time::timeout(CODEX_HEADER_TIMEOUT, req.body(raw_body.to_vec()).send())
+        .await
+        .map_err(|_| {
+            format!(
+                "mesh codex relay to {}: header timeout",
+                target.target_registry_id
+            )
+        })?
+        .map_err(|e| format!("mesh codex relay to {}: {e}", target.target_registry_id))?;
     Ok(CodexRawStream::from_reqwest(resp))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CodexOAuthToken {
-    pub access_token: String,
-    pub account_id: Option<String>,
-    pub expires_at_unix: Option<i64>,
-    pub has_refresh_token: bool,
-}
-
-impl CodexOAuthToken {
-    pub fn is_expired_with_skew(&self, skew_secs: i64) -> bool {
-        let Some(exp) = self.expires_at_unix else {
-            return false;
-        };
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        exp <= now + skew_secs
-    }
-
-    pub fn is_live(&self) -> bool {
-        !self.access_token.trim().is_empty()
-            && (!self.is_expired_with_skew(0) || self.has_refresh_token)
-    }
-}
-
-pub fn resolve_codex_home(explicit: Option<&Path>) -> Option<PathBuf> {
-    if let Some(dir) = explicit {
-        return Some(dir.to_path_buf());
-    }
-    if let Ok(dir) = std::env::var("CODEX_HOME") {
-        let trimmed = dir.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
-        }
-    }
-    std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(|h| PathBuf::from(h).join(".codex"))
-}
-
-pub fn has_live_codex_oauth(codex_home: Option<&Path>) -> bool {
-    read_local_codex_oauth_token(codex_home).is_some_and(|token| token.is_live())
-}
-
-pub fn read_local_codex_oauth_token(codex_home: Option<&Path>) -> Option<CodexOAuthToken> {
-    let dir = resolve_codex_home(codex_home)?;
-    if let Some(token) = std::fs::read(dir.join("auth.json"))
-        .ok()
-        .and_then(|bytes| parse_codex_auth_json(&bytes))
-    {
-        return Some(token);
-    }
-    #[cfg(target_os = "macos")]
-    if codex_home.is_none() && std::env::var_os("CODEX_HOME").is_none() {
-        return read_macos_keychain_codex_auth();
-    }
-    None
-}
-
-pub fn parse_codex_auth_json(bytes: &[u8]) -> Option<CodexOAuthToken> {
-    let value: Value = serde_json::from_slice(bytes).ok()?;
-    let tokens = value.get("tokens")?.as_object()?;
-    let access_token = tokens
-        .get("access_token")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?
-        .to_string();
-    let has_refresh_token = tokens
-        .get("refresh_token")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty());
-    let id_token = tokens.get("id_token").and_then(Value::as_str);
-    let account_id = tokens
-        .get("account_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| jwt_account_id(&access_token))
-        .or_else(|| id_token.and_then(jwt_account_id));
-    let expires_at_unix = decode_jwt_payload(&access_token).and_then(|v| v.get("exp")?.as_i64());
-    Some(CodexOAuthToken {
-        access_token,
-        account_id,
-        expires_at_unix,
-        has_refresh_token,
-    })
-}
-
-fn decode_jwt_payload(jwt: &str) -> Option<Value> {
-    let bytes = URL_SAFE_NO_PAD
-        .decode(jwt.split('.').nth(1)?.trim_end_matches('='))
-        .ok()?;
-    serde_json::from_slice(&bytes).ok()
-}
-
-fn jwt_account_id(jwt: &str) -> Option<String> {
-    decode_jwt_payload(jwt)?
-        .pointer("/https:~1~1api.openai.com~1auth/chatgpt_account_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-}
-
-#[cfg(target_os = "macos")]
-fn read_macos_keychain_codex_auth() -> Option<CodexOAuthToken> {
-    let output = std::process::Command::new("/usr/bin/security")
-        .args(["find-generic-password", "-s", "Codex Auth", "-w"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    parse_codex_auth_json(output.stdout.trim_ascii())
-}
-
-#[derive(Default)]
-pub struct CodexRefreshCoordinator {
-    lock: AsyncMutex<()>,
-}
-
-impl CodexRefreshCoordinator {
-    pub fn new() -> Self {
-        Self::default()
-    }
-    pub async fn refresh_once<F>(
-        &self,
-        codex_home: Option<&Path>,
-        failed_access_token: Option<&str>,
-        refresh_fn: F,
-    ) -> Result<CodexOAuthToken, String>
-    where
-        F: FnOnce() -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>,
-    {
-        let _guard = self.lock.lock().await;
-        if let Some(current) = read_local_codex_oauth_token(codex_home) {
-            let rotated = failed_access_token
-                .is_some_and(|failed| !failed.is_empty() && current.access_token != failed);
-            if rotated && !current.is_expired_with_skew(TOKEN_REFRESH_SKEW_SECS) {
-                return Ok(current);
-            }
-            if failed_access_token.is_none()
-                && !current.is_expired_with_skew(TOKEN_REFRESH_SKEW_SECS)
-            {
-                return Ok(current);
-            }
-        }
-        refresh_fn().await?;
-        read_local_codex_oauth_token(codex_home)
-            .ok_or_else(|| "Codex OAuth credentials unavailable after refresh".to_string())
-    }
-}
+#[path = "codex_mesh_auth.rs"]
+mod auth;
+use auth::TOKEN_REFRESH_SKEW_SECS;
+pub use auth::{
+    CodexOAuthToken, CodexRefreshCoordinator, has_live_codex_oauth, parse_codex_auth_json,
+    read_local_codex_oauth_token, resolve_codex_home,
+};
 
 pub async fn forward_codex_responses_upstream<F>(
     upstream_url: &str,
@@ -435,19 +298,16 @@ where
             .refresh_once(codex_home, Some(token.access_token.as_str()), &refresh_fn)
             .await?;
     }
-
     let first = send_upstream_once(upstream_url, &token, inbound_headers, raw_body).await?;
     if first.status() != reqwest::StatusCode::UNAUTHORIZED {
         return Ok(CodexRawStream::from_reqwest(first));
     }
-
     let refreshed = coordinator
-        .refresh_once(codex_home, Some(token.access_token.as_str()), || {
-            refresh_fn()
-        })
+        .refresh_once(codex_home, Some(token.access_token.as_str()), &refresh_fn)
         .await?;
-    let second = send_upstream_once(upstream_url, &refreshed, inbound_headers, raw_body).await?;
-    Ok(CodexRawStream::from_reqwest(second))
+    Ok(CodexRawStream::from_reqwest(
+        send_upstream_once(upstream_url, &refreshed, inbound_headers, raw_body).await?,
+    ))
 }
 
 async fn send_upstream_once(
@@ -463,9 +323,9 @@ async fn send_upstream_once(
         req = req.header("chatgpt-account-id", account_id);
     }
     req = apply_codex_headers(req, inbound_headers);
-    req.body(raw_body.to_vec())
-        .send()
+    tokio::time::timeout(CODEX_HEADER_TIMEOUT, req.body(raw_body.to_vec()).send())
         .await
+        .map_err(|_| "upstream codex responses request header timeout".to_string())?
         .map_err(|error| format!("upstream codex responses request failed: {error}"))
 }
 
@@ -495,4 +355,35 @@ fn apply_codex_headers(
         req = req.header("accept", "text/event-stream");
     }
     req
+}
+
+fn seen_within_grace(last_seen_at: Option<&str>, now_unix: i64) -> bool {
+    last_seen_at
+        .and_then(parse_rfc3339_utc_secs)
+        .is_some_and(|seen| now_unix - seen <= RECENT_PULL_GRACE.as_secs() as i64)
+}
+
+fn parse_rfc3339_utc_secs(raw: &str) -> Option<i64> {
+    let b = raw.trim().as_bytes();
+    if b.len() < 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || (b[10] != b'T' && b[10] != b't')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let d2 = |i: usize| std::str::from_utf8(&b[i..i + 2]).ok()?.parse::<i64>().ok();
+    let y: i64 = std::str::from_utf8(&b[0..4]).ok()?.parse().ok()?;
+    let (mo, da, h, mi, se) = (d2(5)?, d2(8)?, d2(11)?, d2(14)?, d2(17)?);
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&da) || h > 23 || mi > 59 || se > 60 {
+        return None;
+    }
+    let y_adj = y - i64::from(mo <= 2);
+    let era = y_adj.div_euclid(400);
+    let yoe = y_adj.rem_euclid(400);
+    let doy = (153 * (mo + if mo > 2 { -3 } else { 9 }) + 2) / 5 + da - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    Some(days * 86_400 + h * 3_600 + mi * 60 + se)
 }
