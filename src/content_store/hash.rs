@@ -31,7 +31,7 @@ pub(super) fn atomic_write_blob(target: &Path, data: &[u8]) -> std::io::Result<(
     drop(file);
     let result = result.and_then(|()| fs::rename(&tmp, target));
     if result.is_err() {
-        fs::remove_file(tmp)?;
+        let _ = fs::remove_file(&tmp);
     }
     result
 }
@@ -41,7 +41,7 @@ pub fn store_bytes_in_dir(
     data: &[u8],
     extension: &str,
 ) -> std::io::Result<ContentRef> {
-    if extension.contains(['/', '\\', '\0']) {
+    if extension.is_empty() || extension.contains(['/', '\\', '\0']) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "invalid content extension",

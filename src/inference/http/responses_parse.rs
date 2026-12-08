@@ -310,14 +310,13 @@ pub(crate) fn parse_tools(tools: &[Value]) -> Result<Vec<Tool>, String> {
             .get("name")
             .and_then(Value::as_str)
             .ok_or_else(|| "Function tool is missing name".to_string())?;
-        let parameters = if tool_type == "custom" {
-            json!({"type":"object", "properties":{"input":{"type":"string"}}, "required":["input"]})
-        } else {
-            fn_obj
-                .get("parameters")
-                .cloned()
-                .unwrap_or_else(|| json!({ "type": "object", "properties": {} }))
-        };
+        let parameters = fn_obj.get("parameters").cloned().unwrap_or_else(|| {
+            if tool_type == "custom" {
+                json!({"type":"object", "properties":{"input":{"type":"string"}}, "required":["input"]})
+            } else {
+                json!({ "type": "object", "properties": {} })
+            }
+        });
         parsed.push(Tool {
             name: name.to_string(),
             description: fn_obj

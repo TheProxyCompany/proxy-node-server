@@ -18,6 +18,7 @@ pub enum ResponsesInput {
 pub enum ResponseInputItem {
     Message {
         role: String,
+        #[serde(default)]
         content: Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tool_calls: Option<Vec<Value>>,
