@@ -52,6 +52,9 @@ pub(crate) fn parts_from_output_items(items: &[ResponseOutputItem]) -> Vec<Value
                     parts.push(p);
                 }
             }
+            ResponseOutputItem::CustomToolCall(call) => {
+                parts.push(json!({"functionCall":{"name":call.name,"args":{"input":call.input}}}))
+            }
             ResponseOutputItem::Message(msg) => {
                 for block in &msg.content {
                     if !block.text.is_empty() {
@@ -238,40 +241,48 @@ impl GeminiStreamAdapter {
                 self.emitted_any_parts = true;
                 vec![self.candidate_chunk(vec![json!({ "text": ev.delta })], None)]
             }
-            ResponseEvent::OutputItemDone(ev) => match ev.item {
-                ResponseOutputItem::Reasoning(reasoning) => {
-                    let already_streamed = self.streamed_reasoning_items.contains(&reasoning.id);
-                    let sig = extract_signature(reasoning.provider_metadata.as_ref());
-                    let summary_text = if already_streamed {
-                        String::new()
-                    } else {
-                        reasoning
-                            .summary
-                            .iter()
-                            .map(|s| s.text.as_str())
-                            .collect::<Vec<_>>()
-                            .join("")
-                    };
-                    if summary_text.is_empty() && sig.is_none() {
-                        return Vec::new();
+            ResponseEvent::OutputItemDone(ev) => {
+                match ev.item {
+                    ResponseOutputItem::Reasoning(reasoning) => {
+                        let already_streamed =
+                            self.streamed_reasoning_items.contains(&reasoning.id);
+                        let sig = extract_signature(reasoning.provider_metadata.as_ref());
+                        let summary_text = if already_streamed {
+                            String::new()
+                        } else {
+                            reasoning
+                                .summary
+                                .iter()
+                                .map(|s| s.text.as_str())
+                                .collect::<Vec<_>>()
+                                .join("")
+                        };
+                        if summary_text.is_empty() && sig.is_none() {
+                            return Vec::new();
+                        }
+                        let mut part = json!({
+                            "thought": true,
+                            "text": summary_text,
+                        });
+                        if let Some(s) = sig {
+                            part["thoughtSignature"] = json!(s);
+                        }
+                        self.emitted_any_parts = true;
+                        vec![self.candidate_chunk(vec![part], None)]
                     }
-                    let mut part = json!({
-                        "thought": true,
-                        "text": summary_text,
-                    });
-                    if let Some(s) = sig {
-                        part["thoughtSignature"] = json!(s);
+                    ResponseOutputItem::FunctionCall(fc) => {
+                        self.emitted_any_parts = true;
+                        let part =
+                            function_call_part(&fc.name, &fc.arguments, fc.metadata.as_ref());
+                        vec![self.candidate_chunk(vec![part], None)]
                     }
-                    self.emitted_any_parts = true;
-                    vec![self.candidate_chunk(vec![part], None)]
+                    ResponseOutputItem::CustomToolCall(call) => {
+                        self.emitted_any_parts = true;
+                        vec![self.candidate_chunk(vec![json!({"functionCall":{"name":call.name,"args":{"input":call.input}}})],None)]
+                    }
+                    ResponseOutputItem::Message(_) => Vec::new(),
                 }
-                ResponseOutputItem::FunctionCall(fc) => {
-                    self.emitted_any_parts = true;
-                    let part = function_call_part(&fc.name, &fc.arguments, fc.metadata.as_ref());
-                    vec![self.candidate_chunk(vec![part], None)]
-                }
-                ResponseOutputItem::Message(_) => Vec::new(),
-            },
+            }
             ResponseEvent::ResponseCompleted(ev) => {
                 self.state = GeminiStreamState::Terminal;
                 let tail_parts = if self.emitted_any_parts {

@@ -131,6 +131,17 @@ pub struct OutputFunctionCall {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OutputCustomToolCall {
+    #[serde(rename = "type")]
+    pub output_type: String,
+    pub id: String,
+    pub call_id: String,
+    pub name: String,
+    pub input: String,
+    pub status: OutputStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OutputReasoning {
     #[serde(rename = "type")]
     pub output_type: String,
@@ -154,6 +165,7 @@ pub struct OutputReasoning {
 pub enum ResponseOutputItem {
     Message(OutputMessage),
     FunctionCall(OutputFunctionCall),
+    CustomToolCall(OutputCustomToolCall),
     Reasoning(OutputReasoning),
 }
 
@@ -177,6 +189,8 @@ pub fn response_input_items(
     let items = output.iter().map(|item| match item {
         ResponseOutputItem::Message(message) => ResponseInputItem::Message {
             role: message.role.clone(),
+            name: None,
+            reasoning_content: None,
             content: Value::String(
                 message
                     .content
@@ -191,6 +205,11 @@ pub fn response_input_items(
             call_id: call.call_id.clone(),
             name: call.name.clone(),
             arguments: call.arguments.clone(),
+        },
+        ResponseOutputItem::CustomToolCall(call) => ResponseInputItem::CustomToolCall {
+            call_id: call.call_id.clone(),
+            name: call.name.clone(),
+            input: call.input.clone(),
         },
         ResponseOutputItem::Reasoning(reasoning) => ResponseInputItem::Reasoning {
             summary: None,
@@ -212,6 +231,7 @@ impl ResponseOutputItem {
     pub fn item_type(&self) -> &'static str {
         match self {
             Self::Message(_) => "message",
+            Self::CustomToolCall(_) => "custom_tool_call",
             Self::FunctionCall(_) => "function_call",
             Self::Reasoning(_) => "reasoning",
         }
@@ -462,6 +482,21 @@ pub struct FunctionCallArgumentsDoneEvent {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CustomToolCallInputDoneEvent {
+    pub sequence_number: u64,
+    pub item_id: String,
+    pub output_index: u32,
+    pub input: String,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CustomToolCallInputDeltaEvent {
+    pub sequence_number: u64,
+    pub item_id: String,
+    pub output_index: u32,
+    pub delta: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReasoningDeltaEvent {
     pub sequence_number: u64,
     pub item_id: String,
@@ -524,6 +559,8 @@ pub enum ResponseEvent {
     OutputTextDelta(OutputTextDeltaEvent),
     OutputTextDone(OutputTextDoneEvent),
     OutputToken(OutputTokenEvent),
+    CustomToolCallInputDelta(CustomToolCallInputDeltaEvent),
+    CustomToolCallInputDone(CustomToolCallInputDoneEvent),
     FunctionCallArgumentsDelta(FunctionCallArgumentsDeltaEvent),
     FunctionCallArgumentsDone(FunctionCallArgumentsDoneEvent),
     ReasoningDelta(ReasoningDeltaEvent),
@@ -549,6 +586,8 @@ impl ResponseEvent {
             Self::OutputTextDelta(_) => "response.output_text.delta",
             Self::OutputTextDone(_) => "response.output_text.done",
             Self::OutputToken(_) => "response.output_token",
+            Self::CustomToolCallInputDelta(_) => "response.custom_tool_call_input.delta",
+            Self::CustomToolCallInputDone(_) => "response.custom_tool_call_input.done",
             Self::FunctionCallArgumentsDelta(_) => "response.function_call_arguments.delta",
             Self::FunctionCallArgumentsDone(_) => "response.function_call_arguments.done",
             Self::ReasoningDelta(_) => "response.reasoning.delta",

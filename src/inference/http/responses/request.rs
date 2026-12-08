@@ -72,6 +72,10 @@ pub(super) fn build_inference_request(
         .as_ref()
         .map(|tools| parse_tools(tools))
         .transpose()?;
+    if model.model.api_format == ApiFormat::Responses {
+        inference_request.responses_tools = request.tools.clone();
+        inference_request.responses_tool_choice = request.tool_choice.clone();
+    }
     inference_request.core_tools = tools.filter(|tools| !tools.is_empty());
     inference_request.tool_choice = request
         .tool_choice
@@ -149,6 +153,8 @@ fn responses_input_to_messages(
                         content,
                         tool_calls,
                         tool_call_id,
+                        name,
+                        reasoning_content,
                     } => {
                         let normalized_role = role.trim().to_ascii_lowercase();
                         if normalized_role == "tool" {
@@ -178,9 +184,11 @@ fn responses_input_to_messages(
                         append_assistant_history(
                             &mut messages,
                             Message {
+                                name: name.clone().filter(|s| !s.is_empty()),
+                                reasoning_content: reasoning_content
+                                    .clone()
+                                    .filter(|s| role == Role::Assistant && !s.is_empty()),
                                 role,
-                                name: None,
-                                reasoning_content: None,
                                 content: content_blocks,
                             },
                         );
@@ -212,12 +220,17 @@ fn responses_input_to_messages(
                                     } else {
                                         parse_tool_input_object(arguments)
                                     },
-                                    provider_metadata: None,
+                                    provider_metadata: matches!(
+                                        item,
+                                        ResponseInputItem::CustomToolCall { .. }
+                                    )
+                                    .then(|| json!({"type":"custom_tool_call"})),
                                 }],
                             },
                         );
                     }
-                    ResponseInputItem::FunctionCallOutput { call_id, output } => {
+                    ResponseInputItem::FunctionCallOutput { call_id, output }
+                    | ResponseInputItem::CustomToolCallOutput { call_id, output } => {
                         let blocks = match output {
                             FunctionCallOutputContent::Text(text) => tool_output_value_to_blocks(
                                 call_id,
@@ -284,6 +297,12 @@ fn append_assistant_history(messages: &mut Vec<Message>, message: Message) {
     if message.role == Role::Assistant
         && let Some(previous) = messages.last_mut().filter(|previous| {
             previous.role == Role::Assistant
+                && previous
+                    .name
+                    .as_ref()
+                    .zip(message.name.as_ref())
+                    .is_none_or(|(a, b)| a == b)
+                && !(previous.reasoning_content.is_some() && message.reasoning_content.is_some())
                 && (previous.reasoning_content.is_some()
                     || previous
                         .content
@@ -291,6 +310,9 @@ fn append_assistant_history(messages: &mut Vec<Message>, message: Message) {
                         .any(|block| matches!(block, ContentBlock::ProviderReasoning { .. })))
         })
     {
+        if previous.name.is_none() {
+            previous.name = message.name;
+        }
         if previous.reasoning_content.is_none() {
             previous.reasoning_content = message.reasoning_content;
         }

@@ -216,6 +216,14 @@ pub fn parse_sse_event(
                 })));
             }
         }
+        "response.custom_tool_call_input.delta" => events.push(
+            parse_event_with_sequence(&json, next_sequence(sequence_number))
+                .map(ResponseEvent::CustomToolCallInputDelta),
+        ),
+        "response.custom_tool_call_input.done" => events.push(
+            parse_event_with_sequence(&json, next_sequence(sequence_number))
+                .map(ResponseEvent::CustomToolCallInputDone),
+        ),
         "response.function_call_arguments.delta" => {
             if let (Some(output_index), Some(item_id), Some(delta)) = (
                 parse_u32_field(&json, "output_index"),

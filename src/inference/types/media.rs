@@ -303,6 +303,10 @@ pub struct InferenceRequest {
     /// Prompt-rendered tool surface for local models.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub core_tools: Option<Vec<Tool>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub responses_tools: Option<Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub responses_tool_choice: Option<Value>,
     /// Grammar/runtime tool surface for local models. Falls back to core_tools when absent or empty.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_tools: Option<Vec<Tool>>,
@@ -400,6 +404,8 @@ impl InferenceRequest {
             best_of: None,
             final_candidates: None,
             core_tools: None,
+            responses_tools: None,
+            responses_tool_choice: None,
             active_tools: None,
             tool_choice: None,
             parallel_tool_calls: None,

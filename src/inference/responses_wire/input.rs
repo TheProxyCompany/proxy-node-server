@@ -18,6 +18,10 @@ pub enum ResponsesInput {
 pub enum ResponseInputItem {
     Message {
         role: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning_content: Option<String>,
         #[serde(default)]
         content: Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -35,7 +39,10 @@ pub enum ResponseInputItem {
         name: String,
         input: String,
     },
-    #[serde(alias = "custom_tool_call_output")]
+    CustomToolCallOutput {
+        call_id: String,
+        output: FunctionCallOutputContent,
+    },
     FunctionCallOutput {
         call_id: String,
         output: FunctionCallOutputContent,
@@ -251,6 +258,8 @@ impl ResponsesRequest {
                             content,
                             tool_calls,
                             tool_call_id,
+                            name,
+                            ..
                         } if role != "assistant" => {
                             open_turn = false;
                             let mut message = HashMap::new();
@@ -266,11 +275,16 @@ impl ResponsesRequest {
                                     Value::String(call_id.clone()),
                                 );
                             }
+                            if let Some(name) = name {
+                                message.insert("name".into(), name.clone().into());
+                            }
                             messages.push(message);
                         }
                         ResponseInputItem::Message {
                             content,
                             tool_calls,
+                            name,
+                            reasoning_content,
                             ..
                         } => {
                             // A second message in a row starts the next turn.
@@ -278,6 +292,13 @@ impl ResponsesRequest {
                                 open_turn = false;
                             }
                             let message = turn(&mut messages, &mut open_turn);
+                            for (key, value) in
+                                [("name", name), ("reasoning_content", reasoning_content)]
+                            {
+                                if let Some(value) = value {
+                                    message.insert(key.into(), value.clone().into());
+                                }
+                            }
                             message.insert("content".to_string(), content.clone());
                             if let Some(calls) = tool_calls {
                                 message
@@ -313,7 +334,8 @@ impl ResponsesRequest {
                                 other => *other = Value::Array(vec![call]),
                             }
                         }
-                        ResponseInputItem::FunctionCallOutput { call_id, output } => {
+                        ResponseInputItem::FunctionCallOutput { call_id, output }
+                        | ResponseInputItem::CustomToolCallOutput { call_id, output } => {
                             open_turn = false;
                             let mut message = HashMap::new();
                             message.insert("role".to_string(), Value::String("tool".to_string()));

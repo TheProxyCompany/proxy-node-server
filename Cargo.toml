@@ -29,7 +29,7 @@ discovery-tailscale = ["discovery", "dep:futures-util", "tokio?/process"]
 # Pulls in clap for the multi-machine `bench_mesh` example's CLI.
 harness = ["pull-http", "dep:clap"]
 sqlite = ["dep:rusqlite", "dep:chrono"]
-node-host = ["pull-http", "sqlite", "dep:async-stream", "dep:bytes", "dep:chrono-tz", "dep:dirs",
+node-host = ["discovery", "sqlite", "dep:async-stream", "dep:bytes", "dep:chrono-tz", "dep:dirs",
     "dep:futures", "dep:html2text", "dep:iana-time-zone", "dep:notify", "dep:once_cell", "dep:parking_lot",
     "dep:regex", "dep:serde_yaml", "dep:tokio-tungstenite",
     "dep:toml", "dep:tower", "dep:tower-http", "dep:unsafe-libyaml", "dep:urlencoding",

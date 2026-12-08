@@ -240,6 +240,7 @@ pub fn input_items(messages: &[Message]) -> Vec<Value> {
     // call output with call_id ...") - a window cut mid-turn then bricks every
     // compaction of the thread. Orphaned outputs are dropped instead.
     let mut seen_call_ids = std::collections::HashSet::<&str>::new();
+    let mut custom_ids = std::collections::HashSet::new();
     for message in messages {
         for block in &message.content {
             if let ContentBlock::ToolUse { id, .. } = block {
@@ -292,8 +293,17 @@ pub fn input_items(messages: &[Message]) -> Vec<Value> {
                     id,
                     name,
                     input: args,
-                    ..
+                    provider_metadata,
                 } => {
+                    if provider_metadata
+                        .as_ref()
+                        .is_some_and(|v| v["type"] == "custom_tool_call")
+                        && let Some(raw) = args["input"].as_str()
+                    {
+                        custom_ids.insert(id.as_str());
+                        input.push(json!({"type":"custom_tool_call", "call_id":id,"name":name,"input":raw}));
+                        continue;
+                    }
                     input.push(json!({
                         "type": "function_call",
                         "call_id": id,
@@ -314,7 +324,7 @@ pub fn input_items(messages: &[Message]) -> Vec<Value> {
                         continue;
                     }
                     input.push(json!({
-                        "type": "function_call_output",
+                        "type": if custom_ids.contains(tool_use_id.as_str()) {"custom_tool_call_output"} else {"function_call_output"},
                         "call_id": tool_use_id,
                         "output": content,
                     }));
@@ -393,10 +403,10 @@ pub fn build_request(request: &InferenceRequest) -> Value {
             );
         }
     }
-    if let Some(tools) = tools {
+    if let Some(tools) = request.responses_tools.clone().or(tools) {
         body.insert("tools".to_string(), Value::Array(tools));
     }
-    if let Some(tool_choice) = tool_choice {
+    if let Some(tool_choice) = request.responses_tool_choice.clone().or(tool_choice) {
         body.insert("tool_choice".to_string(), tool_choice);
     }
     if let Some(text) = request.response_format.as_ref().filter(|v| !v.is_null()) {

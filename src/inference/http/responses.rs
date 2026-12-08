@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use super::InferenceHttpState;
 use super::json::{CancelOnDisconnect, open_stream_within_header_grace, stream_error_kind};
 
+mod custom_tools;
 #[path = "responses_parse.rs"]
 pub(crate) mod parse;
 mod request;
@@ -160,6 +161,7 @@ pub(crate) async fn handle_response_request(
         .backend
         .record_seat_wire_composition(seat_participant, &inference_request);
 
+    let mut custom_tools = custom_tools::CustomTools::new(request.tools.as_deref());
     if request.stream.unwrap_or(false) {
         let model_name = request.model.clone();
         let backend = Arc::clone(&state.backend);
@@ -206,7 +208,7 @@ pub(crate) async fn handle_response_request(
             };
 
             while let Some(result) = inference_stream.next().await {
-                let event = match result {
+                let mut event = match result {
                     Ok(event) => event,
                     Err(error) => {
                         let message = error.to_string();
@@ -224,6 +226,7 @@ pub(crate) async fn handle_response_request(
                     }
                 };
 
+                match custom_tools.event(&mut event) { Ok(true) => {}, Ok(false) => continue, Err(message) => {yield Ok(responses_error_event("invalid_tool_call", Some(StatusCode::BAD_GATEWAY), &message)); break;} }
                 match &event {
                     ResponseEvent::ResponseCompleted(payload) => {
                         if let (Some(token), Some(usage)) =
@@ -278,7 +281,12 @@ pub(crate) async fn handle_response_request(
     }
 
     match state.backend.complete(inference_request).await {
-        Ok(response) => {
+        Ok(mut response) => {
+            for item in &mut response.output {
+                if let Err(message) = custom_tools.item(item) {
+                    return super::json_detail_response(StatusCode::BAD_GATEWAY, message);
+                }
+            }
             if let (Some(token), Some(usage)) = (seat_token.as_deref(), response.usage.as_ref()) {
                 super::chat::record_seat_usage(token, usage);
             }
@@ -385,6 +393,12 @@ pub(crate) fn response_event_payload(event: ResponseEvent) -> Result<Value, serd
             add_event_type("response.output_text.done", payload)
         }
         ResponseEvent::OutputToken(payload) => add_event_type("response.output_token", payload),
+        ResponseEvent::CustomToolCallInputDelta(payload) => {
+            add_event_type("response.custom_tool_call_input.delta", payload)
+        }
+        ResponseEvent::CustomToolCallInputDone(payload) => {
+            add_event_type("response.custom_tool_call_input.done", payload)
+        }
         ResponseEvent::FunctionCallArgumentsDelta(payload) => {
             add_event_type("response.function_call_arguments.delta", payload)
         }

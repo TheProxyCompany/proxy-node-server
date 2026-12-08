@@ -536,6 +536,14 @@ pub(crate) fn response_tool_calls(response: &ResponseObject) -> Vec<ChatToolCall
         .output
         .iter()
         .filter_map(|item| match item {
+            ResponseOutputItem::CustomToolCall(call) => Some(ChatToolCall::from_call(
+                None,
+                call.call_id.clone(),
+                call.name.clone(),
+                serde_json::json!({"input":call.input}).to_string(),
+                &response.model,
+                None,
+            )),
             ResponseOutputItem::FunctionCall(call) => Some(ChatToolCall::from_call(
                 None,
                 call.call_id.clone(),
@@ -554,10 +562,12 @@ pub(crate) fn finish_reason_for_output(
     status: crate::inference::OutputStatus,
     incomplete_reason: Option<&str>,
 ) -> String {
-    if output
-        .iter()
-        .any(|item| matches!(item, ResponseOutputItem::FunctionCall(_)))
-    {
+    if output.iter().any(|item| {
+        matches!(
+            item,
+            ResponseOutputItem::FunctionCall(_) | ResponseOutputItem::CustomToolCall(_)
+        )
+    }) {
         return "tool_calls".to_string();
     }
     match status {
