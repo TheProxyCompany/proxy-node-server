@@ -145,3 +145,6 @@ pub mod mcp_protocol;
 
 #[cfg(feature = "pull-http")]
 pub mod mcp_server;
+
+#[cfg(feature = "pull-http")]
+pub mod codex_mesh;
