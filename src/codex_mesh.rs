@@ -234,9 +234,9 @@ pub async fn relay_codex_responses(
     relay_codex_responses_inner(identity, target, inbound_headers, raw_body).await
 }
 
-/// Loopback-only relay entry point for in-process E2E harnesses. Refuses any
-/// non-loopback origin and strips any tunnel bearer token so real credentials
-/// are never transmitted to a test listener.
+/// Loopback-only relay entry point for in-process E2E harnesses. Compiled only
+/// under `#[cfg(test)]` or the `test-support` feature.
+#[cfg(any(test, feature = "test-support"))]
 pub async fn relay_codex_responses_loopback_test(
     identity: &DeviceIdentity,
     target: &CodexRelayTarget<'_>,
@@ -326,9 +326,9 @@ where
     if upstream_url != DEFAULT_CHATGPT_CODEX_RESPONSES_URL {
         return Err("Unapproved Codex endpoint".into());
     }
-    forward_codex_responses_inner(
+    forward_codex_responses_with_reader(
         upstream_url,
-        codex_home,
+        || read_local_codex_oauth_token(codex_home),
         coordinator,
         inbound_headers,
         raw_body,
@@ -337,27 +337,29 @@ where
     .await
 }
 
-/// Loopback-only owning-peer forwarder for synthetic E2E harnesses. Requires
-/// both an `http://127.0.0.1:` mock upstream and an explicit temporary
-/// `codex_home` directory so real `~/.codex/auth.json` or Keychain logins are
-/// never read.
-pub async fn forward_codex_responses_loopback_test<F>(
+/// Loopback-only owning-peer forwarder for in-memory synthetic E2E harnesses.
+/// Compiled only under `#[cfg(test)]` or `feature = "test-support"`, and reads
+/// tokens exclusively from the supplied in-memory closure (never from disk or
+/// Keychain).
+#[cfg(any(test, feature = "test-support"))]
+pub async fn forward_codex_responses_loopback_test<R, F>(
     upstream_url: &str,
-    synthetic_codex_home: &Path,
+    read_synthetic_token: R,
     coordinator: &CodexRefreshCoordinator,
     inbound_headers: &[(String, String)],
     raw_body: &[u8],
     refresh_fn: F,
 ) -> Result<CodexRawStream, String>
 where
+    R: Fn() -> Option<CodexOAuthToken>,
     F: Fn() -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>,
 {
     if !upstream_url.starts_with("http://127.0.0.1:") {
         return Err("Loopback test forwarder requires http://127.0.0.1:<port>".into());
     }
-    forward_codex_responses_inner(
+    forward_codex_responses_with_reader(
         upstream_url,
-        Some(synthetic_codex_home),
+        read_synthetic_token,
         coordinator,
         inbound_headers,
         raw_body,
@@ -366,22 +368,23 @@ where
     .await
 }
 
-async fn forward_codex_responses_inner<F>(
+async fn forward_codex_responses_with_reader<R, F>(
     upstream_url: &str,
-    codex_home: Option<&Path>,
+    read_token: R,
     coordinator: &CodexRefreshCoordinator,
     inbound_headers: &[(String, String)],
     raw_body: &[u8],
     refresh_fn: F,
 ) -> Result<CodexRawStream, String>
 where
+    R: Fn() -> Option<CodexOAuthToken>,
     F: Fn() -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>,
 {
-    let mut token = read_local_codex_oauth_token(codex_home)
+    let mut token = read_token()
         .ok_or_else(|| "No local Codex OAuth login available on this device".to_string())?;
     if token.is_expired_with_skew(TOKEN_REFRESH_SKEW_SECS) {
         token = coordinator
-            .refresh_once(codex_home, Some(token.access_token.as_str()), &refresh_fn)
+            .refresh_once_with_reader(&read_token, Some(token.access_token.as_str()), &refresh_fn)
             .await?;
     }
     let first = send_upstream_once(upstream_url, &token, inbound_headers, raw_body).await?;
@@ -389,7 +392,7 @@ where
         return Ok(CodexRawStream::from_reqwest(first));
     }
     let refreshed = coordinator
-        .refresh_once(codex_home, Some(token.access_token.as_str()), &refresh_fn)
+        .refresh_once_with_reader(&read_token, Some(token.access_token.as_str()), &refresh_fn)
         .await?;
     Ok(CodexRawStream::from_reqwest(
         send_upstream_once(upstream_url, &refreshed, inbound_headers, raw_body).await?,
