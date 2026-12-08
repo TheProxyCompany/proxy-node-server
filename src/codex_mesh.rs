@@ -49,6 +49,7 @@ fn shared_http_client() -> &'static Client {
     static CLIENT: OnceLock<Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .build()
             .expect("build codex mesh http client")
@@ -424,13 +425,14 @@ pub async fn forward_codex_responses_upstream<F>(
 where
     F: Fn() -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>,
 {
+    if upstream_url != DEFAULT_CHATGPT_CODEX_RESPONSES_URL {
+        return Err("Unapproved Codex endpoint".into());
+    }
     let mut token = read_local_codex_oauth_token(codex_home)
         .ok_or_else(|| "No local Codex OAuth login available on this device".to_string())?;
     if token.is_expired_with_skew(TOKEN_REFRESH_SKEW_SECS) {
         token = coordinator
-            .refresh_once(codex_home, Some(token.access_token.as_str()), || {
-                refresh_fn()
-            })
+            .refresh_once(codex_home, Some(token.access_token.as_str()), &refresh_fn)
             .await?;
     }
 
