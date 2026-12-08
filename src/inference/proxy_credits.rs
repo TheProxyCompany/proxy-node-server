@@ -730,20 +730,16 @@ fn setup_required() -> InferenceError {
 
 #[path = "proxy_credits_http.rs"]
 pub mod http_transport;
-pub use http_transport::request_raw;
-#[cfg(test)]
-pub use http_transport::request_raw_at_origin;
 #[cfg(test)]
 use http_transport::stream_signed;
 use http_transport::{compact_signed, send_signed_response};
+pub use http_transport::{request_raw, request_raw_at_origin};
 
 #[path = "proxy_credits_live.rs"]
 pub mod live;
 #[cfg(test)]
 use live::LIVE_SESSIONS_PATH;
-#[cfg(test)]
-pub use live::live_session_websocket_request_at_origin;
 pub use live::{
     is_proxy_credits_live_endpoint, live_session_websocket_request,
-    live_session_websocket_request_for_endpoint,
+    live_session_websocket_request_at_origin, live_session_websocket_request_for_endpoint,
 };
