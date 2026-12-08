@@ -62,6 +62,8 @@ pub enum PeerError {
     #[error("handler failed: {0}")]
     Handler(String),
     #[error("http transport failed: {0}")]
+    Connection(#[source] reqwest::Error),
+    #[error("http transport failed: {0}")]
     Transport(String),
     #[error(transparent)]
     Op(#[from] crate::OpError),
@@ -82,7 +84,7 @@ impl IntoResponse for PeerError {
             Self::DigestMismatch | Self::Divergent => StatusCode::CONFLICT,
             Self::Unsupported => StatusCode::NOT_IMPLEMENTED,
             Self::Handler(_) => StatusCode::UNPROCESSABLE_ENTITY,
-            Self::Transport(_) => StatusCode::BAD_GATEWAY,
+            Self::Connection(_) | Self::Transport(_) => StatusCode::BAD_GATEWAY,
             Self::Op(_) | Self::Io(_) | Self::Postcard(_) | Self::Json(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
@@ -239,6 +241,10 @@ pub enum PeerCommand {
         participant_id: String,
         definitions: Option<DefinitionBundle>,
     },
+    ResultOwnership {
+        agent: String,
+        sequence: u64,
+    },
     InputCursor {
         agent: String,
         input_id: String,
@@ -253,7 +259,10 @@ impl PeerCommand {
     pub fn is_read_only(&self) -> bool {
         matches!(
             self,
-            Self::Status { .. } | Self::Events { .. } | Self::InputCursor { .. }
+            Self::ResultOwnership { .. }
+                | Self::Status { .. }
+                | Self::Events { .. }
+                | Self::InputCursor { .. }
         )
     }
 }
@@ -344,6 +353,7 @@ impl PeerCommand {
             | Self::Events { agent, .. }
             | Self::Abort { agent }
             | Self::Attach { agent, .. }
+            | Self::ResultOwnership { agent, .. }
             | Self::InputCursor { agent, .. }
             | Self::AbortInput { agent, .. } => agent,
         }
@@ -394,7 +404,10 @@ impl PeerCommand {
                     return Err(PeerError::Invalid("invalid input id".into()));
                 }
             }
-            Self::Open { .. } | Self::Status { .. } | Self::Abort { .. } => {}
+            Self::ResultOwnership { .. }
+            | Self::Open { .. }
+            | Self::Status { .. }
+            | Self::Abort { .. } => {}
         }
         Ok(())
     }

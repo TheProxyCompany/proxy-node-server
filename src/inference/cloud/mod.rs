@@ -163,7 +163,6 @@ pub struct MessageState {
 impl MessageState {
     fn to_item(&self) -> ResponseOutputItem {
         ResponseOutputItem::Message(OutputMessage {
-            output_type: "message".to_string(),
             id: self.item_id.clone(),
             status: if self.completed {
                 OutputStatus::Completed
@@ -194,7 +193,6 @@ pub struct ToolCallState {
 impl ToolCallState {
     fn to_item(&self) -> ResponseOutputItem {
         ResponseOutputItem::FunctionCall(OutputFunctionCall {
-            output_type: "function_call".to_string(),
             id: self.item_id.clone(),
             call_id: self.call_id.clone(),
             name: self.name.clone(),
@@ -225,7 +223,6 @@ pub struct ReasoningState {
 impl ReasoningState {
     fn to_item(&self) -> ResponseOutputItem {
         ResponseOutputItem::Reasoning(OutputReasoning {
-            output_type: "reasoning".to_string(),
             id: self.item_id.clone(),
             status: if self.completed {
                 OutputStatus::Completed

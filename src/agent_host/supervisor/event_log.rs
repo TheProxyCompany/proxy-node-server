@@ -12,6 +12,7 @@ pub(crate) struct EventLog {
     pub(super) file: File,
     pub(super) sequence: u64,
     pub(super) bytes: u64,
+    pub(super) ownership: super::super::ReplyOwnership,
     pub(super) offsets: BTreeMap<u64, u64>,
     pub(super) input_starts: HashMap<String, u64>,
     pub(super) input_outcomes: HashMap<String, String>,
@@ -107,6 +108,7 @@ impl EventLog {
         if (record.sequence - 1).is_multiple_of(128) {
             self.offsets.insert(record.sequence, offset);
         }
+        self.ownership.observe(record);
         let event = &record.event;
         if event["type"] == "accepted" && event["durable"] == true {
             self.admitted = true;
@@ -260,6 +262,7 @@ pub(super) fn read_log(
         file,
         sequence: 0,
         bytes: 0,
+        ownership: Default::default(),
         offsets: BTreeMap::new(),
         input_starts: HashMap::new(),
         input_outcomes: HashMap::new(),

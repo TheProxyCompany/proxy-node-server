@@ -281,6 +281,25 @@ pub(crate) fn tool_call_to_block(tool_call: &Value) -> Result<Option<ContentBloc
     }))
 }
 
+fn is_hosted_tool(kind: &str) -> bool {
+    matches!(
+        kind,
+        "web_search"
+            | "web_search_preview"
+            | "file_search"
+            | "code_interpreter"
+            | "computer_use_preview"
+            | "image_generation"
+            | "mcp"
+    )
+}
+
+pub(crate) fn native_tool_choice(value: &Value) -> bool {
+    value["type"]
+        .as_str()
+        .is_some_and(|kind| kind == "allowed_tools" || is_hosted_tool(kind))
+}
+
 pub(crate) fn parse_tools(tools: &[Value]) -> Result<Vec<Tool>, String> {
     let mut parsed = Vec::new();
     for tool in tools {
@@ -293,13 +312,7 @@ pub(crate) fn parse_tools(tools: &[Value]) -> Result<Vec<Tool>, String> {
             .unwrap_or("function");
         match tool_type {
             "function" | "custom" => {}
-            "web_search"
-            | "web_search_preview"
-            | "file_search"
-            | "code_interpreter"
-            | "computer_use_preview"
-            | "image_generation"
-            | "mcp" => continue,
+            hosted if is_hosted_tool(hosted) => continue,
             other => return Err(format!("Unsupported Responses tool type '{other}'")),
         }
         let fn_obj = object

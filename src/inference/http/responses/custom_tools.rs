@@ -43,12 +43,11 @@ impl CustomTools {
             Self::unwrap(&call.arguments)?
         };
         *item = ResponseOutputItem::CustomToolCall(OutputCustomToolCall {
-            output_type: "custom_tool_call".into(),
-            id: call.id.clone(),
+            id: Some(call.id.clone()),
             call_id: call.call_id.clone(),
             name: call.name.clone(),
             input,
-            status: call.status,
+            status: Some(call.status),
         });
         Ok(())
     }

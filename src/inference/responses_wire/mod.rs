@@ -3,6 +3,7 @@
 
 pub mod events;
 pub mod input;
+mod output;
 
 pub use events::*;
 pub use input::*;

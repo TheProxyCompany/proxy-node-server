@@ -249,6 +249,8 @@ impl<D: DeviceBook> PeerClient<D> {
             .map_err(|e| {
                 if e.is_timeout() && !read_only {
                     PeerError::OutcomeUnknown
+                } else if e.is_timeout() || e.is_connect() {
+                    PeerError::Connection(e)
                 } else {
                     PeerError::Transport(e.to_string())
                 }

@@ -1,6 +1,7 @@
 use super::parse::{
-    normalize_reasoning_effort, parse_role, parse_tool_choice, parse_tool_input_object,
-    parse_tools, response_content_to_blocks, tool_call_to_block, tool_output_value_to_blocks,
+    native_tool_choice, normalize_reasoning_effort, parse_role, parse_tool_choice,
+    parse_tool_input_object, parse_tools, response_content_to_blocks, tool_call_to_block,
+    tool_output_value_to_blocks,
 };
 use super::{ReasoningValue, ResponsesRequestBody};
 use crate::inference::responses_wire::{
@@ -80,6 +81,11 @@ pub(super) fn build_inference_request(
     inference_request.tool_choice = request
         .tool_choice
         .as_ref()
+        .filter(|choice| {
+            !(model.model.api_format == ApiFormat::Responses
+                && model.model.auth_provider.as_deref() != Some("orchard")
+                && native_tool_choice(choice))
+        })
         .map(parse_tool_choice)
         .transpose()?;
     inference_request.response_format = request.text.clone();

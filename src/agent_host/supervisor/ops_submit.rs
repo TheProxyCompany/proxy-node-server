@@ -155,6 +155,10 @@ impl AgentHost {
         })
     }
 
+    pub fn caller_owns_result(&self, id: &str, sequence: u64) -> Result<bool, HostError> {
+        self.agent(id)?.log.lock().unwrap().ownership.owns(sequence)
+    }
+
     pub fn input_cursor(&self, id: &str, input_id: &str) -> Result<u64, HostError> {
         if input_id.is_empty() || input_id.len() > 256 {
             return Err(HostError::Invalid("bounded input id is required".into()));
