@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use crate::inference::{ContentBlock, ImageSource, Role, Tool, ToolChoice};
+use crate::inference::{ContentBlock, ImageSource, Role};
 
 pub(crate) fn tool_output_value_to_blocks(
     call_id: &str,
@@ -290,96 +290,9 @@ pub(crate) fn tool_call_to_block(tool_call: &Value) -> Result<Option<ContentBloc
     }))
 }
 
-fn is_hosted_tool(kind: &str) -> bool {
-    matches!(
-        kind,
-        "web_search"
-            | "web_search_preview"
-            | "file_search"
-            | "code_interpreter"
-            | "computer_use_preview"
-            | "image_generation"
-            | "mcp"
-    )
-}
-
-pub(crate) fn native_tool_choice(value: &Value) -> bool {
-    value["type"]
-        .as_str()
-        .is_some_and(|kind| kind == "allowed_tools" || is_hosted_tool(kind))
-}
-
-pub(crate) fn parse_tools(tools: &[Value]) -> Result<Vec<Tool>, String> {
-    let mut parsed = Vec::new();
-    for tool in tools {
-        let Some(object) = tool.as_object() else {
-            continue;
-        };
-        let tool_type = object
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or("function");
-        match tool_type {
-            "function" | "custom" => {}
-            hosted if is_hosted_tool(hosted) => continue,
-            other => return Err(format!("Unsupported Responses tool type '{other}'")),
-        }
-        let fn_obj = object
-            .get("function")
-            .and_then(Value::as_object)
-            .unwrap_or(object);
-        let name = fn_obj
-            .get("name")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "Function tool is missing name".to_string())?;
-        let parameters = fn_obj.get("parameters").cloned().unwrap_or_else(|| {
-            if tool_type == "custom" {
-                json!({"type":"object", "properties":{"input":{"type":"string"}}, "required":["input"]})
-            } else {
-                json!({ "type": "object", "properties": {} })
-            }
-        });
-        parsed.push(Tool {
-            name: name.to_string(),
-            description: fn_obj
-                .get("description")
-                .and_then(Value::as_str)
-                .unwrap_or(name)
-                .to_string(),
-            input_schema: parameters,
-        });
-    }
-    Ok(parsed)
-}
-
-pub(crate) fn parse_tool_choice(value: &Value) -> Result<ToolChoice, String> {
-    match value {
-        Value::Null => Ok(ToolChoice::Auto),
-        Value::String(raw) => match raw.as_str() {
-            "auto" => Ok(ToolChoice::Auto),
-            "required" => Ok(ToolChoice::Required),
-            "none" => Ok(ToolChoice::None),
-            other => Err(format!("Unsupported tool_choice '{other}'.")),
-        },
-        Value::Object(object) => {
-            let name = object
-                .get("name")
-                .and_then(Value::as_str)
-                .or_else(|| {
-                    object
-                        .get("function")
-                        .and_then(Value::as_object)
-                        .and_then(|function| function.get("name"))
-                        .and_then(Value::as_str)
-                })
-                .ok_or_else(|| "tool_choice object is missing function name".to_string())?;
-            Ok(ToolChoice::Tool {
-                name: name.to_string(),
-            })
-        }
-        other => Err(format!("Unsupported tool_choice payload: {other}")),
-    }
-}
+#[path = "responses_tool_choice.rs"]
+mod tool_choice;
+pub(crate) use tool_choice::{ParsedToolChoice, parse_responses_tool_choice, parse_tools};
 
 pub(crate) fn parse_role(role: &str) -> Result<Role, String> {
     match role.trim().to_ascii_lowercase().as_str() {

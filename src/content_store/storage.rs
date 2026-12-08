@@ -84,7 +84,7 @@ pub fn get_path(data_dir: &Path, reference: &str) -> Result<PathBuf, ContentErro
 
     let path = content_dir(data_dir)?.join(filename);
 
-    if !path.exists() {
+    if !path.try_exists()? {
         return Err(ContentError::ContentNotFound(reference.to_string()));
     }
 
@@ -98,21 +98,43 @@ pub fn exists(data_dir: &Path, reference: &str) -> Result<bool, ContentError> {
     let filename = content_filename(reference)?;
 
     let path = content_dir(data_dir)?.join(filename);
-    Ok(path.exists())
+    Ok(path.try_exists()?)
+}
+
+struct LocalContentRead {
+    filename: String,
+    path: PathBuf,
+    bytes: Option<Vec<u8>>,
+}
+
+fn read_local_validated(
+    data_dir: &Path,
+    reference: &str,
+) -> Result<LocalContentRead, ContentError> {
+    let filename = content_filename(reference)?.to_string();
+    let path = content_dir(data_dir)?.join(&filename);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => Some(bytes),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            LOCAL_CONTENT_MISS_COUNT.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+        Err(err) => return Err(ContentError::Io(err)),
+    };
+    Ok(LocalContentRead {
+        filename,
+        path,
+        bytes,
+    })
 }
 
 /// Read content bytes
 ///
 /// Accepts either full URI or filename.
 pub fn read(data_dir: &Path, reference: &str) -> Result<Vec<u8>, ContentError> {
-    let path = get_path(data_dir, reference)?;
-    match fs::read(&path) {
-        Ok(bytes) => Ok(bytes),
-        Err(e) => {
-            LOCAL_CONTENT_MISS_COUNT.fetch_add(1, Ordering::Relaxed);
-            Err(ContentError::from(e))
-        }
-    }
+    read_local_validated(data_dir, reference)?
+        .bytes
+        .ok_or_else(|| ContentError::ContentNotFound(reference.to_string()))
 }
 
 /// Read content bytes, fetching from a mesh peer on local miss.
@@ -129,10 +151,12 @@ pub async fn read_or_fetch(
     expected_sha: &str,
     peer_base_urls: &[String],
 ) -> Result<Vec<u8>, ContentError> {
-    let filename = content_filename(reference)?;
-    let path = content_dir(data_dir)?.join(filename);
-
-    if let Ok(bytes) = fs::read(&path) {
+    let LocalContentRead {
+        filename,
+        path,
+        bytes,
+    } = read_local_validated(data_dir, reference)?;
+    if let Some(bytes) = bytes {
         return Ok(bytes);
     }
 

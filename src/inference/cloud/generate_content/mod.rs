@@ -11,6 +11,7 @@
 
 #![allow(unused_imports)]
 pub mod build;
+pub mod sse;
 
 use crate::inference::cloud::spawn_sse_parser;
 use crate::inference::cloud::{
@@ -192,6 +193,8 @@ pub async fn stream(
     base_url: Option<&str>,
     credential_provider: &str,
 ) -> Result<InferenceStream, InferenceError> {
+    crate::inference::reject_native_responses_items(&request.messages, "Google GenerateContent")
+        .map_err(InferenceError::InvalidRequest)?;
     let api_key = credentials
         .get(credential_provider)
         .ok_or_else(|| InferenceError::NoCredentials(credential_provider.to_string()))?;
@@ -266,6 +269,8 @@ pub async fn stream_proxy_credits(
     signer: &crate::inference::proxy_credits::ProxyCreditsSigner,
     request: InferenceRequest,
 ) -> Result<InferenceStream, InferenceError> {
+    crate::inference::reject_native_responses_items(&request.messages, "Google GenerateContent")
+        .map_err(InferenceError::InvalidRequest)?;
     let slug = gemini_model_slug(&request.model.name);
     let path = format!("/v1beta/models/{slug}:streamGenerateContent?alt=sse");
     let initial_request =

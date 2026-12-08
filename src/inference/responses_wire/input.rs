@@ -1,10 +1,37 @@
 //! Pure-serde Open-Responses request and input wire types.
 
+#[path = "input_serde.rs"]
+mod input_serde;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 
 pub const DEFAULT_REASONING_EFFORT: &str = "medium";
+
+pub fn is_hosted_response_item(kind: &str) -> bool {
+    matches!(
+        kind,
+        "web_search_call"
+            | "file_search_call"
+            | "code_interpreter_call"
+            | "mcp_call"
+            | "mcp_list_tools"
+            | "mcp_approval_request"
+            | "mcp_approval_response"
+            | "computer_call"
+            | "computer_call_output"
+            | "image_generation_call"
+            | "local_shell_call"
+            | "local_shell_call_output"
+            | "shell_call"
+            | "shell_call_output"
+            | "apply_patch_call"
+            | "apply_patch_call_output"
+            | "item_reference"
+            | "compaction"
+    )
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -13,20 +40,14 @@ pub enum ResponsesInput {
     Items(Vec<ResponseInputItem>),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[derive(Debug, Clone)]
 pub enum ResponseInputItem {
     Message {
         role: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         reasoning_content: Option<String>,
-        #[serde(default)]
         content: Value,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         tool_calls: Option<Vec<Value>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         tool_call_id: Option<String>,
     },
     FunctionCall {
@@ -48,14 +69,10 @@ pub enum ResponseInputItem {
         output: FunctionCallOutputContent,
     },
     Reasoning {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         summary: Option<Vec<Value>>,
         /// The reasoning text, as `{"type": "reasoning_text", "text": ...}` parts.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         content: Option<Vec<Value>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         encrypted_content: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         provider_metadata: Option<Value>,
     },
     /// A response's `generation` record, sent back just before the output items of that
@@ -64,9 +81,10 @@ pub enum ResponseInputItem {
     Generation {
         model: String,
         tokens: Vec<i32>,
-        #[serde(default)]
         thinking: bool,
     },
+    /// Opaque native OpenAI Responses hosted item preserved verbatim across turns.
+    Other(Value),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -380,6 +398,7 @@ impl ResponsesRequest {
                                 serde_json::json!({"model": model, "tokens": tokens, "thinking": thinking}),
                             );
                         }
+                        ResponseInputItem::Other(_) => {}
                     }
                 }
                 messages

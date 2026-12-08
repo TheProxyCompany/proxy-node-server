@@ -6,9 +6,11 @@
 //! background replay, and conversation close gating.
 
 mod apply;
+mod apply_pending;
 mod classify;
 mod close_gate;
 mod projection;
+mod projection_tickets;
 mod projection_wakes;
 mod replay;
 mod replay_jobs;

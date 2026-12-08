@@ -1,5 +1,5 @@
 use super::parse::{
-    native_tool_choice, normalize_reasoning_effort, parse_role, parse_tool_choice,
+    ParsedToolChoice, normalize_reasoning_effort, parse_responses_tool_choice, parse_role,
     parse_tool_input_object, parse_tools, response_content_to_blocks, tool_call_to_block,
     tool_output_value_to_blocks,
 };
@@ -35,15 +35,8 @@ pub(super) fn build_inference_request(
             .map(crate::inference::http::chat::request::ChatMessage::to_inference_message)
             .collect::<Result<Vec<_>, _>>()?
     } else if let Some(raw_input) = &request.input {
-        let mut input = raw_input.clone();
-        if let Some(items) = input.as_array_mut() {
-            for item in items.iter_mut().filter_map(Value::as_object_mut) {
-                if item.contains_key("role") && !item.contains_key("type") {
-                    item.insert("type".into(), json!("message"));
-                }
-            }
-        }
-        let parsed = serde_json::from_value(input).map_err(|error| error.to_string())?;
+        let parsed: ResponsesInput =
+            serde_json::from_value(raw_input.clone()).map_err(|error| error.to_string())?;
         responses_input_to_messages(&parsed, raw_input.as_array().map(Vec::as_slice))?
     } else {
         return Err("Responses request requires 'input' or 'messages'".to_string());
@@ -73,23 +66,49 @@ pub(super) fn build_inference_request(
         .as_ref()
         .map(|tools| parse_tools(tools))
         .transpose()?;
-    let native_responses =
-        (model.model.api_format == ApiFormat::Responses
-            && model.model.auth_provider.as_deref() != Some("orchard"))
-            || model.model.fallback_route.as_ref().is_some_and(|r| {
-                r.api_format == ApiFormat::Responses && r.auth_provider != "orchard"
-            });
-    if native_responses || model.model.api_format == ApiFormat::Responses {
+    let native_responses = model.model.api_format == ApiFormat::Responses
+        && model.model.auth_provider.as_deref() != Some("orchard")
+        && model.model.target_device.is_none();
+    let route_label = if model.model.auth_provider.as_deref() == Some("orchard")
+        || model.model.target_device.is_some()
+    {
+        "Orchard"
+    } else {
+        model.model.api_format.name()
+    };
+    if !native_responses {
+        crate::inference::reject_native_responses_items(&inference_request.messages, route_label)?;
+    }
+    if native_responses {
         inference_request.responses_tools = request.tools.clone();
-        inference_request.responses_tool_choice = request.tool_choice.clone();
     }
     inference_request.core_tools = tools.filter(|tools| !tools.is_empty());
-    inference_request.tool_choice = request
+    match request
         .tool_choice
         .as_ref()
-        .filter(|choice| !(native_responses && native_tool_choice(choice)))
-        .map(parse_tool_choice)
-        .transpose()?;
+        .filter(|choice| !choice.is_null())
+        .map(parse_responses_tool_choice)
+        .transpose()?
+    {
+        Some(ParsedToolChoice::Core {
+            choice,
+            responses_wire,
+        }) => {
+            inference_request.tool_choice = Some(choice);
+            if native_responses {
+                inference_request.responses_tool_choice = responses_wire;
+            }
+        }
+        Some(ParsedToolChoice::Native(raw)) => {
+            if !native_responses {
+                return Err(format!(
+                    "Native Responses tool_choice is not supported on {route_label} routes"
+                ));
+            }
+            inference_request.responses_tool_choice = Some(raw);
+        }
+        None => {}
+    }
     inference_request.response_format = request.text.clone();
     inference_request.reasoning = request
         .reasoning
@@ -294,6 +313,23 @@ fn responses_input_to_messages(
                     // This surface does not carry a record to the engine; the turn
                     // renders from the text items that follow it.
                     ResponseInputItem::Generation { .. } => {}
+                    ResponseInputItem::Other(value) => {
+                        let kind = value
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        if !crate::inference::responses_wire::is_hosted_response_item(kind) {
+                            return Err(format!("Unsupported Responses input item type '{kind}'"));
+                        }
+                        messages.push(Message {
+                            role: Role::Assistant,
+                            name: None,
+                            reasoning_content: None,
+                            content: vec![ContentBlock::ResponsesItem {
+                                item: value.clone(),
+                            }],
+                        });
+                    }
                 }
             }
             Ok(messages)

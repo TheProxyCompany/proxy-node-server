@@ -227,8 +227,8 @@ pub fn response_input_items(
                 .unwrap_or(false),
         })
     });
-    let items = output.iter().filter_map(|item| match item {
-        ResponseOutputItem::Message(message) => Some(ResponseInputItem::Message {
+    let items = output.iter().map(|item| match item {
+        ResponseOutputItem::Message(message) => ResponseInputItem::Message {
             role: message.role.clone(),
             name: None,
             reasoning_content: None,
@@ -244,18 +244,18 @@ pub fn response_input_items(
             },
             tool_calls: None,
             tool_call_id: None,
-        }),
-        ResponseOutputItem::FunctionCall(call) => Some(ResponseInputItem::FunctionCall {
+        },
+        ResponseOutputItem::FunctionCall(call) => ResponseInputItem::FunctionCall {
             call_id: call.call_id.clone(),
             name: call.name.clone(),
             arguments: call.arguments.clone(),
-        }),
-        ResponseOutputItem::CustomToolCall(call) => Some(ResponseInputItem::CustomToolCall {
+        },
+        ResponseOutputItem::CustomToolCall(call) => ResponseInputItem::CustomToolCall {
             call_id: call.call_id.clone(),
             name: call.name.clone(),
             input: call.input.clone(),
-        }),
-        ResponseOutputItem::Reasoning(reasoning) => Some(ResponseInputItem::Reasoning {
+        },
+        ResponseOutputItem::Reasoning(reasoning) => ResponseInputItem::Reasoning {
             summary: None,
             content: Some(
                 reasoning
@@ -266,8 +266,8 @@ pub fn response_input_items(
             ),
             encrypted_content: reasoning.encrypted_content.clone(),
             provider_metadata: reasoning.provider_metadata.clone(),
-        }),
-        ResponseOutputItem::Other(_) => None,
+        },
+        ResponseOutputItem::Other(value) => ResponseInputItem::Other(value.clone()),
     });
     record.into_iter().chain(items).collect()
 }

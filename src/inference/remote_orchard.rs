@@ -72,6 +72,8 @@ pub async fn stream<P: MeshPoolHost>(
     http: &Client,
     request: &InferenceRequest,
 ) -> Result<InferenceStream, InferenceError> {
+    crate::inference::reject_native_responses_items(&request.messages, "Orchard")
+        .map_err(InferenceError::InvalidRequest)?;
     let target_hex =
         request.model.target_device.as_deref().ok_or_else(|| {
             InferenceError::Internal("remote dispatch without target device".into())
