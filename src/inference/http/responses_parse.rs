@@ -42,8 +42,13 @@ pub(crate) fn tool_output_value_to_blocks(
                             part_is_error = true;
                         }
                         match obj.get("type").and_then(Value::as_str) {
-                            Some("text" | "input_text" | "output_text") => {
-                                let s = obj.get("text").and_then(Value::as_str).unwrap_or_default();
+                            Some("text" | "input_text" | "output_text" | "refusal") => {
+                                let key = if obj["type"] == "refusal" {
+                                    "refusal"
+                                } else {
+                                    "text"
+                                };
+                                let s = obj.get(key).and_then(Value::as_str).unwrap_or_default();
                                 if !s.is_empty() {
                                     if !text.is_empty() {
                                         text.push('\n');
@@ -175,9 +180,13 @@ pub(crate) fn response_content_to_blocks(content: &Value) -> Result<Vec<ContentB
                     continue;
                 };
                 match part_type {
-                    "text" | "input_text" | "output_text" => {
+                    "text" | "input_text" | "output_text" | "refusal" => {
                         let text = part
-                            .get("text")
+                            .get(if part_type == "refusal" {
+                                "refusal"
+                            } else {
+                                "text"
+                            })
                             .and_then(Value::as_str)
                             .unwrap_or_default()
                             .to_string();

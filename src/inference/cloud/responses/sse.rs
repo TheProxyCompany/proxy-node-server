@@ -170,6 +170,14 @@ pub fn parse_sse_event(
                 }
             }
         }
+        "response.refusal.delta" => events.push(
+            parse_event_with_sequence(&json, next_sequence(sequence_number))
+                .map(ResponseEvent::RefusalDelta),
+        ),
+        "response.refusal.done" => events.push(
+            parse_event_with_sequence(&json, next_sequence(sequence_number))
+                .map(ResponseEvent::RefusalDone),
+        ),
         "response.content_part.added" => {
             let seq = next_sequence(sequence_number);
             if let Ok(event) = parse_event_with_sequence::<ContentPartAddedEvent>(&json, seq) {

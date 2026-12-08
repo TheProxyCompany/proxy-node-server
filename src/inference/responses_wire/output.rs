@@ -15,8 +15,6 @@ pub enum OutputStatus {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OutputTextContent {
-    #[serde(rename = "type")]
-    pub content_type: String,
     pub text: String,
     #[serde(default)]
     pub annotations: Vec<Value>,
@@ -24,13 +22,65 @@ pub struct OutputTextContent {
     pub logprobs: Vec<Value>,
 }
 
-impl OutputTextContent {
-    pub fn new(text: impl Into<String>) -> Self {
-        Self {
-            content_type: "output_text".to_string(),
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ResponseContentPart {
+    OutputText(OutputTextContent),
+    Refusal {
+        refusal: String,
+    },
+    #[serde(untagged)]
+    Reasoning(ReasoningContent),
+    #[serde(untagged)]
+    Other(Value),
+}
+
+impl<'de> Deserialize<'de> for ResponseContentPart {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let value = Value::deserialize(deserializer)?;
+        match value
+            .get("type")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::missing_field("type"))?
+        {
+            "output_text" => serde_json::from_value(value)
+                .map(Self::OutputText)
+                .map_err(Error::custom),
+            "reasoning_text" => serde_json::from_value(value)
+                .map(Self::Reasoning)
+                .map_err(Error::custom),
+            "refusal" => Ok(Self::Refusal {
+                refusal: value["refusal"]
+                    .as_str()
+                    .ok_or_else(|| Error::missing_field("refusal"))?
+                    .to_owned(),
+            }),
+            _ => Ok(Self::Other(value)),
+        }
+    }
+}
+
+impl ResponseContentPart {
+    pub fn output_text(text: impl Into<String>) -> Self {
+        Self::OutputText(OutputTextContent {
             text: text.into(),
             annotations: Vec::new(),
             logprobs: Vec::new(),
+        })
+    }
+    pub fn as_text(&self) -> Option<&str> {
+        if let Self::OutputText(part) = self {
+            Some(&part.text)
+        } else {
+            None
+        }
+    }
+    pub fn as_refusal(&self) -> Option<&str> {
+        if let Self::Refusal { refusal } = self {
+            Some(refusal)
+        } else {
+            None
         }
     }
 }
@@ -63,18 +113,21 @@ pub struct OutputMessage {
     pub id: String,
     pub status: OutputStatus,
     pub role: String,
-    pub content: Vec<OutputTextContent>,
+    pub content: Vec<ResponseContentPart>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OutputFunctionCall {
-    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub call_id: String,
     pub name: String,
+    #[serde(default)]
     pub arguments: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Value>,
-    pub status: OutputStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<OutputStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -179,13 +232,16 @@ pub fn response_input_items(
             role: message.role.clone(),
             name: None,
             reasoning_content: None,
-            content: Value::String(
-                message
-                    .content
-                    .iter()
-                    .map(|part| part.text.as_str())
-                    .collect(),
-            ),
+            content: if let Some(text) = message
+                .content
+                .iter()
+                .map(ResponseContentPart::as_text)
+                .collect::<Option<String>>()
+            {
+                Value::String(text)
+            } else {
+                serde_json::json!(message.content)
+            },
             tool_calls: None,
             tool_call_id: None,
         }),

@@ -389,6 +389,8 @@ pub(crate) fn response_event_payload(event: ResponseEvent) -> Result<Value, serd
         ResponseEvent::OutputTextDelta(payload) => {
             add_event_type("response.output_text.delta", payload)
         }
+        ResponseEvent::RefusalDelta(payload) => add_event_type("response.refusal.delta", payload),
+        ResponseEvent::RefusalDone(payload) => add_event_type("response.refusal.done", payload),
         ResponseEvent::OutputTextDone(payload) => {
             add_event_type("response.output_text.done", payload)
         }

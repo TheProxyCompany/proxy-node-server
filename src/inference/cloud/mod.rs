@@ -17,9 +17,9 @@ pub mod responses;
 use crate::inference::responses_wire::{
     FunctionCallArgumentsDeltaEvent, FunctionCallArgumentsDoneEvent, IncompleteDetails,
     OutputFunctionCall, OutputItemAddedEvent, OutputItemDoneEvent, OutputMessage, OutputReasoning,
-    OutputStatus, OutputTextContent, OutputTextDeltaEvent, OutputTextDoneEvent,
-    ReasoningSummaryTextContent, ReasoningSummaryTextDeltaEvent, ReasoningSummaryTextDoneEvent,
-    ResponseCompletedEvent, ResponseCreatedEvent, ResponseEvent, ResponseFailedEvent,
+    OutputStatus, OutputTextDeltaEvent, OutputTextDoneEvent, ReasoningSummaryTextContent,
+    ReasoningSummaryTextDeltaEvent, ReasoningSummaryTextDoneEvent, ResponseCompletedEvent,
+    ResponseContentPart, ResponseCreatedEvent, ResponseEvent, ResponseFailedEvent,
     ResponseInProgressEvent, ResponseIncompleteEvent, ResponseOutputItem, ResponseSnapshot,
     ResponseUsage, StreamErrorDetail, StreamErrorEvent,
 };
@@ -173,7 +173,7 @@ impl MessageState {
             content: if self.text.is_empty() {
                 Vec::new()
             } else {
-                vec![OutputTextContent::new(self.text.clone())]
+                vec![ResponseContentPart::output_text(self.text.clone())]
             },
         })
     }
@@ -193,7 +193,7 @@ pub struct ToolCallState {
 impl ToolCallState {
     fn to_item(&self) -> ResponseOutputItem {
         ResponseOutputItem::FunctionCall(OutputFunctionCall {
-            id: self.item_id.clone(),
+            id: Some(self.item_id.clone()),
             call_id: self.call_id.clone(),
             name: self.name.clone(),
             arguments: if self.completed {
@@ -202,11 +202,11 @@ impl ToolCallState {
                 String::new()
             },
             metadata: self.metadata.clone(),
-            status: if self.completed {
+            status: Some(if self.completed {
                 OutputStatus::Completed
             } else {
                 OutputStatus::InProgress
-            },
+            }),
         })
     }
 }

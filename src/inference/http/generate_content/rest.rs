@@ -57,8 +57,12 @@ pub(crate) fn parts_from_output_items(items: &[ResponseOutputItem]) -> Vec<Value
             }
             ResponseOutputItem::Message(msg) => {
                 for block in &msg.content {
-                    if !block.text.is_empty() {
-                        parts.push(json!({ "text": block.text }));
+                    if let Some(text) = block
+                        .as_text()
+                        .or_else(|| block.as_refusal())
+                        .filter(|s| !s.is_empty())
+                    {
+                        parts.push(json!({ "text": text }));
                     }
                 }
             }

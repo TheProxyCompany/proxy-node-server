@@ -73,7 +73,13 @@ pub(super) fn build_inference_request(
         .as_ref()
         .map(|tools| parse_tools(tools))
         .transpose()?;
-    if model.model.api_format == ApiFormat::Responses {
+    let native_responses =
+        (model.model.api_format == ApiFormat::Responses
+            && model.model.auth_provider.as_deref() != Some("orchard"))
+            || model.model.fallback_route.as_ref().is_some_and(|r| {
+                r.api_format == ApiFormat::Responses && r.auth_provider != "orchard"
+            });
+    if native_responses || model.model.api_format == ApiFormat::Responses {
         inference_request.responses_tools = request.tools.clone();
         inference_request.responses_tool_choice = request.tool_choice.clone();
     }
@@ -81,11 +87,7 @@ pub(super) fn build_inference_request(
     inference_request.tool_choice = request
         .tool_choice
         .as_ref()
-        .filter(|choice| {
-            !(model.model.api_format == ApiFormat::Responses
-                && model.model.auth_provider.as_deref() != Some("orchard")
-                && native_tool_choice(choice))
-        })
+        .filter(|choice| !(native_responses && native_tool_choice(choice)))
         .map(parse_tool_choice)
         .transpose()?;
     inference_request.response_format = request.text.clone();

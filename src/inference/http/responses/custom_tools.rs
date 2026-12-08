@@ -11,7 +11,7 @@ struct WrappedInput {
 
 pub(super) struct CustomTools {
     names: HashSet<String>,
-    pending: HashSet<String>,
+    pending: HashSet<u32>,
 }
 
 impl CustomTools {
@@ -36,18 +36,20 @@ impl CustomTools {
             return Ok(());
         }
         let input = if call.arguments.is_empty()
-            && call.status == crate::inference::OutputStatus::InProgress
+            && call
+                .status
+                .is_none_or(|s| s == crate::inference::OutputStatus::InProgress)
         {
             String::new()
         } else {
             Self::unwrap(&call.arguments)?
         };
         *item = ResponseOutputItem::CustomToolCall(OutputCustomToolCall {
-            id: Some(call.id.clone()),
+            id: call.id.clone(),
             call_id: call.call_id.clone(),
             name: call.name.clone(),
             input,
-            status: Some(call.status),
+            status: call.status,
         });
         Ok(())
     }
@@ -68,20 +70,22 @@ impl CustomTools {
                 if let ResponseOutputItem::FunctionCall(call) = &e.item
                     && self.names.contains(&call.name)
                 {
-                    self.pending.insert(call.id.clone());
+                    self.pending.insert(e.output_index);
                 }
                 self.item(&mut e.item)?;
             }
             ResponseEvent::OutputItemDone(e) => {
-                if let ResponseOutputItem::FunctionCall(call) = &e.item {
-                    self.pending.remove(&call.id);
-                }
+                self.pending.remove(&e.output_index);
                 self.item(&mut e.item)?;
             }
-            ResponseEvent::FunctionCallArgumentsDelta(e) if self.pending.contains(&e.item_id) => {
+            ResponseEvent::FunctionCallArgumentsDelta(e)
+                if self.pending.contains(&e.output_index) =>
+            {
                 return Ok(false);
             }
-            ResponseEvent::FunctionCallArgumentsDone(e) if self.pending.contains(&e.item_id) => {
+            ResponseEvent::FunctionCallArgumentsDone(e)
+                if self.pending.contains(&e.output_index) =>
+            {
                 *event = ResponseEvent::CustomToolCallInputDone(CustomToolCallInputDoneEvent {
                     item_id: e.item_id.clone(),
                     output_index: e.output_index,

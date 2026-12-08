@@ -270,7 +270,7 @@ fn convert_response_to_choice(response: &ResponseObject, index: usize) -> Comple
                     message
                         .content
                         .iter()
-                        .map(|part| part.text.as_str())
+                        .filter_map(|part| part.as_text().or_else(|| part.as_refusal()))
                         .collect::<String>(),
                 ),
                 _ => None,

@@ -172,13 +172,6 @@ pub struct ResponseSnapshot {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum ResponseContentPart {
-    OutputText(OutputTextContent),
-    Reasoning(ReasoningContent),
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResponseCreatedEvent {
     pub sequence_number: u64,
     pub response: ResponseSnapshot,
@@ -310,6 +303,24 @@ pub struct CustomToolCallInputDeltaEvent {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RefusalDeltaEvent {
+    pub sequence_number: u64,
+    pub item_id: String,
+    pub output_index: u32,
+    pub content_index: u32,
+    pub delta: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RefusalDoneEvent {
+    pub sequence_number: u64,
+    pub item_id: String,
+    pub output_index: u32,
+    pub content_index: u32,
+    pub refusal: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReasoningDeltaEvent {
     pub sequence_number: u64,
     pub item_id: String,
@@ -369,6 +380,8 @@ pub enum ResponseEvent {
     OutputItemDone(OutputItemDoneEvent),
     ContentPartAdded(ContentPartAddedEvent),
     ContentPartDone(ContentPartDoneEvent),
+    RefusalDelta(RefusalDeltaEvent),
+    RefusalDone(RefusalDoneEvent),
     OutputTextDelta(OutputTextDeltaEvent),
     OutputTextDone(OutputTextDoneEvent),
     OutputToken(OutputTokenEvent),
@@ -396,6 +409,8 @@ impl ResponseEvent {
             Self::OutputItemDone(_) => "response.output_item.done",
             Self::ContentPartAdded(_) => "response.content_part.added",
             Self::ContentPartDone(_) => "response.content_part.done",
+            Self::RefusalDelta(_) => "response.refusal.delta",
+            Self::RefusalDone(_) => "response.refusal.done",
             Self::OutputTextDelta(_) => "response.output_text.delta",
             Self::OutputTextDone(_) => "response.output_text.done",
             Self::OutputToken(_) => "response.output_token",
