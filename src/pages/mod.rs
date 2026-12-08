@@ -135,6 +135,9 @@ pub struct PageIndexEntry {
     pub visibility: publish::Visibility,
 }
 
+pub type PagesProfileHandler =
+    Arc<dyn Fn(bool, &Method, &HeaderMap) -> axum::response::Response + Send + Sync>;
+
 /// The on-disk pages store, `<data_dir>/pages`.
 #[derive(Clone)]
 pub struct PagesStore {
@@ -146,7 +149,7 @@ pub struct PagesStore {
     device_tag: Option<String>,
     /// Optional database pool for reading public agents, parties, and the
     /// owner's display name for `_profile.json`.
-    profile_handler: Option<Arc<dyn Fn() -> axum::response::Response + Send + Sync>>,
+    profile_handler: Option<PagesProfileHandler>,
 }
 
 impl std::fmt::Debug for PagesStore {
@@ -170,17 +173,12 @@ impl PagesStore {
         }
     }
 
-    pub fn with_profile_handler(
-        mut self,
-        handler: Arc<dyn Fn() -> axum::response::Response + Send + Sync>,
-    ) -> Self {
+    pub fn with_profile_handler(mut self, handler: PagesProfileHandler) -> Self {
         self.profile_handler = Some(handler);
         self
     }
 
-    pub fn profile_handler(
-        &self,
-    ) -> Option<&Arc<dyn Fn() -> axum::response::Response + Send + Sync>> {
+    pub fn profile_handler(&self) -> Option<&PagesProfileHandler> {
         self.profile_handler.as_ref()
     }
 

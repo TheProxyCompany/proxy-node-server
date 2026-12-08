@@ -103,7 +103,7 @@ impl PagesStore {
     /// Write `pages.json` atomically: a request never observes a
     /// half-written listing, and a crash leaves either the old file or the
     /// new one. Caller holds [`PAGES_STORE_LOCK`].
-    pub(crate) fn write_index(&self, entries: &[PageIndexEntry]) -> Result<(), SqliteError> {
+    pub fn write_index(&self, entries: &[PageIndexEntry]) -> Result<(), SqliteError> {
         self.ensure_root_dir()?;
         let bytes = serde_json::to_vec_pretty(entries)?;
         let temp = self
@@ -122,7 +122,7 @@ impl PagesStore {
     /// place, so a request sees the old bundle or the new one, never a
     /// missing or half-copied one. A failed second rename puts the old
     /// bundle back. Caller holds [`PAGES_STORE_LOCK`].
-    pub(crate) fn swap_in(&self, staging: &Path, slug: &str) -> Result<(), SqliteError> {
+    pub fn swap_in(&self, staging: &Path, slug: &str) -> Result<(), SqliteError> {
         if !is_valid_slug(slug) {
             return Err(SqliteError::InvalidArgument(format!(
                 "invalid slug '{slug}'"
@@ -159,7 +159,7 @@ impl PagesStore {
 
     /// Record that `slug` was removed on purpose (locally or by an observed
     /// mesh tombstone), so its 404 can say so. Caller holds the lock.
-    pub(crate) fn mark_removed(&self, slug: &str) -> Result<(), SqliteError> {
+    pub fn mark_removed(&self, slug: &str) -> Result<(), SqliteError> {
         if !is_valid_slug(slug) {
             return Err(SqliteError::InvalidArgument(format!(
                 "invalid slug '{slug}'"
@@ -173,14 +173,14 @@ impl PagesStore {
 
     /// Drop the removed marker (a publish or a landed replica resurrects the
     /// slug). Best effort; a missing marker is the common case.
-    pub(crate) fn clear_removed(&self, slug: &str) {
+    pub fn clear_removed(&self, slug: &str) {
         if is_valid_slug(slug) {
             let _ = std::fs::remove_file(self.removed_marker(slug));
         }
     }
 
     /// Whether `slug` carries a removed marker. One `stat`.
-    pub(crate) fn is_removed(&self, slug: &str) -> bool {
+    pub fn is_removed(&self, slug: &str) -> bool {
         is_valid_slug(slug) && self.removed_marker(slug).is_file()
     }
 
@@ -226,7 +226,7 @@ impl PagesStore {
 
     /// Every store-root child directory named like a slug that holds a
     /// `page.json`, sorted. A missing root reads as empty.
-    pub(crate) fn slug_dirs(&self) -> Vec<String> {
+    pub fn slug_dirs(&self) -> Vec<String> {
         child_names(&self.root, |entry| {
             entry.is_dir() && entry.join(PAGE_MANIFEST_FILE).is_file()
         })
@@ -236,7 +236,7 @@ impl PagesStore {
     }
 
     /// The exact bytes of `<slug>/page.json`, when the bundle is on disk.
-    pub(crate) fn read_manifest_bytes(&self, slug: &str) -> Option<Vec<u8>> {
+    pub fn read_manifest_bytes(&self, slug: &str) -> Option<Vec<u8>> {
         if !is_valid_slug(slug) {
             return None;
         }
@@ -382,7 +382,7 @@ pub(crate) fn store_bundle_content(
 }
 
 /// The `username` of the first `isEnabled` entry in the app's domain store.
-pub(crate) fn enabled_domain_username(path: &Path) -> Option<String> {
+pub fn enabled_domain_username(path: &Path) -> Option<String> {
     let entries: Vec<Value> = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
     entries
         .iter()

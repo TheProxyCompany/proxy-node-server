@@ -191,13 +191,13 @@ impl FireRequest {
     }
 }
 
-pub(super) enum EnvelopeError {
+pub enum EnvelopeError {
     Malformed(String),
     Unauthorized(String),
     Registry(SqliteError),
 }
 
-pub(super) fn seal_signed_envelope<T: Serialize>(
+pub fn seal_signed_envelope<T: Serialize>(
     identity: &DeviceIdentity,
     clock: &NodeClock,
     store_id: &str,
@@ -220,7 +220,7 @@ pub(super) fn seal_signed_envelope<T: Serialize>(
         .map_err(|error| SqliteError::Other(format!("encode {label} envelope: {error}")))
 }
 
-pub(super) fn verify_signed_envelope(
+pub fn verify_signed_envelope(
     pool: &impl MeshPoolHost,
     store_id: &str,
     bytes: &[u8],
@@ -444,7 +444,7 @@ impl ReplayGuard {
         seen.get(id).is_some_and(|expires| *expires > now)
     }
 
-    pub(super) fn record_first_sighting(&self, id: OpId) -> bool {
+    pub fn record_first_sighting(&self, id: OpId) -> bool {
         let Ok(mut seen) = self.seen.lock() else {
             return false;
         };
@@ -716,7 +716,7 @@ pub fn base_url_host(base_url: &str) -> String {
         .unwrap_or_else(|| base_url.to_string())
 }
 
-pub(super) async fn post_signed_envelope(
+pub async fn post_signed_envelope(
     base_url: &str,
     route: &str,
     label: &str,

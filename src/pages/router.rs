@@ -1,9 +1,14 @@
 #![allow(unused_imports)]
 use super::*;
 
-async fn serve_profile_json(State(endpoint): State<Arc<Endpoint>>) -> Response {
+async fn serve_profile_json(
+    State(endpoint): State<Arc<Endpoint>>,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
+    let public = endpoint.is_public(&headers);
     if let Some(handler) = endpoint.store.profile_handler() {
-        return handler();
+        return handler(public, &method, &headers);
     }
     (StatusCode::NOT_FOUND, "profile unavailable").into_response()
 }
@@ -251,7 +256,7 @@ pub(crate) fn read_manifest(
     Some((serde_json::from_slice(&bytes).ok(), version))
 }
 
-pub(crate) fn head_response(len: u64) -> Response {
+pub fn head_response(len: u64) -> Response {
     let mut response = Body::empty().into_response();
     response
         .headers_mut()
@@ -261,7 +266,7 @@ pub(crate) fn head_response(len: u64) -> Response {
 
 /// A plain 404. `no-store` keeps any cache between the edge and this Mac
 /// from replaying one Mac's "not here" to the walk over the others.
-pub(crate) fn not_found() -> Response {
+pub fn not_found() -> Response {
     (
         StatusCode::NOT_FOUND,
         [
@@ -275,14 +280,14 @@ pub(crate) fn not_found() -> Response {
 
 /// [`not_found`] stamped with the store's device tag and, when `removed`,
 /// with [`PAGES_STATE_HEADER`]`: removed`.
-pub(crate) fn not_found_from(store: &PagesStore, removed: bool) -> Response {
+pub fn not_found_from(store: &PagesStore, removed: bool) -> Response {
     not_found_with(store, removed.then_some("removed"))
 }
 
 /// [`not_found`] stamped with the store's device tag and, when `state` is
 /// given, with [`PAGES_STATE_HEADER`] (`removed` or `draft`: both tell the
 /// edge to drop any copy it holds).
-pub(crate) fn not_found_with(store: &PagesStore, state: Option<&'static str>) -> Response {
+pub fn not_found_with(store: &PagesStore, state: Option<&'static str>) -> Response {
     let mut response = not_found();
     stamp_device_tag(&mut response, store);
     if let Some(state) = state {
@@ -307,7 +312,7 @@ pub(crate) fn stamp_device_tag(response: &mut Response, store: &PagesStore) {
 /// the device tag and the bundle version when known. Every 200, 304 and
 /// HEAD answer passes through here, so the sandbox CSP is set at one choke
 /// point, as the router does at the edge.
-pub(crate) fn with_page_headers(
+pub fn with_page_headers(
     mut response: Response,
     relative_path: &str,
     etag: &str,
@@ -354,7 +359,7 @@ pub(crate) fn with_page_headers(
 
 /// RFC 9110 `If-None-Match`: `*`, or a comma-separated list of entity tags,
 /// compared weakly (a `W/` prefix on the request side still matches).
-pub(crate) fn if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
+pub fn if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
     let Some(value) = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|value| value.to_str().ok())
