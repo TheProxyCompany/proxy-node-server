@@ -43,7 +43,7 @@ pub(crate) static PAGES_STORE_LOCK: Mutex<()> = Mutex::new(());
 /// Acquire [`PAGES_STORE_LOCK`], recovering from poisoning: the guard
 /// protects filesystem ordering, not in-memory invariants, so a panic under
 /// it leaves nothing to repair.
-pub(crate) fn store_guard() -> MutexGuard<'static, ()> {
+pub fn store_guard() -> MutexGuard<'static, ()> {
     PAGES_STORE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
