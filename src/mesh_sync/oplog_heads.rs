@@ -1,31 +1,7 @@
-//! Materialized LWW winner per `(store, table, row_pk)` delegated to `proxy-node-server`.
-
-use crate::{OpId, OrderKey, SignedOp};
-use rusqlite::{OptionalExtension, params};
-
+use crate::OrderKey;
 use crate::sqlite::SqliteError;
-
-pub fn upsert_head(
-    conn: &rusqlite::Connection,
-    op: &SignedOp,
-    table: &str,
-    row_pk: &str,
-) -> Result<(), SqliteError> {
-    crate::sqlite::oplog_heads::upsert_head(conn, op, table, row_pk)
-}
-
-pub fn demote_head(conn: &rusqlite::Connection, op_id: &OpId) -> Result<(), SqliteError> {
-    crate::sqlite::oplog_heads::demote_head(conn, op_id)
-}
-
-pub fn rebuild_head(
-    conn: &rusqlite::Connection,
-    store: &str,
-    table: &str,
-    row_pk: &str,
-) -> Result<(), SqliteError> {
-    crate::sqlite::oplog_heads::rebuild_head(conn, store, table, row_pk)
-}
+pub use crate::sqlite::oplog_heads::{demote_head, rebuild_head, upsert_head};
+use rusqlite::{OptionalExtension, params};
 
 /// Whether `(store, table, row_pk)` already holds a materialized head in
 /// `oplog_heads` at or above `order_key` whose historical `oplog` backing was

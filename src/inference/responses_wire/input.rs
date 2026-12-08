@@ -29,6 +29,12 @@ pub enum ResponseInputItem {
         name: String,
         arguments: String,
     },
+    CustomToolCall {
+        call_id: String,
+        name: String,
+        input: String,
+    },
+    #[serde(alias = "custom_tool_call_output")]
     FunctionCallOutput {
         call_id: String,
         output: FunctionCallOutputContent,
@@ -281,7 +287,18 @@ impl ResponsesRequest {
                             call_id,
                             name,
                             arguments,
+                        }
+                        | ResponseInputItem::CustomToolCall {
+                            call_id,
+                            name,
+                            input: arguments,
                         } => {
+                            let arguments = match item {
+                                ResponseInputItem::CustomToolCall { input, .. } => {
+                                    serde_json::json!({"input":input}).to_string()
+                                }
+                                _ => arguments.clone(),
+                            };
                             let call = serde_json::json!({
                                 "id": call_id,
                                 "type": "function",

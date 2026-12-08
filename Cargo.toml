@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.96"
 license = "Apache-2.0"
 repository = "https://github.com/TheProxyCompany/proxy-node-server"
-description = "Signed op-log replication engine for the Proxy device mesh."
+description = "Portable Proxy node runtime for device replication, content storage, inference, and agent hosting."
 
 [lib]
 name = "proxy_node_server"

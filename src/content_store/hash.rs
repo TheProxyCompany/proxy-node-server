@@ -18,7 +18,7 @@ pub fn extract_extension(filename: &str) -> Option<String> {
         .map(|ext| ext.to_lowercase())
 }
 
-fn atomic_write_blob(target: &Path, data: &[u8]) -> std::io::Result<()> {
+pub(super) fn atomic_write_blob(target: &Path, data: &[u8]) -> std::io::Result<()> {
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     let tmp = parent.join(format!(
@@ -26,12 +26,14 @@ fn atomic_write_blob(target: &Path, data: &[u8]) -> std::io::Result<()> {
         std::process::id(),
         uuid::Uuid::new_v4()
     ));
-    {
-        let mut file = fs::File::create(&tmp)?;
-        file.write_all(data)?;
-        file.sync_all()?;
+    let mut file = fs::File::create_new(&tmp)?;
+    let result = file.write_all(data).and_then(|()| file.sync_all());
+    drop(file);
+    let result = result.and_then(|()| fs::rename(&tmp, target));
+    if result.is_err() {
+        fs::remove_file(tmp)?;
     }
-    fs::rename(&tmp, target)
+    result
 }
 
 pub fn store_bytes_in_dir(
@@ -39,6 +41,12 @@ pub fn store_bytes_in_dir(
     data: &[u8],
     extension: &str,
 ) -> std::io::Result<ContentRef> {
+    if extension.contains(['/', '\\', '\0']) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid content extension",
+        ));
+    }
     let hash = compute_hash(data);
     let filename = format!("{hash}.{extension}");
     fs::create_dir_all(content_dir)?;

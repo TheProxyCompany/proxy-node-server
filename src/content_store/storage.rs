@@ -58,15 +58,29 @@ pub fn attachment_reference(sha: &str, filename: Option<&str>, mime_type: Option
     format!("{}.{}", sha, extension)
 }
 
+fn content_filename(reference: &str) -> Result<&str, ContentError> {
+    let name = reference
+        .strip_prefix("proxy://content/")
+        .unwrap_or(reference);
+    if name.contains(['/', '\\', '\0'])
+        || Path::new(name).file_name().and_then(|v| v.to_str()) != Some(name)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid content filename",
+        )
+        .into());
+    }
+    Ok(name)
+}
+
 /// Get the filesystem path for a content reference
 ///
 /// Accepts either:
 /// - Full URI: `proxy://content/abc123.png`
 /// - Just the filename: `abc123.png`
 pub fn get_path(data_dir: &Path, reference: &str) -> Result<PathBuf, ContentError> {
-    let filename = reference
-        .strip_prefix("proxy://content/")
-        .unwrap_or(reference);
+    let filename = content_filename(reference)?;
 
     let path = content_dir(data_dir)?.join(filename);
 
@@ -81,9 +95,7 @@ pub fn get_path(data_dir: &Path, reference: &str) -> Result<PathBuf, ContentErro
 ///
 /// Accepts either full URI or filename.
 pub fn exists(data_dir: &Path, reference: &str) -> Result<bool, ContentError> {
-    let filename = reference
-        .strip_prefix("proxy://content/")
-        .unwrap_or(reference);
+    let filename = content_filename(reference)?;
 
     let path = content_dir(data_dir)?.join(filename);
     Ok(path.exists())
@@ -117,9 +129,7 @@ pub async fn read_or_fetch(
     expected_sha: &str,
     peer_base_urls: &[String],
 ) -> Result<Vec<u8>, ContentError> {
-    let filename = reference
-        .strip_prefix("proxy://content/")
-        .unwrap_or(reference);
+    let filename = content_filename(reference)?;
     let path = content_dir(data_dir)?.join(filename);
 
     if let Ok(bytes) = fs::read(&path) {
@@ -176,8 +186,7 @@ pub async fn read_or_fetch(
             continue;
         }
 
-        fs::create_dir_all(content_dir(data_dir)?)?;
-        fs::write(&path, &bytes)?;
+        super::hash::atomic_write_blob(&path, &bytes)?;
 
         PEER_FETCH_HIT_COUNT.fetch_add(1, Ordering::Relaxed);
         tracing::info!(

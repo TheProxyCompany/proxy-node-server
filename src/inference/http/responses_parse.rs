@@ -291,8 +291,16 @@ pub(crate) fn parse_tools(tools: &[Value]) -> Result<Vec<Tool>, String> {
             .get("type")
             .and_then(Value::as_str)
             .unwrap_or("function");
-        if tool_type != "function" {
-            return Err(format!("Unsupported Responses tool type '{tool_type}'"));
+        match tool_type {
+            "function" | "custom" => {}
+            "web_search"
+            | "web_search_preview"
+            | "file_search"
+            | "code_interpreter"
+            | "computer_use_preview"
+            | "image_generation"
+            | "mcp" => continue,
+            other => return Err(format!("Unsupported Responses tool type '{other}'")),
         }
         let fn_obj = object
             .get("function")
@@ -302,10 +310,14 @@ pub(crate) fn parse_tools(tools: &[Value]) -> Result<Vec<Tool>, String> {
             .get("name")
             .and_then(Value::as_str)
             .ok_or_else(|| "Function tool is missing name".to_string())?;
-        let parameters = fn_obj
-            .get("parameters")
-            .cloned()
-            .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+        let parameters = if tool_type == "custom" {
+            json!({"type":"object", "properties":{"input":{"type":"string"}}, "required":["input"]})
+        } else {
+            fn_obj
+                .get("parameters")
+                .cloned()
+                .unwrap_or_else(|| json!({ "type": "object", "properties": {} }))
+        };
         parsed.push(Tool {
             name: name.to_string(),
             description: fn_obj
@@ -352,7 +364,7 @@ pub(crate) fn parse_role(role: &str) -> Result<Role, String> {
     match role.trim().to_ascii_lowercase().as_str() {
         "user" => Ok(Role::User),
         "assistant" => Ok(Role::Assistant),
-        "system" => Ok(Role::System),
+        "system" | "developer" => Ok(Role::System),
         other => Err(format!("Unsupported role '{other}'.")),
     }
 }
