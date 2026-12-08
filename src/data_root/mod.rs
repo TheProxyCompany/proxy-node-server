@@ -2,6 +2,7 @@
 //! `config.json` persistence, panic log hook, and subprocess environment.
 
 pub mod hw_uuid;
+pub mod portable_path;
 pub mod process_env;
 
 use std::fs;

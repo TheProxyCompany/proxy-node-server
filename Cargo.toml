@@ -29,8 +29,11 @@ discovery-tailscale = ["discovery", "dep:futures-util", "tokio?/process"]
 # Pulls in clap for the multi-machine `bench_mesh` example's CLI.
 harness = ["pull-http", "dep:clap"]
 sqlite = ["dep:rusqlite", "dep:chrono"]
-node-host = ["pull-http", "sqlite", "dep:bytes", "dep:chrono-tz", "dep:dirs",
-    "dep:hex", "dep:iana-time-zone", "dep:notify", "dep:regex", "dep:toml", "dep:uuid", "dep:worktrunk"]
+node-host = ["pull-http", "sqlite", "dep:async-stream", "dep:bytes", "dep:chrono-tz", "dep:dirs",
+    "dep:futures", "dep:hex", "dep:html2text", "dep:iana-time-zone", "dep:notify", "dep:once_cell", "dep:parking_lot",
+    "dep:regex", "dep:serde_yaml", "dep:tokio-tungstenite",
+    "dep:toml", "dep:tower", "dep:tower-http", "dep:unsafe-libyaml", "dep:urlencoding",
+    "dep:core-foundation", "dep:security-framework", "dep:uuid", "dep:worktrunk"]
 
 [dependencies]
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
@@ -69,6 +72,17 @@ regex = { version = "1", optional = true }
 toml = { version = "0.8", optional = true }
 uuid = { version = "1", features = ["v4", "v5"], optional = true }
 worktrunk = { version = "=0.70.0", default-features = false, optional = true }
+html2text = { version = "0.14", optional = true }
+serde_yaml = { version = "0.9", optional = true }
+unsafe-libyaml = { version = "0.2", optional = true }
+futures = { version = "0.3", optional = true }
+urlencoding = { version = "2.1", optional = true }
+tower = { version = "0.5", optional = true }
+tower-http = { version = "0.6", features = ["cors"], optional = true }
+async-stream = { version = "0.3", optional = true }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"], optional = true }
+once_cell = { version = "1", optional = true }
+parking_lot = { version = "0.12", optional = true }
 
 [dev-dependencies]
 tempfile = "3"
@@ -93,3 +107,7 @@ required-features = ["harness"]
 [[example]]
 name = "bench_mesh"
 required-features = ["harness"]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = { version = "0.10", optional = true }
+security-framework = { version = "3", optional = true }
