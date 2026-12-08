@@ -69,6 +69,7 @@ pub(crate) fn parts_from_output_items(items: &[ResponseOutputItem]) -> Vec<Value
                     fc.metadata.as_ref(),
                 ));
             }
+            ResponseOutputItem::Other(_) => {}
         }
     }
     parts
@@ -280,7 +281,7 @@ impl GeminiStreamAdapter {
                         self.emitted_any_parts = true;
                         vec![self.candidate_chunk(vec![json!({"functionCall":{"name":call.name,"args":{"input":call.input}}})],None)]
                     }
-                    ResponseOutputItem::Message(_) => Vec::new(),
+                    ResponseOutputItem::Message(_) | ResponseOutputItem::Other(_) => Vec::new(),
                 }
             }
             ResponseEvent::ResponseCompleted(ev) => {

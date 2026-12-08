@@ -79,12 +79,13 @@ pub struct OutputFunctionCall {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OutputCustomToolCall {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     pub call_id: String,
     pub name: String,
+    #[serde(default)]
     pub input: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<OutputStatus>,
 }
 
@@ -105,13 +106,55 @@ pub struct OutputReasoning {
     pub provider_metadata: Option<Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ResponseOutputItem {
     Message(OutputMessage),
     FunctionCall(OutputFunctionCall),
     CustomToolCall(OutputCustomToolCall),
     Reasoning(OutputReasoning),
+    /// Any hosted or provider-specific Responses output item (for example
+    /// `web_search_call`, `file_search_call`, `code_interpreter_call`, `mcp_call`)
+    /// preserved verbatim so terminal snapshots never drop unknown `"type"` tags.
+    Other(Value),
+}
+
+impl Serialize for ResponseOutputItem {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum Tagged<'a> {
+            Message(&'a OutputMessage),
+            FunctionCall(&'a OutputFunctionCall),
+            CustomToolCall(&'a OutputCustomToolCall),
+            Reasoning(&'a OutputReasoning),
+        }
+
+        match self {
+            Self::Message(v) => Tagged::Message(v).serialize(serializer),
+            Self::FunctionCall(v) => Tagged::FunctionCall(v).serialize(serializer),
+            Self::CustomToolCall(v) => Tagged::CustomToolCall(v).serialize(serializer),
+            Self::Reasoning(v) => Tagged::Reasoning(v).serialize(serializer),
+            Self::Other(v) => v.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ResponseOutputItem {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        let kind = value
+            .get("type")
+            .and_then(Value::as_str)
+            .ok_or_else(|| serde::de::Error::missing_field("type"))?;
+        match kind {
+            "message" => serde_json::from_value(value).map(Self::Message),
+            "function_call" => serde_json::from_value(value).map(Self::FunctionCall),
+            "custom_tool_call" => serde_json::from_value(value).map(Self::CustomToolCall),
+            "reasoning" => serde_json::from_value(value).map(Self::Reasoning),
+            _ => return Ok(Self::Other(value)),
+        }
+        .map_err(serde::de::Error::custom)
+    }
 }
 
 /// The input items that carry a finished response into the next request: its
@@ -131,8 +174,8 @@ pub fn response_input_items(
                 .unwrap_or(false),
         })
     });
-    let items = output.iter().map(|item| match item {
-        ResponseOutputItem::Message(message) => ResponseInputItem::Message {
+    let items = output.iter().filter_map(|item| match item {
+        ResponseOutputItem::Message(message) => Some(ResponseInputItem::Message {
             role: message.role.clone(),
             name: None,
             reasoning_content: None,
@@ -145,18 +188,18 @@ pub fn response_input_items(
             ),
             tool_calls: None,
             tool_call_id: None,
-        },
-        ResponseOutputItem::FunctionCall(call) => ResponseInputItem::FunctionCall {
+        }),
+        ResponseOutputItem::FunctionCall(call) => Some(ResponseInputItem::FunctionCall {
             call_id: call.call_id.clone(),
             name: call.name.clone(),
             arguments: call.arguments.clone(),
-        },
-        ResponseOutputItem::CustomToolCall(call) => ResponseInputItem::CustomToolCall {
+        }),
+        ResponseOutputItem::CustomToolCall(call) => Some(ResponseInputItem::CustomToolCall {
             call_id: call.call_id.clone(),
             name: call.name.clone(),
             input: call.input.clone(),
-        },
-        ResponseOutputItem::Reasoning(reasoning) => ResponseInputItem::Reasoning {
+        }),
+        ResponseOutputItem::Reasoning(reasoning) => Some(ResponseInputItem::Reasoning {
             summary: None,
             content: Some(
                 reasoning
@@ -167,18 +210,23 @@ pub fn response_input_items(
             ),
             encrypted_content: reasoning.encrypted_content.clone(),
             provider_metadata: reasoning.provider_metadata.clone(),
-        },
+        }),
+        ResponseOutputItem::Other(_) => None,
     });
     record.into_iter().chain(items).collect()
 }
 
 impl ResponseOutputItem {
-    pub fn item_type(&self) -> &'static str {
+    pub fn item_type(&self) -> &str {
         match self {
             Self::Message(_) => "message",
             Self::CustomToolCall(_) => "custom_tool_call",
             Self::FunctionCall(_) => "function_call",
             Self::Reasoning(_) => "reasoning",
+            Self::Other(value) => value
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown"),
         }
     }
 }
