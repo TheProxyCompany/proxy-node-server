@@ -11,6 +11,14 @@ use tokio::sync::Mutex as AsyncMutex;
 
 pub(crate) const TOKEN_REFRESH_SKEW_SECS: i64 = 60;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodexCredentialsStoreMode {
+    Auto,
+    File,
+    Keyring,
+    Ephemeral,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CodexOAuthToken {
     pub access_token: String,
@@ -51,23 +59,128 @@ pub fn resolve_codex_home(explicit: Option<&Path>) -> Option<PathBuf> {
         .map(|h| PathBuf::from(h).join(".codex"))
 }
 
+pub fn read_codex_credentials_store_mode(codex_dir: &Path) -> CodexCredentialsStoreMode {
+    let Ok(raw) = std::fs::read_to_string(codex_dir.join("config.toml")) else {
+        return CodexCredentialsStoreMode::Auto;
+    };
+    for line in raw.lines() {
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            break;
+        }
+        let Some((key, val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if key.trim() != "cli_auth_credentials_store" {
+            continue;
+        }
+        let unquoted = val.trim().trim_matches('"').trim_matches('\'');
+        return match unquoted.to_ascii_lowercase().as_str() {
+            "file" => CodexCredentialsStoreMode::File,
+            "keyring" | "keychain" => CodexCredentialsStoreMode::Keyring,
+            "ephemeral" => CodexCredentialsStoreMode::Ephemeral,
+            _ => CodexCredentialsStoreMode::Auto,
+        };
+    }
+    CodexCredentialsStoreMode::Auto
+}
+
 pub fn has_live_codex_oauth(codex_home: Option<&Path>) -> bool {
     read_local_codex_oauth_token(codex_home).is_some_and(|token| token.is_live())
 }
 
 pub fn read_local_codex_oauth_token(codex_home: Option<&Path>) -> Option<CodexOAuthToken> {
+    let allow_keychain = codex_home.is_none()
+        && std::env::var_os("CODEX_HOME").is_none_or(|v| v.is_empty())
+        && is_os_default_home();
+    read_codex_oauth_token_with_keychain_reader(codex_home, allow_keychain, || {
+        #[cfg(target_os = "macos")]
+        {
+            read_macos_keychain_codex_auth()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
+        }
+    })
+}
+
+pub fn read_codex_oauth_token_with_keychain_reader<K>(
+    codex_home: Option<&Path>,
+    allow_keychain: bool,
+    read_keychain: K,
+) -> Option<CodexOAuthToken>
+where
+    K: FnOnce() -> Option<CodexOAuthToken>,
+{
     let dir = resolve_codex_home(codex_home)?;
-    if let Some(token) = std::fs::read(dir.join("auth.json"))
-        .ok()
-        .and_then(|b| parse_codex_auth_json(&b))
-    {
-        return Some(token);
+    let mode = read_codex_credentials_store_mode(&dir);
+    let read_file = || {
+        std::fs::read(dir.join("auth.json"))
+            .ok()
+            .and_then(|b| parse_codex_auth_json(&b))
+    };
+    match mode {
+        CodexCredentialsStoreMode::Ephemeral => None,
+        CodexCredentialsStoreMode::File => read_file(),
+        CodexCredentialsStoreMode::Keyring => allow_keychain.then(read_keychain).flatten(),
+        CodexCredentialsStoreMode::Auto => {
+            let file_tok = read_file();
+            if !allow_keychain {
+                return file_tok;
+            }
+            let kc_tok = read_keychain();
+            select_auto_store_token(file_tok, kc_tok)
+        }
     }
-    #[cfg(target_os = "macos")]
-    if codex_home.is_none() && std::env::var_os("CODEX_HOME").is_none() {
-        return read_macos_keychain_codex_auth();
+}
+
+fn select_auto_store_token(
+    file_tok: Option<CodexOAuthToken>,
+    kc_tok: Option<CodexOAuthToken>,
+) -> Option<CodexOAuthToken> {
+    match (file_tok, kc_tok) {
+        (None, kc) => kc,
+        (Some(f), None) => Some(f),
+        (Some(f), Some(k)) => {
+            if let (Some(fa), Some(ka)) = (&f.account_id, &k.account_id) {
+                if fa != ka {
+                    return Some(f);
+                }
+            }
+            let rank = |t: &CodexOAuthToken| {
+                (
+                    !t.is_expired_with_skew(TOKEN_REFRESH_SKEW_SECS),
+                    t.is_live(),
+                    t.expires_at_unix.unwrap_or(i64::MIN),
+                )
+            };
+            if rank(&k) >= rank(&f) {
+                Some(k)
+            } else {
+                Some(f)
+            }
+        }
     }
-    None
+}
+
+fn is_os_default_home() -> bool {
+    let Some(env_home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) else {
+        return false;
+    };
+    #[cfg(unix)]
+    unsafe {
+        let pwd = libc::getpwuid(libc::getuid());
+        if !pwd.is_null() && !(*pwd).pw_dir.is_null() {
+            let os_home = std::ffi::CStr::from_ptr((*pwd).pw_dir);
+            let os_str = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(os_home.to_bytes());
+            return Path::new(&env_home) == Path::new(os_str);
+        }
+    }
+    true
 }
 
 pub fn parse_codex_auth_json(bytes: &[u8]) -> Option<CodexOAuthToken> {

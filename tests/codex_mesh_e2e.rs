@@ -238,4 +238,83 @@ async fn concurrent_401_coalesces_to_single_refresh_callback() {
         j.await.unwrap();
     }
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    assert!(proxy_node_server::codex_mesh::should_failover_peer_status(429));
+    assert!(!proxy_node_server::codex_mesh::should_failover_peer_status(400));
+
+    let isolated = tempfile::tempdir().unwrap();
+    let make_auth = |_tok: &str, acct: &str, exp: i64| {
+        let payload = base64::Engine::encode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            serde_json::to_vec(&json!({
+                "exp": exp,
+                "https://api.openai.com/auth": { "chatgpt_account_id": acct }
+            }))
+            .unwrap(),
+        );
+        serde_json::to_vec(&json!({
+            "tokens": { "access_token": format!("h.{payload}.s"), "refresh_token": "rt", "account_id": acct }
+        }))
+        .unwrap()
+    };
+    let stale_bytes = make_auth("stale", "acct_same", 100);
+    let fresh_bytes = make_auth("fresh", "acct_same", 4_102_444_800);
+    let other_bytes = make_auth("other", "acct_other", 4_102_444_800);
+    std::fs::write(isolated.path().join("auth.json"), &stale_bytes).unwrap();
+    let fresh_kc = proxy_node_server::codex_mesh::parse_codex_auth_json(&fresh_bytes).unwrap();
+    let other_kc = proxy_node_server::codex_mesh::parse_codex_auth_json(&other_bytes).unwrap();
+
+    // Explicit codex_home stays isolated from Keychain.
+    let explicit_tok = proxy_node_server::codex_mesh::read_codex_oauth_token_with_keychain_reader(
+        Some(isolated.path()),
+        false,
+        || Some(fresh_kc.clone()),
+    )
+    .unwrap();
+    assert_eq!(explicit_tok.expires_at_unix, Some(100));
+
+    // Default auto store prefers fresh Keychain entry over stale auth.json for same account,
+    // and never silently switches accounts when account_id differs.
+    let auto_same = proxy_node_server::codex_mesh::read_codex_oauth_token_with_keychain_reader(
+        Some(isolated.path()),
+        true,
+        || Some(fresh_kc.clone()),
+    )
+    .unwrap();
+    assert_eq!(auto_same.expires_at_unix, Some(4_102_444_800));
+
+    let auto_diff_acct = proxy_node_server::codex_mesh::read_codex_oauth_token_with_keychain_reader(
+        Some(isolated.path()),
+        true,
+        || Some(other_kc),
+    )
+    .unwrap();
+    assert_eq!(auto_diff_acct.account_id.as_deref(), Some("acct_same"));
+
+    // Explicit `cli_auth_credentials_store` modes (`file`, `keyring`, `ephemeral`).
+    std::fs::write(isolated.path().join("config.toml"), "cli_auth_credentials_store = \"file\"\n").unwrap();
+    let file_only = proxy_node_server::codex_mesh::read_codex_oauth_token_with_keychain_reader(
+        Some(isolated.path()),
+        true,
+        || Some(fresh_kc.clone()),
+    )
+    .unwrap();
+    assert_eq!(file_only.expires_at_unix, Some(100));
+
+    std::fs::write(isolated.path().join("config.toml"), "cli_auth_credentials_store = \"keyring\"\n").unwrap();
+    let keyring_only = proxy_node_server::codex_mesh::read_codex_oauth_token_with_keychain_reader(
+        Some(isolated.path()),
+        true,
+        || Some(fresh_kc),
+    )
+    .unwrap();
+    assert_eq!(keyring_only.expires_at_unix, Some(4_102_444_800));
+
+    std::fs::write(isolated.path().join("config.toml"), "cli_auth_credentials_store = \"ephemeral\"\n").unwrap();
+    assert!(proxy_node_server::codex_mesh::read_codex_oauth_token_with_keychain_reader(
+        Some(isolated.path()),
+        true,
+        || unreachable!("ephemeral mode must not read keychain"),
+    )
+    .is_none());
 }
