@@ -138,3 +138,125 @@ fn account_feed_ranks_only_recent_trusted_advertisers_under_scale() {
         );
     }
 }
+
+#[tokio::test]
+async fn relay_rejects_non_canonical_origin_before_sending_bearer() {
+    let id = DeviceIdentity::generate();
+    for origin in [
+        "https://evil.example",
+        "http://alice.proxy.ing",
+        "https://bob.proxy.ing",
+        "http://127.0.0.1:9999",
+    ] {
+        let target = proxy_node_server::codex_mesh::CodexRelayTarget {
+            origin,
+            username: "alice",
+            local_registry_id: "dev_self",
+            target_registry_id: "dev_peer",
+            tunnel_bearer_token: Some("secret-bearer"),
+        };
+        let res =
+            proxy_node_server::codex_mesh::relay_codex_responses(&id, &target, &[], b"{}").await;
+        assert!(matches!(res, Err(reason) if reason == "Unapproved mesh relay origin"));
+    }
+}
+
+#[tokio::test]
+async fn concurrent_401_coalesces_to_single_refresh_callback() {
+    use axum::Router;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::post;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+
+    let hdr = URL_SAFE_NO_PAD.encode(br#"{"alg":"none","typ":"JWT"}"#);
+    let pay = URL_SAFE_NO_PAD.encode(
+        json!({"exp": 1_999_999_999, "https://api.openai.com/auth": {"chatgpt_account_id": "acct_sync"}})
+            .to_string(),
+    );
+    let stale = format!("{hdr}.{pay}.stale");
+    let fresh = format!("{hdr}.{pay}.fresh");
+    let dir = tempfile::tempdir().unwrap();
+    let write_tok = |path: &std::path::Path, tok: &str| {
+        std::fs::write(
+            path.join("auth.json"),
+            json!({"tokens": {"access_token": tok, "refresh_token": "rt_syn", "account_id": "acct_sync"}})
+                .to_string(),
+        )
+        .unwrap();
+    };
+    write_tok(dir.path(), &stale);
+
+    let expected = fresh.clone();
+    let app = Router::new().route(
+        "/codex/responses",
+        post(move |headers: HeaderMap| {
+            let expected = expected.clone();
+            async move {
+                let auth = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if auth != format!("Bearer {expected}") {
+                    return (StatusCode::UNAUTHORIZED, "stale");
+                }
+                (
+                    StatusCode::OK,
+                    "data: {\"type\":\"response.completed\"}\n\n",
+                )
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/codex/responses", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let coord = Arc::new(CodexRefreshCoordinator::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut joins = Vec::new();
+    for _ in 0..8 {
+        let (c, u, d, f, rc) = (
+            Arc::clone(&coord),
+            url.clone(),
+            dir.path().to_path_buf(),
+            fresh.clone(),
+            Arc::clone(&calls),
+        );
+        joins.push(tokio::spawn(async move {
+            let d_cb = d.clone();
+            let resp = proxy_node_server::codex_mesh::forward_codex_responses_loopback_test(
+                &u,
+                &d,
+                &c,
+                &[],
+                b"{}",
+                move || {
+                    let (d_cb, f, rc) = (d_cb.clone(), f.clone(), Arc::clone(&rc));
+                    Box::pin(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        rc.fetch_add(1, Ordering::SeqCst);
+                        std::fs::write(
+                            d_cb.join("auth.json"),
+                            json!({"tokens": {"access_token": f, "refresh_token": "rt_syn", "account_id": "acct_sync"}})
+                                .to_string(),
+                        )
+                        .unwrap();
+                        Ok(())
+                    })
+                },
+            )
+            .await
+            .expect("coalesced forward");
+            assert_eq!(resp.status, 200);
+        }));
+    }
+    for j in joins {
+        j.await.unwrap();
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}

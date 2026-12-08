@@ -224,6 +224,41 @@ pub async fn relay_codex_responses(
     inbound_headers: &[(String, String)],
     raw_body: &[u8],
 ) -> Result<CodexRawStream, String> {
+    let canonical = format!(
+        "https://{}.proxy.ing",
+        target.username.trim().to_ascii_lowercase()
+    );
+    if target.origin.trim_end_matches('/') != canonical {
+        return Err("Unapproved mesh relay origin".into());
+    }
+    relay_codex_responses_inner(identity, target, inbound_headers, raw_body).await
+}
+
+/// Loopback-only relay entry point for in-process E2E harnesses. Refuses any
+/// non-loopback origin and strips any tunnel bearer token so real credentials
+/// are never transmitted to a test listener.
+pub async fn relay_codex_responses_loopback_test(
+    identity: &DeviceIdentity,
+    target: &CodexRelayTarget<'_>,
+    inbound_headers: &[(String, String)],
+    raw_body: &[u8],
+) -> Result<CodexRawStream, String> {
+    if !target.origin.starts_with("http://127.0.0.1:") {
+        return Err("Loopback test relay requires http://127.0.0.1:<port>".into());
+    }
+    let sanitized = CodexRelayTarget {
+        tunnel_bearer_token: None,
+        ..target.clone()
+    };
+    relay_codex_responses_inner(identity, &sanitized, inbound_headers, raw_body).await
+}
+
+async fn relay_codex_responses_inner(
+    identity: &DeviceIdentity,
+    target: &CodexRelayTarget<'_>,
+    inbound_headers: &[(String, String)],
+    raw_body: &[u8],
+) -> Result<CodexRawStream, String> {
     let path = format!(
         "/devices/{}/inference/codex/responses",
         target.target_registry_id
@@ -291,6 +326,57 @@ where
     if upstream_url != DEFAULT_CHATGPT_CODEX_RESPONSES_URL {
         return Err("Unapproved Codex endpoint".into());
     }
+    forward_codex_responses_inner(
+        upstream_url,
+        codex_home,
+        coordinator,
+        inbound_headers,
+        raw_body,
+        refresh_fn,
+    )
+    .await
+}
+
+/// Loopback-only owning-peer forwarder for synthetic E2E harnesses. Requires
+/// both an `http://127.0.0.1:` mock upstream and an explicit temporary
+/// `codex_home` directory so real `~/.codex/auth.json` or Keychain logins are
+/// never read.
+pub async fn forward_codex_responses_loopback_test<F>(
+    upstream_url: &str,
+    synthetic_codex_home: &Path,
+    coordinator: &CodexRefreshCoordinator,
+    inbound_headers: &[(String, String)],
+    raw_body: &[u8],
+    refresh_fn: F,
+) -> Result<CodexRawStream, String>
+where
+    F: Fn() -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>,
+{
+    if !upstream_url.starts_with("http://127.0.0.1:") {
+        return Err("Loopback test forwarder requires http://127.0.0.1:<port>".into());
+    }
+    forward_codex_responses_inner(
+        upstream_url,
+        Some(synthetic_codex_home),
+        coordinator,
+        inbound_headers,
+        raw_body,
+        refresh_fn,
+    )
+    .await
+}
+
+async fn forward_codex_responses_inner<F>(
+    upstream_url: &str,
+    codex_home: Option<&Path>,
+    coordinator: &CodexRefreshCoordinator,
+    inbound_headers: &[(String, String)],
+    raw_body: &[u8],
+    refresh_fn: F,
+) -> Result<CodexRawStream, String>
+where
+    F: Fn() -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>,
+{
     let mut token = read_local_codex_oauth_token(codex_home)
         .ok_or_else(|| "No local Codex OAuth login available on this device".to_string())?;
     if token.is_expired_with_skew(TOKEN_REFRESH_SKEW_SECS) {
