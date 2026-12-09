@@ -233,6 +233,6 @@ pub(super) const REPLICATED_TABLES: &[(&str, &[&str])] = &[
     ("party_reactions", &["id"]),
 ];
 
-pub const RESTORE_BACKFILL_MARKER_KEY: &str = "mesh.restore_backfill_pending";
-pub const ROW_RECONCILE_VERSION_KEY: &str = "mesh.row_reconcile_repair_version";
+pub const RESTORE_BACKFILL_MARKER_KEY: &str = "restore.pending_backfill";
+pub const ROW_RECONCILE_VERSION_KEY: &str = "mesh.row_reconcile_version";
 pub const ROW_RECONCILE_CURSOR_KEY: &str = "mesh.row_reconcile_cursor";
