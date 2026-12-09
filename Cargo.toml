@@ -29,6 +29,7 @@ discovery-tailscale = ["discovery", "dep:futures-util", "tokio?/process"]
 # Pulls in clap for the multi-machine `bench_mesh` example's CLI.
 harness = ["pull-http", "dep:clap"]
 sqlite = ["dep:rusqlite", "dep:chrono"]
+test-support = ["pull-http"]
 
 [dependencies]
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
