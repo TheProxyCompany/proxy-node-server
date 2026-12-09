@@ -204,7 +204,7 @@ impl<H: RowSyncHost> NodeRowStore<H> {
         let mut idx = 0;
         while idx < decoded.len() {
             let is_isolated = !matches!(decoded[idx].1.mutation, Mutation::Upsert { .. })
-                || super::close_gate::is_potential_conversation_close(&decoded[idx].1);
+                || super::close_gate::needs_close(&decoded[idx].1);
             if is_isolated {
                 let (op, _, _) = decoded[idx];
                 idx += 1;
@@ -217,7 +217,7 @@ impl<H: RowSyncHost> NodeRowStore<H> {
             while end < decoded.len()
                 && end - idx < CHUNK
                 && matches!(decoded[end].1.mutation, Mutation::Upsert { .. })
-                && !super::close_gate::is_potential_conversation_close(&decoded[end].1)
+                && !super::close_gate::needs_close(&decoded[end].1)
             {
                 end += 1;
             }

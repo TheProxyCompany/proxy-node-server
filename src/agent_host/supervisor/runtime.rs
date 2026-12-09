@@ -71,25 +71,26 @@ pub(super) fn publish(agent: &Agent, event: Value) -> Result<(), HostError> {
             Ordering::SeqCst,
         );
     }
-    let durable = matches!(
-        kind,
-        "accepted"
-            | "steering_admitted"
-            | "agent_settled"
-            | "observation_recorded"
-            | "root_readiness"
-            | "host_process_exit"
-            | "host_party_child_started"
-            | "host_retired"
-            | "host_error"
-            | "host_deadline"
-            | "host_deadline_expired"
-            | "host_cancelled"
-            | "host_resumed"
-            | "host_restoration_complete"
-            | "host_worker_completed"
-            | "host_dispatch_completed"
-    );
+    let durable = (kind == "response" && event["command"] == "shutdown")
+        || matches!(
+            kind,
+            "accepted"
+                | "steering_admitted"
+                | "agent_settled"
+                | "observation_recorded"
+                | "root_readiness"
+                | "host_process_exit"
+                | "host_party_child_started"
+                | "host_retired"
+                | "host_error"
+                | "host_deadline"
+                | "host_deadline_expired"
+                | "host_cancelled"
+                | "host_resumed"
+                | "host_restoration_complete"
+                | "host_worker_completed"
+                | "host_dispatch_completed"
+        );
     let record = log.append(&agent.spec.lock().unwrap().id, &event, durable)?;
     agent.observe_child_lifecycle(kind, &event);
     let habit_handed_off_to_rlm_child = matches!(kind, "habit_launched" | "child_input_forwarded")

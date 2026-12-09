@@ -71,7 +71,7 @@ pub(super) async fn supervise(
         {
             let _ = publish(
                 &agent,
-                json!({"type":"host_error","error":"runtime stopped without confirming shell cleanup; work outcome is unknown"}),
+                json!({"type":"host_error","work_stopped":true,"cleanup_confirmed":false,"error":"runtime stopped without confirming shell cleanup; work outcome is unknown"}),
             );
         }
         *agent.stdin.lock().await = None;
@@ -130,33 +130,47 @@ pub(super) async fn supervise(
 impl super::AgentHost {
     /// Stops all `<agent_dir>/runtime/habits/<slug>` worker lanes owned by `creator_id`
     /// whenever the parent agent is stopped, reconfigured, retired, or fenced to another Mac.
-    pub(super) async fn stop_spawned_habits(&self, creator_id: &str, retire: bool) -> usize {
-        if creator_id.starts_with("habit-") || creator_id.starts_with("task-") {
-            return 0;
-        }
+    pub(super) async fn stop_spawned_habits(
+        &self,
+        creator_id: &str,
+        retire: bool,
+    ) -> Result<usize, HostError> {
+        let (count, _, result) = self.stop_children(creator_id, true, retire).await;
+        result.map(|()| count)
+    }
+
+    async fn stop_children(
+        &self,
+        creator_id: &str,
+        habits_only: bool,
+        retire: bool,
+    ) -> (usize, Vec<String>, Result<(), HostError>) {
         let targets: Vec<(String, Arc<Agent>)> = self
             .agents
             .lock()
             .unwrap()
             .iter()
             .filter(|(id, agent)| {
-                id.starts_with("habit-") && agent.creator.as_deref() == Some(creator_id)
+                (!habits_only || id.starts_with("habit-"))
+                    && agent.creator.as_deref() == Some(creator_id)
             })
             .map(|(id, agent)| (id.clone(), Arc::clone(agent)))
             .collect();
         let count = targets.len();
+        let mut failed = Vec::new();
+        let mut result = Ok(());
         for (id, habit) in targets {
             if retire {
-                self.retired_ids.lock().unwrap().insert(id);
+                self.retired_ids.lock().unwrap().insert(id.clone());
                 habit.retired.store(true, Ordering::SeqCst);
             }
             let mut process = habit.process.lock().await;
-            if process.stop.is_none() {
-                habit
-                    .shutdown_confirmed
-                    .store(ShutdownMode::CancelInstance as u8, Ordering::SeqCst);
+            if let Err(error) =
+                Self::stop_locked(&habit, &mut process, ShutdownMode::CancelInstance).await
+            {
+                failed.push(id);
+                result = result.and(Err(error));
             }
-            let _ = Self::stop_locked(&habit, &mut process, ShutdownMode::CancelInstance).await;
             for (_, waiters) in std::mem::take(&mut *habit.acknowledgements.lock().unwrap()) {
                 for waiter in waiters {
                     let _ = waiter.send(Err("parent agent stopped or reconfigured".into()));
@@ -168,7 +182,18 @@ impl super::AgentHost {
                 let _ = publish(&habit, json!({"type":"host_retired"}));
             }
         }
-        count
+        (count, failed, result)
+    }
+
+    pub async fn stop_all_for_agent(&self, id: &str) -> (Vec<String>, Result<(), HostError>) {
+        let (_, mut failed, result) = self.stop_children(id, false, false).await;
+        match self.cancel_instance(id).await {
+            Ok(()) | Err(HostError::NotFound(_)) => (failed, result),
+            Err(error) => {
+                failed.push(id.to_owned());
+                (failed, result.and(Err(error)))
+            }
+        }
     }
 }
 

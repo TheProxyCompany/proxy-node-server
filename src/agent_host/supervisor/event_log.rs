@@ -19,7 +19,7 @@ impl CleanupReceiptState {
         match event["type"].as_str() {
             Some("response") if event["command"] == "shutdown" => {
                 self.cancel_ack = event["cancel_instance"] == true && event["success"] == true;
-                if event["cancel_instance"] == true && !self.cancel_ack {
+                if event["success"] != true {
                     self.confirmed = Some(false);
                 }
             }
@@ -34,9 +34,13 @@ impl CleanupReceiptState {
             Some("host_process_exit") => {
                 if self.cancel_ack && event["stopping"] == true && event["code"] == 0 {
                     self.confirmed = Some(true);
-                } else if event["code"] != 0 {
+                } else if event["code"] != 0 && self.confirmed != Some(false) {
                     self.confirmed = None;
                 }
+                self.cancel_ack = false;
+            }
+            Some("host_error") if event["cleanup_confirmed"] == false => {
+                self.confirmed = Some(false);
                 self.cancel_ack = false;
             }
             Some("host_error")
