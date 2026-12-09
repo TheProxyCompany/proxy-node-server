@@ -11,6 +11,7 @@ use p256::pkcs8::DecodePublicKey;
 use crate::identity::{DeviceId, DeviceIdentity};
 
 pub const RECENT_PULL_GRACE: Duration = Duration::from_secs(15 * 60);
+pub const CODEX_SUBSCRIPTION_FEATURE: &str = "codex-subscription";
 
 #[derive(Clone, Debug)]
 pub struct CandidatePeer {
@@ -31,6 +32,7 @@ pub struct CandidatePeer {
     pub always_on: Option<bool>,
     pub always_on_ready: bool,
     pub account_authenticated: bool,
+    pub features: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -151,6 +153,17 @@ fn feed_candidate(device: &serde_json::Value) -> Option<CandidatePeer> {
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false),
         account_authenticated: true,
+        features: device
+            .get("features")
+            .and_then(serde_json::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
     })
 }
 
@@ -291,6 +304,11 @@ fn absorb(candidates: &[CandidatePeer], kept: usize, indices: &[usize]) -> Candi
         for endpoint in &sibling.endpoints {
             if !merged.endpoints.contains(endpoint) {
                 merged.endpoints.push(endpoint.clone());
+            }
+        }
+        for feature in &sibling.features {
+            if !merged.features.contains(feature) {
+                merged.features.push(feature.clone());
             }
         }
     }
