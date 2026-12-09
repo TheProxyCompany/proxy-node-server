@@ -13,12 +13,7 @@ impl AgentHost {
     pub async fn confirm_instance_stopped(&self, id: &str) -> Option<u64> {
         let agent = self.agent(id).ok()?;
         let gen_before = agent.generation.load(Ordering::SeqCst);
-        let res = if agent.creator.is_some() {
-            self.cancel_instance(id).await
-        } else {
-            self.stop(id).await
-        };
-        res.ok()?;
+        self.cancel_instance(id).await.ok()?;
         Some(gen_before.max(agent.generation.load(Ordering::SeqCst)))
     }
 

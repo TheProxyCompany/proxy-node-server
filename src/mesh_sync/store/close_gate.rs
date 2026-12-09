@@ -102,6 +102,13 @@ pub(super) fn prepare_remote_apply_close<H: RowSyncHost>(
         {
             return Ok(RemoteCloseDecision::Proceed(None));
         }
+        if conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM external_row_replay_queue WHERE op_id = ?1 AND state = 'pending')",
+            [op.id.as_bytes().as_slice()],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Ok(RemoteCloseDecision::StagedPending(false));
+        }
         if !pending_op_exists(conn, &op.id)?
             && !oplog::contains(conn, &op.id)?
             && oplog::is_covered_by_pruned_head(
@@ -164,7 +171,6 @@ pub(super) fn prepare_remote_apply_close<H: RowSyncHost>(
                     %close_error,
                     "deferred replicated conversation close until seat runtime exit is confirmed"
                 );
-                db.request_row_reconcile();
             }
             Ok(decision)
         }
@@ -227,7 +233,14 @@ pub(super) fn prepare_replay_close<H: RowSyncHost>(
                         conn,
                         job,
                         claimed_until,
-                        std::time::Duration::from_millis(100),
+                        std::time::Duration::from_millis(
+                            (250u64
+                                << job
+                                    .attempts
+                                    .saturating_sub(SLOW_REMOTE_REPLAY_ATTEMPT_FLOOR + 1)
+                                    .clamp(0, 7))
+                            .min(30_000),
+                        ),
                         &close_error,
                     )?;
                     Ok(ReplayCloseDecision::Deferred(deferred))

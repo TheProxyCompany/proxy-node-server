@@ -24,7 +24,7 @@ impl AgentHost {
             agents: Arc::new(Mutex::new(HashMap::new())),
             retired_ids: Arc::new(Mutex::new(HashSet::new())),
             handoff_fenced: Arc::new(Mutex::new(HashSet::new())),
-            lease: Arc::new(lease),
+            lease: Arc::new(HostLease(lease)),
             closing: Arc::new(AtomicBool::new(false)),
             hooks,
         })
@@ -161,9 +161,9 @@ impl AgentHost {
                 "an agent cannot change its recorded creator".into(),
             ));
         }
-        let state = json!({"status":log.stop_reason.as_deref().unwrap_or("stopped"),"cleanup_confirmed":log.cleanup_confirmed,
+        let state = json!({"status":log.stop_reason.as_deref().unwrap_or("stopped"),"cleanup_confirmed":log.receipt.confirmed,
             "work_stopped":log.work_stopped,"resource_stopped":log.resource_stopped,"work_outcome":log.work_outcome});
-        let shutdown_confirmed = if log.cleanup_confirmed == Some(true) {
+        let shutdown_confirmed = if log.receipt.confirmed == Some(true) || !log.started {
             ShutdownMode::CancelInstance as u8
         } else {
             0

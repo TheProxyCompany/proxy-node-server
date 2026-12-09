@@ -210,9 +210,20 @@ pub(super) struct ProcessState {
 
 type Acknowledgements = HashMap<String, Vec<oneshot::Sender<Result<Value, String>>>>;
 
+pub use event_log::CleanupReceiptState;
+
+pub(super) struct HostLease(pub(super) File);
+
+impl Drop for HostLease {
+    fn drop(&mut self) {
+        // A forked child can retain the open file description until exec.
+        let _ = self.0.unlock();
+    }
+}
+
 pub(super) struct Agent {
     pub(super) hooks: Arc<dyn SupervisorHooks>,
-    _lease: Arc<File>,
+    _lease: Arc<HostLease>,
     creator: Option<String>,
     pub(super) spec: Mutex<AgentSpec>,
     pub(super) process: AsyncMutex<ProcessState>,
@@ -253,7 +264,7 @@ pub struct AgentHost {
     pub(super) agents: Arc<Mutex<HashMap<String, Arc<Agent>>>>,
     retired_ids: Arc<Mutex<HashSet<String>>>,
     pub(super) handoff_fenced: Arc<Mutex<HashSet<String>>>,
-    lease: Arc<File>,
+    lease: Arc<HostLease>,
     closing: Arc<AtomicBool>,
     pub(super) hooks: Arc<dyn SupervisorHooks>,
 }

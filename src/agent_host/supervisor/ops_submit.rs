@@ -94,7 +94,7 @@ impl AgentHost {
             json!({"agent_id":id,"creator_id":log.creator_id,"registered":log.registered,"admitted":log.admitted,"retired":log.retired,
             "deadline_at":log.deadline_at,"deadline_expired":expired,
             "runtime":{"status":log.stop_reason.as_deref().unwrap_or(if expired {"unknown"} else {"stopped"}),
-                "cleanup_confirmed":log.cleanup_confirmed,"work_stopped":log.work_stopped,
+                "cleanup_confirmed":log.receipt.confirmed,"work_stopped":log.work_stopped,
                 "resource_stopped":log.resource_stopped,"work_outcome":log.work_outcome}}),
         ))
     }
@@ -306,11 +306,6 @@ impl AgentHost {
     pub async fn cancel_instance(&self, id: &str) -> Result<(), HostError> {
         let agent = self.agent(id)?;
         let mut process = agent.process.lock().await;
-        if process.stop.is_none() {
-            agent
-                .shutdown_confirmed
-                .store(ShutdownMode::CancelInstance as u8, Ordering::SeqCst);
-        }
         Self::stop_locked(&agent, &mut process, ShutdownMode::CancelInstance).await
     }
 
@@ -330,15 +325,17 @@ impl AgentHost {
         agent.pid.store(0, Ordering::SeqCst);
         *agent.stdin.lock().await = None;
         *agent.readiness.lock().unwrap() = None;
-        {
+        let log_cleanup_confirmed = {
             let log = agent.log.lock().unwrap();
             *agent.state.lock().unwrap() = json!({"status":log.stop_reason.as_deref().unwrap_or("stopped"),
-                "cleanup_confirmed":log.cleanup_confirmed,"work_stopped":log.work_stopped,
+                "cleanup_confirmed":log.receipt.confirmed,"work_stopped":log.work_stopped,
                 "resource_stopped":log.resource_stopped,"work_outcome":log.work_outcome,
                 "pending":agent.inputs.lock().unwrap().len()});
-        }
+            log.receipt.confirmed == Some(true)
+        };
         if (running || mode == ShutdownMode::CancelInstance)
             && !mode.confirmed(agent.shutdown_confirmed.load(Ordering::SeqCst))
+            && !(!running && mode == ShutdownMode::CancelInstance && log_cleanup_confirmed)
         {
             return Err(HostError::Rejected(
                 "runtime stopped without confirming shell cleanup; work outcome is unknown".into(),

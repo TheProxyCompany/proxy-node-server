@@ -8,6 +8,57 @@ use serde_json::Value;
 
 use super::{HostError, HostEvent};
 
+#[derive(Clone, Copy, Default)]
+pub struct CleanupReceiptState {
+    pub confirmed: Option<bool>,
+    cancel_ack: bool,
+}
+
+impl CleanupReceiptState {
+    pub fn observe(&mut self, event: &Value) {
+        match event["type"].as_str() {
+            Some("response") if event["command"] == "shutdown" => {
+                self.cancel_ack = event["cancel_instance"] == true && event["success"] == true;
+                if event["cancel_instance"] == true && !self.cancel_ack {
+                    self.confirmed = Some(false);
+                }
+            }
+            Some("host_worker_completed") if event["cleanup_confirmed"] == true => {
+                self.confirmed = Some(true);
+                self.cancel_ack = false;
+            }
+            Some("host_cancelled" | "host_deadline_expired") => {
+                self.confirmed = event["cleanup_confirmed"].as_bool();
+                self.cancel_ack = false;
+            }
+            Some("host_process_exit") => {
+                if self.cancel_ack && event["stopping"] == true && event["code"] == 0 {
+                    self.confirmed = Some(true);
+                } else if event["code"] != 0 {
+                    self.confirmed = None;
+                }
+                self.cancel_ack = false;
+            }
+            Some("host_error")
+                if event["work_stopped"] == true
+                    || event["error"]
+                        == "runtime stopped without confirming shell cleanup; work outcome is unknown" =>
+            {
+                *self = Self::default()
+            }
+            Some(
+                "host_resumed"
+                | "accepted"
+                | "input_started"
+                | "tool_execution_start"
+                | "root_readiness"
+                | "steering_admitted",
+            ) => *self = Self::default(),
+            _ => {}
+        }
+    }
+}
+
 pub(crate) struct EventLog {
     pub(super) file: File,
     pub(super) sequence: u64,
@@ -23,11 +74,12 @@ pub(crate) struct EventLog {
     pub(super) deadline_configured: bool,
     pub(super) deadline_expired: bool,
     pub(super) stop_reason: Option<String>,
-    pub(super) cleanup_confirmed: Option<bool>,
+    pub(super) receipt: CleanupReceiptState,
     pub(super) work_stopped: bool,
     pub(super) resource_stopped: bool,
     pub(super) work_outcome: Option<String>,
     pub(super) retired: bool,
+    pub(super) started: bool,
     pub(super) admitted: bool,
     pub(super) registered: bool,
     pub(super) creator_id: Option<String>,
@@ -110,6 +162,17 @@ impl EventLog {
         }
         self.ownership.observe(record);
         let event = &record.event;
+        let was_confirmed = self.receipt.confirmed == Some(true);
+        self.receipt.observe(event);
+        if was_confirmed && self.receipt.confirmed != Some(true) {
+            self.stop_reason = None;
+            self.work_stopped = false;
+            self.resource_stopped = false;
+            self.work_outcome = None;
+        }
+        if event["type"] != "host_instance_registered" && event["type"] != "host_retired" {
+            self.started = true;
+        }
         if event["type"] == "accepted" && event["durable"] == true {
             self.admitted = true;
         }
@@ -125,9 +188,8 @@ impl EventLog {
         } else if event["type"] == "host_deadline_expired" {
             self.deadline_expired = true;
             self.work_stopped = true;
-            self.cleanup_confirmed = event["cleanup_confirmed"].as_bool();
             self.stop_reason = Some(
-                if self.cleanup_confirmed == Some(true) {
+                if self.receipt.confirmed == Some(true) {
                     "timed_out"
                 } else {
                     "unknown"
@@ -143,9 +205,8 @@ impl EventLog {
                     self.creator_id = event["creator_id"].as_str().map(str::to_owned);
                 }
             }
-            self.cleanup_confirmed = event["cleanup_confirmed"].as_bool();
             self.stop_reason = Some(
-                if self.cleanup_confirmed == Some(true) {
+                if self.receipt.confirmed == Some(true) {
                     "cancelled"
                 } else {
                     "unknown"
@@ -153,15 +214,18 @@ impl EventLog {
                 .into(),
             );
         } else if event["type"] == "host_worker_completed" && event["cleanup_confirmed"] == true {
-            self.cleanup_confirmed = Some(true);
             self.work_stopped = true;
             self.stop_reason = Some("completed".into());
         } else if event["type"] == "host_error" && event["work_stopped"] == true {
             self.work_stopped = true;
             self.stop_reason = Some("unknown".into());
+        } else if event["type"] == "host_process_exit"
+            && self.receipt.confirmed == Some(true)
+            && self.stop_reason.is_none()
+        {
+            self.stop_reason = Some("stopped".into());
         } else if event["type"] == "host_resumed" {
             self.stop_reason = None;
-            self.cleanup_confirmed = None;
             self.work_stopped = false;
             self.resource_stopped = false;
             self.work_outcome = None;
@@ -273,11 +337,12 @@ pub(super) fn read_log(
         deadline_configured: false,
         deadline_expired: false,
         stop_reason: None,
-        cleanup_confirmed: None,
+        receipt: Default::default(),
         work_stopped: false,
         resource_stopped: false,
         work_outcome: None,
         retired: false,
+        started: false,
         admitted: false,
         registered: false,
         creator_id: None,
