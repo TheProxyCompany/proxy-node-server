@@ -197,6 +197,16 @@ pub(super) enum ShutdownMode {
 }
 
 impl ShutdownMode {
+    fn acknowledged(event: &Value) -> Option<Self> {
+        if event["success"] != true {
+            return None;
+        }
+        Some(match event["cancel_instance"].as_bool()? {
+            true if event["shells_exited"] == true => Self::CancelInstance,
+            _ => Self::PreserveShell,
+        })
+    }
+
     pub(super) fn confirmed(self, acknowledgement: u8) -> bool {
         acknowledgement == self as u8
             || (self == Self::PreserveShell && acknowledgement == Self::CancelInstance as u8)

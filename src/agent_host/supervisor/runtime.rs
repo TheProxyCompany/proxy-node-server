@@ -57,17 +57,8 @@ pub(super) fn publish(agent: &Agent, event: Value) -> Result<(), HostError> {
     let mut log = agent.log.lock().unwrap();
     let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
     if kind == "response" && event["command"] == "shutdown" {
-        let mode = if event["cancel_instance"] == true {
-            ShutdownMode::CancelInstance
-        } else {
-            ShutdownMode::PreserveShell
-        };
         agent.shutdown_confirmed.store(
-            if event["success"] == true {
-                mode as u8
-            } else {
-                0
-            },
+            ShutdownMode::acknowledged(&event).map_or(0, |mode| mode as u8),
             Ordering::SeqCst,
         );
     }
