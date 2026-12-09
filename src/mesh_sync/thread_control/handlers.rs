@@ -8,7 +8,7 @@ use axum::http::StatusCode;
 use axum::response::Response;
 
 use super::auth::{
-    decode_payload, plain_error, random_nonce, signed_response, unix_ms,
+    decode_payload, plain_error, random_nonce, resolve_owner_route, signed_response, unix_ms,
     verify_current_peer_authority, verify_request,
 };
 use super::{
@@ -20,7 +20,7 @@ use super::{
 use crate::SignedOp;
 use crate::mesh_sync::host::MeshPoolHost;
 use crate::mesh_sync::{decode_sec1, seen_recently};
-use crate::thread_sources::thread_source_content_sha256;
+use crate::thread_sources::thread_source_message_sha256;
 
 pub(super) async fn issue_challenge<P: MeshPoolHost, H: ThreadControlHost<P>>(
     State(state): State<Arc<ThreadControlState<P, H>>>,
@@ -184,9 +184,34 @@ pub(super) async fn send_text<P: MeshPoolHost, H: ThreadControlHost<P>>(
         return plain_error(StatusCode::FORBIDDEN, error);
     }
 
+    if !command.attachments.is_empty() {
+        let peer =
+            match resolve_owner_route(&*state.proxy_pool, &state.mesh, &op.body.device.to_hex()) {
+                Ok(route) => [route.base_url],
+                Err(e) => return plain_error(StatusCode::FORBIDDEN, e.to_string()),
+            };
+        for att in &command.attachments {
+            let reference = att.content_filename();
+            if crate::content_store::parse_content_ref(&reference)
+                != Some((att.sha.clone(), att.ext.clone()))
+            {
+                return plain_error(StatusCode::BAD_REQUEST, "Invalid attachment reference");
+            }
+            if let Err(e) = crate::content_store::storage::ensure_blob(
+                state.proxy_pool.data_dir(),
+                &reference,
+                &peer,
+            )
+            .await
+            {
+                return plain_error(StatusCode::BAD_GATEWAY, e.to_string());
+            }
+        }
+    }
+
     let result = state
         .thread_sources
-        .send_text_local(
+        .send_message_local(
             command.conversation_id,
             command.source_endpoint_id,
             command.source_provider,
@@ -194,6 +219,7 @@ pub(super) async fn send_text<P: MeshPoolHost, H: ThreadControlHost<P>>(
             command.binding_token.clone(),
             command.client_message_id.clone(),
             command.content,
+            command.attachments,
         )
         .await;
     let response = SendTextResponse {
@@ -257,8 +283,9 @@ fn consume_challenge<P: MeshPoolHost, H: ThreadControlHost<P>>(
         || command.requester_device_id != op.body.device.to_hex()
         || command.conversation_id.trim().is_empty()
         || command.client_message_id.trim().is_empty()
-        || command.content.trim().is_empty()
-        || command.content_sha256 != thread_source_content_sha256(&command.content)
+        || (command.content.trim().is_empty() && command.attachments.is_empty())
+        || command.content_sha256
+            != thread_source_message_sha256(&command.content, &command.attachments)
     {
         return Err("Invalid thread-control send command".to_string());
     }

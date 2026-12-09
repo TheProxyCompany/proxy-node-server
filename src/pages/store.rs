@@ -355,10 +355,13 @@ pub(crate) fn pin_bundle_times(dir: &Path, published_at: &str) -> Result<(), Sql
     walk(dir, modified)
 }
 
-/// Copy every file of a bundle into `<data_dir>/content/<sha>.<ext>` (the
-/// content-addressed store peers fetch from). Idempotent: an existing,
-/// size-correct copy is left alone. Files are read one at a time, so the
-/// peak is one bundle file, never the bundle.
+pub const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+/// Copy every non-empty file of a bundle into `<data_dir>/content/<sha>.<ext>`
+/// (the content-addressed store peers fetch from). Empty bundle assets are
+/// verified against `EMPTY_SHA256` without creating a zero-byte attachment blob.
+/// Idempotent: an existing, size-correct copy is left alone. Files are read one
+/// at a time, so the peak is one bundle file, never the bundle.
 pub(crate) fn store_bundle_content(
     data_dir: &Path,
     dir: &Path,
@@ -366,6 +369,15 @@ pub(crate) fn store_bundle_content(
 ) -> Result<(), SqliteError> {
     for file in files {
         let bytes = std::fs::read(dir.join(&file.path))?;
+        if file.bytes == 0 || bytes.is_empty() {
+            if !bytes.is_empty() || file.bytes != 0 || file.sha256 != EMPTY_SHA256 {
+                return Err(SqliteError::Other(format!(
+                    "{}: empty bundle asset does not match declared 0-byte sha256 ({})",
+                    file.path, file.sha256
+                )));
+            }
+            continue;
+        }
         let stored =
             crate::content_store::storage::store_bytes(data_dir, &bytes, &content_ext(&file.path))
                 .map_err(|error| {

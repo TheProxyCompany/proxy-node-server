@@ -1,7 +1,6 @@
 //! Process-wide mesh runtime state (`MeshContext`), candidate roster, and peer URL resolution.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -9,8 +8,6 @@ use std::time::Duration;
 use tokio::sync::{Notify, Semaphore};
 
 use crate::device_identity::DeviceIdentityHandle;
-use crate::net::endpoint_has_confidential_transport;
-use crate::ports;
 pub use crate::roster::{
     CandidatePeer, MeshLinkStatus, candidate_device_id, decode_sec1, feed_candidates,
     local_endpoints,
@@ -35,6 +32,7 @@ pub struct MeshContext {
     row_reconcile_changed: Notify,
     pub pages_changed: Notify,
     pages_backoff_reset: AtomicBool,
+    pub content_blobs_changed: Notify,
     pub feed_reconcile_lock: Mutex<()>,
     account_feed_reconciled: AtomicBool,
     pub post_feed_materialize_lock: tokio::sync::Mutex<()>,
@@ -81,6 +79,7 @@ impl MeshContext {
             row_reconcile_changed: Notify::new(),
             pages_changed: Notify::new(),
             pages_backoff_reset: AtomicBool::new(false),
+            content_blobs_changed: Notify::new(),
             feed_reconcile_lock: Mutex::new(()),
             account_feed_reconciled: AtomicBool::new(false),
             post_feed_materialize_lock: tokio::sync::Mutex::new(()),
@@ -224,7 +223,11 @@ impl MeshContext {
         self.pages_backoff_reset.swap(false, Ordering::AcqRel)
     }
 
-    pub fn peer_base_urls(&self, data_dir: &Path, prefer: &[DeviceId]) -> Vec<String> {
+    pub fn kick_content_blobs(&self) {
+        self.content_blobs_changed.notify_one();
+    }
+
+    pub fn peer_base_urls(&self, prefer: &[DeviceId]) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         let mut push = |url: &str| {
             let url = url.trim_end_matches('/');
@@ -238,6 +241,7 @@ impl MeshContext {
             .map(|links| {
                 links
                     .iter()
+                    .filter(|(_, status)| status.registered)
                     .map(|(peer, status)| (*peer, status.base_url.clone()))
                     .collect()
             })
@@ -256,21 +260,6 @@ impl MeshContext {
         rest.sort_by_key(|(peer, _)| peer.to_hex());
         for (_, url) in rest {
             push(url);
-        }
-        for (_, sibling) in ports::live_siblings(data_dir) {
-            push(&format!("http://127.0.0.1:{}", sibling.port));
-        }
-        let candidates = self
-            .candidates
-            .lock()
-            .map(|candidates| candidates.clone())
-            .unwrap_or_default();
-        for candidate in candidates.iter().filter(|candidate| !candidate.is_self) {
-            for endpoint in &candidate.endpoints {
-                if endpoint_has_confidential_transport(endpoint) {
-                    push(endpoint);
-                }
-            }
         }
         out
     }
@@ -359,4 +348,8 @@ pub fn parse_seen_at(last_seen_at: &str) -> Option<chrono::DateTime<chrono::Utc>
 pub fn seen_recently(last_seen_at: &str) -> bool {
     parse_seen_at(last_seen_at)
         .is_some_and(|seen| chrono::Utc::now() - seen <= chrono::Duration::minutes(10))
+}
+
+pub fn content_peer_base_urls(mesh: Option<&MeshContext>) -> Vec<String> {
+    mesh.map(|m| m.peer_base_urls(&[])).unwrap_or_default()
 }

@@ -41,8 +41,8 @@ pub mod roster;
 
 pub use context::{
     CandidatePeer, MeshContext, MeshLinkStatus, PagesKick, PendingMeshPartyWake,
-    candidate_device_id, decode_sec1, feed_candidates, local_endpoints, parse_seen_at,
-    seen_recently,
+    candidate_device_id, content_peer_base_urls, decode_sec1, feed_candidates, local_endpoints,
+    parse_seen_at, seen_recently,
 };
 pub use device_book::{
     NodeDeviceBook, learn_attested_devices, learn_devices, load_registry, load_registry_for_peer,

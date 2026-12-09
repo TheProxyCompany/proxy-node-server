@@ -12,24 +12,15 @@
 //! Only the client side streams: the serving Mac reads the whole file into
 //! memory for `serve_content` (16 MiB at most per bundle file).
 
-use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::path::Path;
 
 use futures::StreamExt as _;
-use sha2::Digest as _;
-use tokio::io::AsyncWriteExt as _;
 
 use super::publish::PublishedFile;
 use super::replicate::{FetchError, FetchPlan, FetchReport};
 use super::store::content_reference;
+pub use crate::content_store::fetch::{CONNECT_TIMEOUT, RESPONSE_TIMEOUT, STALL_TIMEOUT};
 
-/// TCP connect budget per attempt.
-pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-/// Longest wait for the response headers.
-pub const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
-/// Longest gap between two chunks of one response body before the attempt
-/// counts as stalled and the next peer is tried.
-pub const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Files in flight at once for one bundle.
 pub const CONCURRENCY: usize = 4;
 
@@ -57,10 +48,7 @@ pub async fn fetch_bundle(
     }
     // No redirects: a peer answers 200 with the bytes or it is the next
     // peer's turn; it never gets to point the fetcher at another host.
-    let client = reqwest::Client::builder()
-        .connect_timeout(CONNECT_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
+    let client = crate::content_store::fetch::peer_client()
         .map_err(|error| fail(format!("http client: {error}")))?;
     let content_dir = data_dir.join("content");
     tokio::fs::create_dir_all(&content_dir)
@@ -113,156 +101,13 @@ async fn fetch_file(
     peers: &[String],
 ) -> FileOutcome {
     let reference = content_reference(file);
-    let outcome = fetch_file_from(client, content_dir, file, &reference, peers).await;
+    let outcome = crate::content_store::fetch::fetch_blob(
+        client,
+        content_dir,
+        &reference,
+        Some(file.bytes),
+        peers,
+    )
+    .await;
     (reference, outcome)
-}
-
-async fn fetch_file_from(
-    client: &reqwest::Client,
-    content_dir: &Path,
-    file: &PublishedFile,
-    reference: &str,
-    peers: &[String],
-) -> Result<(u64, String), String> {
-    let mut last_error = "no peers".to_string();
-    for peer in peers {
-        match fetch_from_peer(client, content_dir, file, reference, peer).await {
-            Ok(()) => return Ok((file.bytes, peer.clone())),
-            Err(reason) => {
-                tracing::debug!(
-                    target: "pages",
-                    %peer,
-                    %reference,
-                    %reason,
-                    "mesh pages: peer fetch failed; trying the next peer"
-                );
-                last_error = format!("{peer}: {reason}");
-            }
-        }
-    }
-    Err(last_error)
-}
-
-/// One attempt against one peer: headers within [`RESPONSE_TIMEOUT`], a
-/// 200, a `content-length` (when sent) equal to the manifest's, then the
-/// body streamed into a part file with no gap over [`STALL_TIMEOUT`],
-/// aborted at the first byte past the declared size, kept only when the
-/// length and sha256 both match.
-async fn fetch_from_peer(
-    client: &reqwest::Client,
-    content_dir: &Path,
-    file: &PublishedFile,
-    reference: &str,
-    peer: &str,
-) -> Result<(), String> {
-    let url = format!("{}/v1/content/{reference}", peer.trim_end_matches('/'));
-    let response = tokio::time::timeout(RESPONSE_TIMEOUT, client.get(&url).send())
-        .await
-        .map_err(|_| "no response headers before the stall timeout".to_string())?
-        .map_err(|error| error.to_string())?;
-    if response.status() != reqwest::StatusCode::OK {
-        return Err(format!("HTTP {}", response.status()));
-    }
-    if let Some(length) = response.content_length()
-        && length != file.bytes
-    {
-        return Err(format!(
-            "content-length {length} but the manifest says {}",
-            file.bytes
-        ));
-    }
-    let mut part = PartFile::create(content_dir, reference).await?;
-    let mut stream = response.bytes_stream();
-    let mut hasher = sha2::Sha256::new();
-    let mut received: u64 = 0;
-    loop {
-        let next = tokio::time::timeout(STALL_TIMEOUT, stream.next())
-            .await
-            .map_err(|_| format!("stalled after {received} bytes"))?;
-        let Some(chunk) = next else {
-            break;
-        };
-        let chunk = chunk.map_err(|error| format!("stream: {error}"))?;
-        received += chunk.len() as u64;
-        if received > file.bytes {
-            return Err(format!(
-                "peer sent more than the declared {} bytes; aborted",
-                file.bytes
-            ));
-        }
-        hasher.update(&chunk);
-        part.write(&chunk).await?;
-    }
-    if received != file.bytes {
-        return Err(format!("received {received} of {} bytes", file.bytes));
-    }
-    let actual = hex::encode(hasher.finalize());
-    if actual != file.sha256 {
-        tracing::warn!(
-            target: "pages",
-            %peer,
-            %reference,
-            expected = %file.sha256,
-            %actual,
-            "mesh pages: peer content mismatch; discarding"
-        );
-        return Err("sha256 mismatch".to_string());
-    }
-    part.commit(content_dir.join(reference)).await
-}
-
-/// `content/<ref>.part-<uuid>` while a fetch streams into it. Removed on
-/// drop unless committed, so an abort, a peer failure or a cancelled task
-/// (the driver's `JoinSet` going away) leaves no orphan behind.
-struct PartFile {
-    path: PathBuf,
-    file: Option<tokio::fs::File>,
-    committed: bool,
-}
-
-impl PartFile {
-    async fn create(content_dir: &Path, reference: &str) -> Result<Self, String> {
-        let path = content_dir.join(format!("{reference}.part-{}", uuid::Uuid::new_v4()));
-        let file = tokio::fs::File::create(&path)
-            .await
-            .map_err(|error| format!("create {}: {error}", path.display()))?;
-        Ok(Self {
-            path,
-            file: Some(file),
-            committed: false,
-        })
-    }
-
-    async fn write(&mut self, chunk: &[u8]) -> Result<(), String> {
-        match self.file.as_mut() {
-            Some(file) => file
-                .write_all(chunk)
-                .await
-                .map_err(|error| format!("write {}: {error}", self.path.display())),
-            None => Err("part file already closed".to_string()),
-        }
-    }
-
-    /// Flush, close and rename into place as `target`.
-    async fn commit(mut self, target: PathBuf) -> Result<(), String> {
-        if let Some(mut file) = self.file.take() {
-            file.flush()
-                .await
-                .map_err(|error| format!("flush {}: {error}", self.path.display()))?;
-        }
-        tokio::fs::rename(&self.path, &target)
-            .await
-            .map_err(|error| format!("rename into {}: {error}", target.display()))?;
-        self.committed = true;
-        Ok(())
-    }
-}
-
-impl Drop for PartFile {
-    fn drop(&mut self) {
-        if !self.committed {
-            drop(self.file.take());
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
 }

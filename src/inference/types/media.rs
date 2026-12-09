@@ -58,6 +58,9 @@ pub fn sniff_media_type(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\xFF\xD8\xFF") {
         return Some("image/jpeg");
     }
+    if bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*") {
+        return Some("image/tiff");
+    }
     if bytes.starts_with(b"GIF8") {
         return Some("image/gif");
     }
@@ -122,7 +125,13 @@ pub fn map_uti_or_alias_to_mime(raw: &str) -> Option<&'static str> {
     match token.as_str() {
         "public.png" => Some("image/png"),
         "public.jpeg" | "public.jpg" | "image/jpg" => Some("image/jpeg"),
-        "public.gif" => Some("image/gif"),
+        "public.gif" | "com.compuserve.gif" => Some("image/gif"),
+        "public.tiff" | "public.tif" => Some("image/tiff"),
+        "public.mp3" => Some("audio/mpeg"),
+        "public.wav" | "com.microsoft.waveform-audio" => Some("audio/wav"),
+        "public.mpeg-4-audio" | "com.apple.m4a-audio" => Some("audio/mp4"),
+        "public.plain-text" | "public.utf8-plain-text" => Some("text/plain"),
+        "public.json" => Some("application/json"),
         "public.webp" | "org.webmproject.webp" => Some("image/webp"),
         "public.svg-image" => Some("image/svg+xml"),
         "public.heic" => Some("image/heic"),

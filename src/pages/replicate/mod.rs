@@ -195,6 +195,12 @@ fn validate_files(files: &[PublishedFile], bundle_bytes: u64) -> Result<(), Stri
         if !hex_sha {
             return Err(format!("'{}' has a malformed sha256", file.path));
         }
+        if file.bytes == 0 && file.sha256 != crate::pages::store::EMPTY_SHA256 {
+            return Err(format!(
+                "'{}' declares 0 bytes with non-empty sha256",
+                file.path
+            ));
+        }
         total = total
             .checked_add(file.bytes)
             .ok_or_else(|| "bundle size overflows".to_string())?;
@@ -333,6 +339,9 @@ pub fn missing_files(content_dir: &Path, files: &[PublishedFile]) -> Vec<Publish
     let mut missing = Vec::new();
     let mut seen = HashSet::new();
     for file in files {
+        if file.bytes == 0 && file.sha256 == crate::pages::store::EMPTY_SHA256 {
+            continue;
+        }
         let reference = content_reference(file);
         if !seen.insert(reference.clone()) {
             continue;

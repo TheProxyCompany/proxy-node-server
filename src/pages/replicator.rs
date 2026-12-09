@@ -313,7 +313,7 @@ impl<P: MeshPoolHost> PagesReplicator<P> {
                         .ok()
                         .into_iter()
                         .collect();
-                    mesh.peer_base_urls(self.store.data_dir(), &prefer)
+                    mesh.peer_base_urls(&prefer)
                 })
                 .unwrap_or_default(),
         };

@@ -163,6 +163,10 @@ pub trait MeshDbHost {
     fn reconcile_skillset_files(&self) -> Result<(), SqliteError> {
         Ok(())
     }
+
+    fn ancillary_content_refs(&self) -> Result<Vec<String>, SqliteError> {
+        Ok(Vec::new())
+    }
 }
 
 pub trait MeshPoolHost: Clone + Send + Sync + 'static {
@@ -246,5 +250,6 @@ pub trait MeshGraphApplier<P: MeshPoolHost>: Clone + Send + Sync + 'static {
 
     fn after_party_files_pass(&self, _db: &P::Db, _data_root: &Path) {}
     fn on_avatar_blobs_hydrated(&self) {}
+    fn on_conversation_blob_hydrated(&self, _conversation_id: &str) {}
     fn kick_party_wake(&self, _data_root: &Path, _pool: &Arc<P>, _mesh: &Arc<MeshContext>) {}
 }

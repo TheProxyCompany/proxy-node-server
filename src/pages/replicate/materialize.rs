@@ -64,11 +64,16 @@ pub fn commit_bundle(
 fn assemble(store: &PagesStore, bundle: &Bundle, staging: &Path) -> Result<(), SqliteError> {
     let content_dir = store.content_dir();
     for file in &bundle.record.files {
-        let source = content_dir.join(content_reference(file));
         let target = staging.join(&file.path);
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        if file.bytes == 0 && file.sha256 == crate::pages::store::EMPTY_SHA256 {
+            std::fs::write(&target, b"")
+                .map_err(|error| SqliteError::Other(format!("{}: {error}", file.path)))?;
+            continue;
+        }
+        let source = content_dir.join(content_reference(file));
         std::fs::copy(&source, &target)
             .map_err(|error| SqliteError::Other(format!("{}: {error}", file.path)))?;
     }

@@ -1,6 +1,7 @@
 //! Mesh serving (`/pull`) and N-peer incremental pull engine.
 
 pub mod admit;
+pub mod content_blobs;
 pub mod driver;
 pub mod link;
 pub mod quarantine;

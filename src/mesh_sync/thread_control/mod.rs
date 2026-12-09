@@ -19,7 +19,9 @@ use tokio::sync::Semaphore;
 
 use crate::mesh_sync::host::MeshPoolHost;
 use crate::sqlite::SqliteError;
-use crate::thread_sources::{ThreadSourceSendResult, thread_source_content_sha256};
+use crate::thread_sources::{
+    ExternalThreadAttachmentRef, ThreadSourceSendResult, thread_source_message_sha256,
+};
 #[async_trait::async_trait]
 #[allow(clippy::too_many_arguments)]
 pub trait ThreadControlHost<P: MeshPoolHost>: Send + Sync + 'static {
@@ -34,7 +36,7 @@ pub trait ThreadControlHost<P: MeshPoolHost>: Send + Sync + 'static {
         source_id: &str,
     ) -> Result<String, String>;
 
-    async fn send_text_local(
+    async fn send_message_local(
         &self,
         conversation_id: String,
         source_endpoint_id: String,
@@ -43,6 +45,7 @@ pub trait ThreadControlHost<P: MeshPoolHost>: Send + Sync + 'static {
         binding_token: String,
         client_message_id: String,
         content: String,
+        attachments: Vec<ExternalThreadAttachmentRef>,
     ) -> Result<ThreadSourceSendResult, String>;
 }
 
@@ -165,6 +168,7 @@ pub async fn route_send<P: MeshPoolHost>(
     source_id: &str,
     conversation_id: String,
     content: String,
+    attachments: Vec<ExternalThreadAttachmentRef>,
     client_message_id: String,
 ) -> Result<ThreadSourceSendResult, SqliteError> {
     let mesh = proxy_pool
@@ -178,7 +182,7 @@ pub async fn route_send<P: MeshPoolHost>(
         .build()
         .map_err(|error| SqliteError::Other(format!("Build owner-route HTTP client: {error}")))?;
     let requester = mesh.identity.device_id();
-    let content_sha256 = thread_source_content_sha256(&content);
+    let content_sha256 = thread_source_message_sha256(&content, &attachments);
 
     let challenge_request = ChallengeRequest {
         version: CONTROL_VERSION,
@@ -247,6 +251,7 @@ pub async fn route_send<P: MeshPoolHost>(
         conversation_id,
         client_message_id: client_message_id.clone(),
         content_sha256,
+        attachments,
         content,
     };
     let (command_id, command_envelope) =

@@ -234,9 +234,9 @@ pub(crate) async fn peer_link_loop<
                 }
                 if applied > 0 {
                     mesh.kick_pages(PagesKick::Drain);
-                    let pool = Arc::clone(&pool);
+                    let materialize_pool = Arc::clone(&pool);
                     let outcome = tokio::task::spawn_blocking(move || {
-                        let db = pool.get()?;
+                        let db = materialize_pool.get()?;
                         let data_root = db.data_dir().to_path_buf();
                         let policy = party_files::PartyAuthorPolicy::from_env();
                         let report = party_files::materialize(&db, &data_root, &policy);
@@ -256,6 +256,7 @@ pub(crate) async fn peer_link_loop<
                             tracing::warn!(%error, "post-drain party materialize panicked");
                         }
                     }
+                    mesh.kick_content_blobs();
                 }
             }
             Err(error) => {

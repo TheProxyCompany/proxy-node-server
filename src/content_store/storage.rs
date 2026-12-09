@@ -1,19 +1,8 @@
 //! Content-addressed blob storage
 //!
 //! Stores files using SHA-256 hash as the filename, enabling deduplication
-//! and content integrity verification. Content is stored at ~/Proxy/content/
+//! and content integrity verification. Content is stored at `~/Proxy/content/`
 //! and referenced via `proxy://content/{hash}.{ext}` URIs.
-//!
-//! ## Storage Format
-//!
-//! Files are stored as: `~/Proxy/content/{sha256_hash}.{extension}`
-//!
-//! Example: `~/Proxy/content/a1b2c3d4...f8.png`
-//!
-//! ## References
-//!
-//! Content is referenced using proxy:// URIs:
-//! - `proxy://content/a1b2c3d4...f8.png`
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -25,12 +14,22 @@ static LOCAL_CONTENT_MISS_COUNT: AtomicU64 = AtomicU64::new(0);
 static PEER_FETCH_MISS_COUNT: AtomicU64 = AtomicU64::new(0);
 static PEER_FETCH_HIT_COUNT: AtomicU64 = AtomicU64::new(0);
 
+pub use super::hash::{
+    MAX_CONTENT_BLOB_BYTES, attachment_extension, compute_hash, extract_extension,
+    normalized_extension, parse_content_ref,
+};
+
 /// Get the content directory path
 pub fn content_dir(data_dir: &Path) -> Result<PathBuf, ContentError> {
     Ok(data_dir.join("content"))
 }
 
-pub use super::hash::{attachment_extension, compute_hash, extract_extension};
+/// Read a regular file with `O_NONBLOCK | O_NOFOLLOW` on Unix and a strict `1..=max_bytes`
+/// bound, refusing symlinks, FIFOs, sockets, directories, device nodes, empty files, and
+/// oversized files without blocking inside `open(2)`.
+pub fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, ContentError> {
+    Ok(super::hash::read_regular_file_bounded(path, max_bytes)?)
+}
 
 pub fn store_bytes(
     data_dir: &Path,
@@ -40,14 +39,26 @@ pub fn store_bytes(
     super::hash::store_bytes_in_dir(&content_dir(data_dir)?, data, extension).map_err(Into::into)
 }
 
-/// Store attachment bytes in content-addressed storage and return the SHA-256 hash.
+pub fn effective_attachment_extension(
+    data: &[u8],
+    filename: Option<&str>,
+    mime_type: Option<&str>,
+) -> String {
+    attachment_extension(
+        filename,
+        crate::inference::types::sniff_media_type(data).or(mime_type),
+    )
+}
+
+/// Store attachment bytes in content-addressed storage (enforcing `1..=20 MiB` and
+/// sniffing magic bytes when metadata is absent) and return the SHA-256 hash.
 pub fn store_attachment_bytes(
     data_dir: &Path,
     data: &[u8],
     filename: Option<&str>,
     mime_type: Option<&str>,
 ) -> Result<String, ContentError> {
-    let extension = attachment_extension(filename, mime_type);
+    let extension = effective_attachment_extension(data, filename, mime_type);
     let stored = store_bytes(data_dir, data, &extension)?;
     Ok(stored.hash)
 }
@@ -55,174 +66,164 @@ pub fn store_attachment_bytes(
 /// Build the content filename for an attachment from SHA and metadata.
 pub fn attachment_reference(sha: &str, filename: Option<&str>, mime_type: Option<&str>) -> String {
     let extension = attachment_extension(filename, mime_type);
-    format!("{}.{}", sha, extension)
+    format!("{}.{}", sha.trim().to_ascii_lowercase(), extension)
 }
 
-fn content_filename(reference: &str) -> Result<&str, ContentError> {
-    let name = reference
-        .strip_prefix("proxy://content/")
-        .unwrap_or(reference);
-    if name.contains(['/', '\\', '\0'])
-        || Path::new(name).file_name().and_then(|v| v.to_str()) != Some(name)
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "invalid content filename",
-        )
-        .into());
-    }
-    Ok(name)
-}
-
-/// Get the filesystem path for a content reference
-///
-/// Accepts either:
-/// - Full URI: `proxy://content/abc123.png`
-/// - Just the filename: `abc123.png`
+/// Get the filesystem path for a content reference (`proxy://content/abc.png` or `abc.png`).
 pub fn get_path(data_dir: &Path, reference: &str) -> Result<PathBuf, ContentError> {
-    let filename = content_filename(reference)?;
-
-    let path = content_dir(data_dir)?.join(filename);
-
-    if !path.try_exists()? {
-        return Err(ContentError::ContentNotFound(reference.to_string()));
+    let (sha, ext) = parse_content_ref(reference)
+        .ok_or_else(|| ContentError::ContentNotFound(reference.into()))?;
+    let path = content_dir(data_dir)?.join(format!("{sha}.{ext}"));
+    match fs::symlink_metadata(&path) {
+        Ok(meta)
+            if !meta.file_type().is_symlink()
+                && meta.file_type().is_file()
+                && (1..=MAX_CONTENT_BLOB_BYTES as u64).contains(&meta.len()) =>
+        {
+            Ok(path)
+        }
+        Ok(_) => Err(ContentError::ContentNotFound(reference.into())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Err(ContentError::ContentNotFound(reference.into()))
+        }
+        Err(err) => Err(ContentError::Io(err)),
     }
+}
 
+/// Check if content exists locally.
+pub fn exists(data_dir: &Path, reference: &str) -> Result<bool, ContentError> {
+    match get_path(data_dir, reference) {
+        Ok(_) => Ok(true),
+        Err(ContentError::ContentNotFound(_)) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// Read content bytes locally.
+pub fn read(data_dir: &Path, reference: &str) -> Result<Vec<u8>, ContentError> {
+    let path = match get_path(data_dir, reference) {
+        Ok(path) => path,
+        Err(ContentError::ContentNotFound(missing)) => {
+            LOCAL_CONTENT_MISS_COUNT.fetch_add(1, Ordering::Relaxed);
+            return Err(ContentError::ContentNotFound(missing));
+        }
+        Err(err) => return Err(err),
+    };
+    match super::hash::read_regular_file_bounded(&path, MAX_CONTENT_BLOB_BYTES) {
+        Ok(bytes) => Ok(bytes),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            LOCAL_CONTENT_MISS_COUNT.fetch_add(1, Ordering::Relaxed);
+            Err(ContentError::ContentNotFound(reference.into()))
+        }
+        Err(err) => {
+            LOCAL_CONTENT_MISS_COUNT.fetch_add(1, Ordering::Relaxed);
+            Err(ContentError::Io(err))
+        }
+    }
+}
+
+/// Stream an HTTP response body into memory with a strict `1..=max_bytes` cap,
+/// aborting immediately once cumulative chunks exceed `max_bytes` even when
+/// `Content-Length` is omitted or chunk-encoded.
+pub async fn read_bounded_response_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ContentError> {
+    if let Some(content_len) = resp.content_length()
+        && (content_len == 0 || content_len > max_bytes as u64)
+    {
+        return Err(ContentError::FetchFailed(format!(
+            "response content-length {content_len} outside 1..={max_bytes}"
+        )));
+    }
+    let initial_cap = resp
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map(|len| len.min(max_bytes))
+        .unwrap_or(64 * 1024);
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| ContentError::FetchFailed(format!("body chunk read failed: {e}")))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(ContentError::FetchFailed(format!(
+                "response body exceeded {max_bytes}-byte cap"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    if buf.is_empty() {
+        return Err(ContentError::FetchFailed(
+            "response body is empty".to_string(),
+        ));
+    }
+    Ok(buf)
+}
+
+pub async fn ensure_blob(
+    data_dir: &Path,
+    reference: &str,
+    peers: &[String],
+) -> Result<PathBuf, ContentError> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, LazyLock, Mutex, Weak};
+    type Gate = tokio::sync::Mutex<()>;
+    static FLIGHTS: LazyLock<Mutex<HashMap<PathBuf, Weak<Gate>>>> = LazyLock::new(Mutex::default);
+    let (sha, ext) = parse_content_ref(reference)
+        .ok_or_else(|| ContentError::ContentNotFound(reference.into()))?;
+    let reference = format!("{sha}.{ext}");
+    let dir = content_dir(data_dir)?;
+    let path = dir.join(&reference);
+    if tokio::fs::symlink_metadata(&path).await.is_ok_and(|m| {
+        !m.file_type().is_symlink()
+            && m.file_type().is_file()
+            && (1..=MAX_CONTENT_BLOB_BYTES as u64).contains(&m.len())
+    }) {
+        return Ok(path);
+    }
+    let gate = {
+        let mut flights = FLIGHTS.lock().unwrap_or_else(|e| e.into_inner());
+        flights.retain(|_, weak| weak.strong_count() > 0);
+        let weak = flights.entry(path.clone()).or_default();
+        weak.upgrade().unwrap_or_else(|| {
+            let gate = Arc::new(Gate::new(()));
+            *weak = Arc::downgrade(&gate);
+            gate
+        })
+    };
+    let _guard = gate.lock().await;
+    if tokio::fs::symlink_metadata(&path).await.is_ok_and(|m| {
+        !m.file_type().is_symlink()
+            && m.file_type().is_file()
+            && (1..=MAX_CONTENT_BLOB_BYTES as u64).contains(&m.len())
+    }) {
+        return Ok(path);
+    }
+    LOCAL_CONTENT_MISS_COUNT.fetch_add(1, Ordering::Relaxed);
+    PEER_FETCH_MISS_COUNT.fetch_add(1, Ordering::Relaxed);
+    let client = super::fetch::shared_peer_client().map_err(ContentError::FetchFailed)?;
+    super::fetch::fetch_blob(client, &dir, &reference, None, peers)
+        .await
+        .map_err(ContentError::FetchFailed)?;
+    PEER_FETCH_HIT_COUNT.fetch_add(1, Ordering::Relaxed);
     Ok(path)
 }
 
-/// Check if content exists
-///
-/// Accepts either full URI or filename.
-pub fn exists(data_dir: &Path, reference: &str) -> Result<bool, ContentError> {
-    let filename = content_filename(reference)?;
-
-    let path = content_dir(data_dir)?.join(filename);
-    Ok(path.try_exists()?)
-}
-
-struct LocalContentRead {
-    filename: String,
-    path: PathBuf,
-    bytes: Option<Vec<u8>>,
-}
-
-fn read_local_validated(
-    data_dir: &Path,
-    reference: &str,
-) -> Result<LocalContentRead, ContentError> {
-    let filename = content_filename(reference)?.to_string();
-    let path = content_dir(data_dir)?.join(&filename);
-    let bytes = match fs::read(&path) {
-        Ok(bytes) => Some(bytes),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            LOCAL_CONTENT_MISS_COUNT.fetch_add(1, Ordering::Relaxed);
-            None
-        }
-        Err(err) => return Err(ContentError::Io(err)),
-    };
-    Ok(LocalContentRead {
-        filename,
-        path,
-        bytes,
-    })
-}
-
-/// Read content bytes
-///
-/// Accepts either full URI or filename.
-pub fn read(data_dir: &Path, reference: &str) -> Result<Vec<u8>, ContentError> {
-    read_local_validated(data_dir, reference)?
-        .bytes
-        .ok_or_else(|| ContentError::ContentNotFound(reference.to_string()))
-}
-
-/// Read content bytes, fetching from a mesh peer on local miss.
-///
-/// Tries local filesystem first. On ENOENT, iterates `peer_base_urls` and
-/// fetches `/v1/content/{reference}`. The returned bytes are SHA-256-verified
-/// against `expected_sha` before being stored locally for future reads.
-///
-/// Only used by the attachment path -- `content::read` stays pure-local so hot
-/// paths never block on network.
 pub async fn read_or_fetch(
     data_dir: &Path,
     reference: &str,
     expected_sha: &str,
-    peer_base_urls: &[String],
+    peers: &[String],
 ) -> Result<Vec<u8>, ContentError> {
-    let LocalContentRead {
-        filename,
-        path,
-        bytes,
-    } = read_local_validated(data_dir, reference)?;
-    if let Some(bytes) = bytes {
-        return Ok(bytes);
+    if !parse_content_ref(reference).is_some_and(|(sha, _)| sha == expected_sha) {
+        return Err(ContentError::ContentNotFound(reference.into()));
     }
-
-    PEER_FETCH_MISS_COUNT.fetch_add(1, Ordering::Relaxed);
-
-    if peer_base_urls.is_empty() {
-        tracing::warn!(reference, "content miss with no peers available");
-        return Err(ContentError::ContentNotFound(reference.to_string()));
-    }
-
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(5))
-        .build()
-        .map_err(|e| ContentError::FetchFailed(format!("HTTP client: {e}")))?;
-    let fetch_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-
-    for base_url in peer_base_urls {
-        if std::time::Instant::now() >= fetch_deadline {
-            tracing::warn!(reference, "peer content fetch budget exhausted");
-            break;
-        }
-        let url = format!("{base_url}/v1/content/{filename}");
-        let resp = match client.get(&url).send().await {
-            Ok(r) if r.status().is_success() => r,
-            Ok(r) => {
-                tracing::debug!(peer = %base_url, status = %r.status(), "peer content fetch non-200");
-                continue;
-            }
-            Err(e) => {
-                tracing::debug!(peer = %base_url, error = %e, "peer content fetch failed");
-                continue;
-            }
-        };
-
-        let bytes = match resp.bytes().await {
-            Ok(b) => b.to_vec(),
-            Err(e) => {
-                tracing::debug!(peer = %base_url, error = %e, "peer content body read failed");
-                continue;
-            }
-        };
-
-        let actual_sha = compute_hash(&bytes);
-        if actual_sha != expected_sha {
-            tracing::warn!(
-                peer = %base_url,
-                expected = %expected_sha,
-                actual = %actual_sha,
-                "peer content SHA mismatch -- discarding"
-            );
-            continue;
-        }
-
-        super::hash::atomic_write_blob(&path, &bytes)?;
-
-        PEER_FETCH_HIT_COUNT.fetch_add(1, Ordering::Relaxed);
-        tracing::info!(
-            peer = %base_url,
-            reference,
-            bytes = bytes.len(),
-            "fetched missing content from peer"
-        );
-        return Ok(bytes);
-    }
-
-    Err(ContentError::ContentNotFound(reference.to_string()))
+    let path = ensure_blob(data_dir, reference, peers).await?;
+    tokio::task::spawn_blocking(move || read_bounded_regular_file(&path, MAX_CONTENT_BLOB_BYTES))
+        .await
+        .map_err(|e| ContentError::Other(e.to_string()))?
 }
 
 /// Count of local content reads that returned ENOENT.
@@ -239,8 +240,6 @@ pub fn peer_fetch_counters() -> (u64, u64) {
 }
 
 /// Delete content
-///
-/// Removes the content file. Use with caution - this breaks any references to it.
 pub fn delete(data_dir: &Path, reference: &str) -> Result<(), ContentError> {
     let path = get_path(data_dir, reference)?;
     Ok(fs::remove_file(&path)?)
@@ -249,7 +248,6 @@ pub fn delete(data_dir: &Path, reference: &str) -> Result<(), ContentError> {
 /// List all content in the store
 pub fn list(data_dir: &Path) -> Result<Vec<String>, ContentError> {
     let dir = content_dir(data_dir)?;
-
     let entries: Vec<String> = fs::read_dir(&dir)?
         .filter_map(|entry| entry.ok())
         .filter_map(|entry| {
@@ -259,7 +257,6 @@ pub fn list(data_dir: &Path) -> Result<Vec<String>, ContentError> {
                 .map(|s| format!("proxy://content/{}", s))
         })
         .collect();
-
     Ok(entries)
 }
 
