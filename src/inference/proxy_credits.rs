@@ -287,3 +287,22 @@ pub use live::{
     is_proxy_credits_live_endpoint, live_session_websocket_request,
     live_session_websocket_request_at_origin, live_session_websocket_request_for_endpoint,
 };
+
+pub async fn post_raw_responses_at_origin(
+    context: &RemoteOrchardContext<impl crate::mesh_sync::host::MeshPoolHost>,
+    http: &Client,
+    origin: &str,
+    request_id: &str,
+    body: Vec<u8>,
+) -> Result<reqwest::Response, InferenceError> {
+    http_transport::post_raw_responses_at_origin(context, http, origin, request_id, body).await
+}
+
+pub async fn post_raw_responses(
+    context: &RemoteOrchardContext<impl crate::mesh_sync::host::MeshPoolHost>,
+    http: &Client,
+    request_id: &str,
+    body: Vec<u8>,
+) -> Result<reqwest::Response, InferenceError> {
+    http_transport::post_raw_responses_at_origin(context, http, ORIGIN, request_id, body).await
+}

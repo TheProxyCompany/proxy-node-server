@@ -124,6 +124,13 @@ pub fn registry_heartbeat_allowed(data_root: &std::path::Path) -> bool {
     mesh_allowed(data_root)
 }
 
+/// Subscription sharing only advertises or serves from the production `~/Proxy`
+/// root under the existing mesh policy; dev, worktree, PR, and isolated roots
+/// are always refused.
+pub fn codex_subscription_sharing_allowed(data_root: &std::path::Path) -> bool {
+    is_production_root(data_root) && mesh_allowed(data_root)
+}
+
 pub fn sibling_root_admissible(my_data_root: &std::path::Path, sibling_root: &str) -> bool {
     let sibling = std::path::Path::new(sibling_root);
     is_canonical_root(sibling) || sibling.starts_with(my_data_root)

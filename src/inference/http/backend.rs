@@ -144,6 +144,10 @@ pub trait InferenceHttpBackend: Send + Sync {
         Router::new()
     }
 
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
+
     async fn complete(&self, request: InferenceRequest) -> Result<ResponseObject, BackendError>;
     async fn stream(&self, request: InferenceRequest) -> Result<InferenceStream, BackendError>;
     async fn embed_batch(

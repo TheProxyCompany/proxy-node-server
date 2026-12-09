@@ -49,8 +49,9 @@ pub use device_book::{
 };
 pub use host::{MeshDbHost, MeshPoolHost, PartyTargetSpec};
 pub use pull_policy::{
-    admit_device_key, endpoint_has_confidential_transport, is_production_root, mesh_allowed,
-    mesh_isolated, parse_mesh_peers, register_peer, registry_heartbeat_allowed,
+    admit_device_key, codex_subscription_sharing_allowed, endpoint_has_confidential_transport,
+    is_production_root, mesh_allowed, mesh_isolated, parse_mesh_peers, register_peer,
+    registry_heartbeat_allowed,
 };
 pub use reconcile_rows::{
     RESTORE_BACKFILL_MARKER_KEY, ROW_RECONCILE_CURSOR_KEY, ROW_RECONCILE_REPAIR_VERSION,

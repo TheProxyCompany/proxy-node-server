@@ -26,11 +26,20 @@ pub use json::{json_detail_response, parse_json_body, sse_data_event, sse_json_e
 
 pub struct InferenceHttpState {
     pub backend: Arc<dyn InferenceHttpBackend>,
+    pub extensions: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl InferenceHttpState {
     pub fn new(backend: Arc<dyn InferenceHttpBackend>) -> Self {
-        Self { backend }
+        Self {
+            backend,
+            extensions: None,
+        }
+    }
+
+    pub fn with_extensions(mut self, extensions: Arc<dyn std::any::Any + Send + Sync>) -> Self {
+        self.extensions = Some(extensions);
+        self
     }
 }
 

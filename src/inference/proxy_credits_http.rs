@@ -20,6 +20,30 @@ pub async fn request_raw(
     .await
 }
 
+pub async fn post_raw_responses_at_origin(
+    context: &RemoteOrchardContext<impl crate::mesh_sync::host::MeshPoolHost>,
+    http: &Client,
+    origin: &str,
+    request_id: &str,
+    body: Vec<u8>,
+) -> Result<reqwest::Response, InferenceError> {
+    let identity = resolve_billing_identity(context).await?;
+    send_signed_response(
+        http,
+        &context.identity,
+        origin,
+        reqwest::Method::POST,
+        "/v1/responses",
+        Some("application/json"),
+        &[("accept", "text/event-stream")],
+        &identity.username,
+        &identity.registry_device_id,
+        request_id,
+        body,
+    )
+    .await
+}
+
 pub async fn request_raw_at_origin(
     context: &RemoteOrchardContext<impl crate::mesh_sync::host::MeshPoolHost>,
     http: &Client,
