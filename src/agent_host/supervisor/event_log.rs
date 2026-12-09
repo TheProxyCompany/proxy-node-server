@@ -194,7 +194,9 @@ impl EventLog {
         let event = &record.event;
         let was_confirmed = self.receipt.confirmed == Some(true);
         self.receipt.observe(event);
-        if was_confirmed && self.receipt.confirmed != Some(true) {
+        let completed_before_shutdown = self.stop_reason.as_deref() == Some("completed")
+            && self.receipt.shutdown_ack == Some(ShutdownMode::PreserveShell);
+        if was_confirmed && self.receipt.confirmed != Some(true) && !completed_before_shutdown {
             self.stop_reason = None;
             self.work_stopped = false;
             self.resource_stopped = false;
