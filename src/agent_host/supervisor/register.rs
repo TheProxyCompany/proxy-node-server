@@ -23,6 +23,7 @@ impl AgentHost {
             root: root.as_ref().to_path_buf(),
             agents: Arc::new(Mutex::new(HashMap::new())),
             retired_ids: Arc::new(Mutex::new(HashSet::new())),
+            handoff_fenced: Arc::new(Mutex::new(HashSet::new())),
             lease: Arc::new(lease),
             closing: Arc::new(AtomicBool::new(false)),
             hooks,
@@ -258,8 +259,32 @@ impl AgentHost {
         })
     }
 
+    pub fn fence_handoff(&self, id: &str) -> Result<HandoffFenceGuard, HostError> {
+        let mut fenced = self
+            .handoff_fenced
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !fenced.insert(id.to_owned()) {
+            return Err(HostError::Busy);
+        }
+        Ok(HandoffFenceGuard {
+            fenced: Arc::clone(&self.handoff_fenced),
+            id: id.to_owned(),
+        })
+    }
+
+    pub(crate) fn is_handoff_fenced(&self, id: &str) -> bool {
+        self.handoff_fenced
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(id)
+    }
+
     pub async fn ensure_started(&self, id: &str) -> Result<(), HostError> {
         self.check_active_id(id)?;
+        if self.is_handoff_fenced(id) {
+            return Err(HostError::Busy);
+        }
         let agent = self.agent(id)?;
         agent.check_active()?;
         if agent.log.lock().unwrap().stop_reason.as_deref() == Some("completed") {
@@ -268,13 +293,16 @@ impl AgentHost {
         if agent.process.lock().await.stop.is_some() {
             return Ok(());
         }
-        self.ensure_instance_started(&agent).await
+        self.ensure_instance_started(id, &agent).await
     }
 
-    async fn ensure_instance_started(&self, agent: &Arc<Agent>) -> Result<(), HostError> {
+    async fn ensure_instance_started(&self, id: &str, agent: &Arc<Agent>) -> Result<(), HostError> {
         let mut process = agent.process.lock().await;
         if self.closing.load(Ordering::SeqCst) {
             return Err(HostError::Stopped);
+        }
+        if self.is_handoff_fenced(id) {
+            return Err(HostError::Busy);
         }
         agent.check_active()?;
         if agent.log.lock().unwrap().stop_reason.as_deref() == Some("completed") {

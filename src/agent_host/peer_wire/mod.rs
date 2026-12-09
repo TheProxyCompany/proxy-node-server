@@ -220,6 +220,10 @@ pub enum PeerCommand {
     },
     Status {
         agent: String,
+        #[serde(default)]
+        conversation_id: Option<String>,
+        #[serde(default)]
+        participant_id: Option<String>,
     },
     Submit {
         agent: String,
@@ -348,7 +352,7 @@ impl PeerCommand {
         match self {
             Self::Ensure { agent, .. }
             | Self::Open { agent }
-            | Self::Status { agent }
+            | Self::Status { agent, .. }
             | Self::Submit { agent, .. }
             | Self::Events { agent, .. }
             | Self::Abort { agent }
@@ -404,10 +408,21 @@ impl PeerCommand {
                     return Err(PeerError::Invalid("invalid input id".into()));
                 }
             }
-            Self::ResultOwnership { .. }
-            | Self::Open { .. }
-            | Self::Status { .. }
-            | Self::Abort { .. } => {}
+            Self::Status {
+                conversation_id,
+                participant_id,
+                ..
+            } => match (conversation_id, participant_id) {
+                (None, None) => {}
+                (Some(cid), Some(pid))
+                    if ![cid, pid].iter().any(|id| {
+                        id.is_empty() || id.len() > 256 || id.chars().any(char::is_control)
+                    }) => {}
+                _ => {
+                    return Err(PeerError::Invalid("invalid Party status scope".into()));
+                }
+            },
+            Self::ResultOwnership { .. } | Self::Open { .. } | Self::Abort { .. } => {}
         }
         Ok(())
     }

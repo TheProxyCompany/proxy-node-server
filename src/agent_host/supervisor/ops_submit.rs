@@ -16,9 +16,15 @@ impl AgentHost {
                     .into(),
             ));
         }
+        if self.is_handoff_fenced(id) {
+            return Err(HostError::Busy);
+        }
         let agent = self.agent(id)?;
         self.ensure_started(id).await?;
         let submission = agent.submission.lock().await;
+        if self.is_handoff_fenced(id) {
+            return Err(HostError::Busy);
+        }
         if agent.log.lock().unwrap().stop_reason.as_deref() == Some("completed") {
             return Err(HostError::Stopped);
         }
@@ -281,6 +287,18 @@ impl AgentHost {
             Err(HostError::NotFound(_)) if stopped_habits > 0 => return Ok(()),
             Err(err) => return Err(err),
         };
+        let mut process = agent.process.lock().await;
+        Self::stop_locked(&agent, &mut process, ShutdownMode::PreserveShell).await
+    }
+
+    pub async fn stop_fenced(&self, id: &str) -> Result<(), HostError> {
+        let stopped_habits = self.stop_spawned_habits(id, false).await;
+        let agent = match self.agent(id) {
+            Ok(agent) => agent,
+            Err(HostError::NotFound(_)) if stopped_habits > 0 => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        drop(agent.submission.lock().await);
         let mut process = agent.process.lock().await;
         Self::stop_locked(&agent, &mut process, ShutdownMode::PreserveShell).await
     }

@@ -233,11 +233,26 @@ pub(super) struct Agent {
     pub(super) updates: watch::Sender<u64>,
 }
 
+pub struct HandoffFenceGuard {
+    fenced: Arc<Mutex<HashSet<String>>>,
+    id: String,
+}
+
+impl Drop for HandoffFenceGuard {
+    fn drop(&mut self) {
+        self.fenced
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
+    }
+}
+
 #[derive(Clone)]
 pub struct AgentHost {
     root: PathBuf,
     pub(super) agents: Arc<Mutex<HashMap<String, Arc<Agent>>>>,
     retired_ids: Arc<Mutex<HashSet<String>>>,
+    pub(super) handoff_fenced: Arc<Mutex<HashSet<String>>>,
     lease: Arc<File>,
     closing: Arc<AtomicBool>,
     pub(super) hooks: Arc<dyn SupervisorHooks>,
