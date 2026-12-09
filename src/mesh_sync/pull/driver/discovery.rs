@@ -105,6 +105,7 @@ pub(crate) async fn discover_candidates<
             always_on: None,
             always_on_ready: false,
             account_authenticated: false,
+            features: Vec::new(),
         });
     }
 

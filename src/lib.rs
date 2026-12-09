@@ -146,6 +146,9 @@ pub mod mcp_protocol;
 #[cfg(feature = "pull-http")]
 pub mod mcp_server;
 
+#[cfg(feature = "pull-http")]
+pub mod codex_mesh;
+
 #[cfg(feature = "node-host")]
 pub mod address_http_client;
 #[cfg(feature = "node-host")]
