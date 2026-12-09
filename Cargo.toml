@@ -33,7 +33,7 @@ node-host = ["discovery", "sqlite", "dep:async-stream", "dep:bytes", "dep:chrono
     "dep:futures", "dep:html2text", "dep:iana-time-zone", "dep:notify", "dep:once_cell", "dep:parking_lot",
     "dep:regex", "dep:serde_yaml", "dep:tokio-tungstenite",
     "dep:toml", "dep:tower", "dep:tower-http", "dep:unsafe-libyaml", "dep:urlencoding",
-    "dep:core-foundation", "dep:security-framework", "dep:uuid", "dep:worktrunk"]
+    "dep:uuid", "dep:worktrunk"]
 
 [dependencies]
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
@@ -107,7 +107,3 @@ required-features = ["harness"]
 [[example]]
 name = "bench_mesh"
 required-features = ["harness"]
-
-[target.'cfg(target_os = "macos")'.dependencies]
-core-foundation = { version = "0.10", optional = true }
-security-framework = { version = "3", optional = true }

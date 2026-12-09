@@ -17,7 +17,7 @@ pub(crate) fn response_to_chat_choice(
         })
         .flatten()
         .collect();
-    let content = primary_response_text(response);
+    let content = response.display_text();
     let tool_calls = response_tool_calls(response);
     let thinking: Vec<Value> = if anthropic_reasoning::is_anthropic_model(&response.model) {
         response
@@ -73,45 +73,11 @@ pub(crate) fn response_to_chat_choice(
     }
 }
 
-pub(crate) fn primary_response_text(response: &ResponseObject) -> String {
-    let mut text = String::new();
-    for item in &response.output {
-        if let ResponseOutputItem::Message(message) = item {
-            for part in message
-                .content
-                .iter()
-                .filter_map(|p| p.as_text().or_else(|| p.as_refusal()))
-            {
-                text.push_str(part);
-            }
-        }
-    }
-    text
-}
-
 pub(crate) fn response_tool_calls(response: &ResponseObject) -> Vec<ChatToolCall> {
     response
         .output
         .iter()
-        .filter_map(|item| match item {
-            ResponseOutputItem::CustomToolCall(call) => Some(ChatToolCall::from_call(
-                None,
-                call.call_id.clone(),
-                call.name.clone(),
-                serde_json::json!({"input":call.input}).to_string(),
-                &response.model,
-                None,
-            )),
-            ResponseOutputItem::FunctionCall(call) => Some(ChatToolCall::from_call(
-                None,
-                call.call_id.clone(),
-                call.name.clone(),
-                call.arguments.clone(),
-                &response.model,
-                call.metadata.as_ref(),
-            )),
-            _ => None,
-        })
+        .filter_map(|item| ChatToolCall::from_output_item(None, item, &response.model))
         .collect()
 }
 

@@ -84,6 +84,32 @@ impl ChatToolCall {
             extra_content: google_tool_extra_content(model, metadata),
         }
     }
+
+    pub(crate) fn from_output_item(
+        index: Option<usize>,
+        item: &ResponseOutputItem,
+        model: &str,
+    ) -> Option<Self> {
+        match item {
+            ResponseOutputItem::CustomToolCall(call) => Some(Self::from_call(
+                index,
+                call.call_id.clone(),
+                call.name.clone(),
+                serde_json::json!({"input": call.input}).to_string(),
+                model,
+                None,
+            )),
+            ResponseOutputItem::FunctionCall(call) => Some(Self::from_call(
+                index,
+                call.call_id.clone(),
+                call.name.clone(),
+                call.arguments.clone(),
+                model,
+                call.metadata.as_ref(),
+            )),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]

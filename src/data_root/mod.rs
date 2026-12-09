@@ -165,10 +165,18 @@ impl Default for SnapshotConfig {
 
 impl ProxyConfig {
     pub fn new_first_run() -> Self {
-        let device_id = hw_uuid::hardware_uuid().unwrap_or_else(|| {
-            tracing::warn!("failed to read platform hardware UUID, falling back to random UUID");
-            Uuid::new_v4().to_string()
-        });
+        Self::new_first_run_with(|| None)
+    }
+
+    pub fn new_first_run_with(host_device_id: impl FnOnce() -> Option<String>) -> Self {
+        let device_id = host_device_id()
+            .or_else(hw_uuid::hardware_uuid)
+            .unwrap_or_else(|| {
+                tracing::warn!(
+                    "failed to read platform hardware UUID, falling back to random UUID"
+                );
+                Uuid::new_v4().to_string()
+            });
         Self {
             device_id,
             created_at: Utc::now().to_rfc3339(),
@@ -328,6 +336,15 @@ pub fn ensure_directory_structure(path: &Path) -> Result<(), DataRootError> {
 
 /// Load `<data_root>/config.json` or create it on first run.
 pub fn load_or_create_config(path: &Path) -> Result<ProxyConfig, DataRootError> {
+    load_or_create_config_with(path, || None)
+}
+
+/// Load `<data_root>/config.json` or create it on first run using `host_device_id`
+/// only when `config.json` does not exist yet.
+pub fn load_or_create_config_with(
+    path: &Path,
+    host_device_id: impl FnOnce() -> Option<String>,
+) -> Result<ProxyConfig, DataRootError> {
     let config_path = path.join("config.json");
 
     if config_path.exists() {
@@ -356,7 +373,7 @@ pub fn load_or_create_config(path: &Path) -> Result<ProxyConfig, DataRootError> 
 
         Ok(config)
     } else {
-        let config = ProxyConfig::new_first_run();
+        let config = ProxyConfig::new_first_run_with(host_device_id);
         let content = serde_json::to_string_pretty(&config)
             .map_err(|e| DataRootError::Other(format!("Failed to serialize config: {}", e)))?;
         fs::write(&config_path, content)

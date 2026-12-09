@@ -64,6 +64,10 @@ impl<P: MeshPoolHost> RemoteOrchardContext<P> {
             bearer_token,
         }
     }
+
+    pub async fn bearer_token(&self) -> Option<String> {
+        self.bearer_token.read().await.clone()
+    }
 }
 
 /// Stream `request` on the mesh device named by `request.model.target_device`.
@@ -79,7 +83,7 @@ pub async fn stream<P: MeshPoolHost>(
             InferenceError::Internal("remote dispatch without target device".into())
         })?;
     let route = resolve_route(context, target_hex).await?;
-    let bearer_token = context.bearer_token.read().await.clone();
+    let bearer_token = context.bearer_token().await;
     stream_to_device(
         http,
         &context.identity,

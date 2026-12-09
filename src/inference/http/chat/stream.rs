@@ -193,31 +193,30 @@ pub(crate) async fn stream_chat_responses(
                     None,
                 ),
                 ResponseEvent::OutputItemDone(payload) => {
-                    let ResponseOutputItem::FunctionCall(call) = payload.item else {
+                    let next_tool_index = tool_indices
+                        .get(&(index, payload.output_index))
+                        .copied()
+                        .unwrap_or_else(|| tool_counts.get(&index).copied().unwrap_or(0));
+                    let Some(tool_call) = ChatToolCall::from_output_item(
+                        Some(next_tool_index),
+                        &payload.item,
+                        &requested_model,
+                    ) else {
                         continue;
                     };
-                    let tool_index = *tool_indices
-                        .entry((index, payload.output_index))
-                        .or_insert_with(|| {
-                            let count = tool_counts.entry(index).or_default();
-                            let slot = *count;
-                            *count += 1;
-                            slot
-                        });
+                    tool_indices.entry((index, payload.output_index)).or_insert_with(|| {
+                        let count = tool_counts.entry(index).or_default();
+                        let slot = *count;
+                        *count += 1;
+                        slot
+                    });
                     ChatCompletionChunk::with_choice(
                         &completion_id,
                         created_at,
                         &requested_model,
                         index,
                         ChatMessageDelta {
-                            tool_calls: Some(vec![ChatToolCall::from_call(
-                                Some(tool_index),
-                                call.call_id,
-                                call.name,
-                                call.arguments,
-                                &requested_model,
-                                call.metadata.as_ref(),
-                            )]),
+                            tool_calls: Some(vec![tool_call]),
                             ..Default::default()
                         },
                         None,

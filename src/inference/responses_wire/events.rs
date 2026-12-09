@@ -144,6 +144,24 @@ pub struct ResponseObject {
     pub generation: Option<Value>,
 }
 
+impl ResponseObject {
+    pub fn display_text(&self) -> String {
+        let mut text = String::new();
+        for item in &self.output {
+            if let ResponseOutputItem::Message(message) = item {
+                for part in message
+                    .content
+                    .iter()
+                    .filter_map(|p| p.as_text().or_else(|| p.as_refusal()))
+                {
+                    text.push_str(part);
+                }
+            }
+        }
+        text
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResponseSnapshot {
     pub id: String,

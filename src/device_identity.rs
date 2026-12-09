@@ -21,17 +21,6 @@ use base64::engine::general_purpose::STANDARD;
 
 use crate::sqlite::SqliteError;
 
-type KeychainWriteHook = Box<dyn Fn(&str, &str) -> bool + Send + Sync>;
-static KEYCHAIN_WRITE_HOOK: std::sync::OnceLock<KeychainWriteHook> = std::sync::OnceLock::new();
-
-pub fn register_keychain_write_hook(hook: impl Fn(&str, &str) -> bool + Send + Sync + 'static) {
-    let _ = KEYCHAIN_WRITE_HOOK.set(Box::new(hook));
-}
-
-/// Keychain service shared by every Proxy credential (Swift
-/// `KeychainService.serviceName`).
-pub const KEYCHAIN_SERVICE: &str = "com.theproxycompany.proxy";
-
 /// Install-scoped account for the mesh signing key when no proxy.ing account is
 /// paired. Username-independent: the mesh identity is per install.
 pub const MESH_DEVICE_KEY_ACCOUNT: &str = "proxy-node-server.device-key";
@@ -87,6 +76,11 @@ impl DeviceIdentityHandle {
     /// Stable device id: `sha256(compressed SEC1 public key)`.
     pub fn device_id(&self) -> DeviceId {
         self.0.device_id()
+    }
+
+    /// This host's mesh signing identity.
+    pub fn device_identity(&self) -> &DeviceIdentity {
+        &self.0
     }
 
     /// Lowercase-hex device id, the value carried in `X-Proxy-Device-ID`.
@@ -220,85 +214,6 @@ fn write_key_file(path: &Path, value: &str) -> std::io::Result<()> {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     }
     Ok(())
-}
-
-/// The shared Keychain access group the Swift app stamps on every Proxy
-/// credential: `<AppIdentifierPrefix>com.theproxycompany.proxy` (see Swift
-/// `KeychainService.accessGroup`). It is read from the running process's main
-/// bundle Info.plist, so it only resolves when this code runs inside the signed
-/// Proxy app whose `keychain-access-groups` entitlement grants that group.
-/// Headless or unsigned processes (pnsd, tests) get `None` and fall back to an
-/// unscoped query.
-///
-/// Reading an access-group item at all requires the process to carry the
-/// matching entitlement; without it the Keychain will not return the item even
-/// with the correct group set.
-#[cfg(target_os = "macos")]
-fn keychain_access_group() -> Option<String> {
-    use core_foundation::bundle::CFBundle;
-    use core_foundation::string::CFString;
-
-    let prefix = CFBundle::main_bundle()
-        .info_dictionary()
-        .find(CFString::from_static_string("AppIdentifierPrefix"))?
-        .downcast::<CFString>()?
-        .to_string();
-    // An unresolved `$(AppIdentifierPrefix)` or empty value means we are not the
-    // signed app bundle; fall back to an unscoped query rather than a bogus group.
-    if prefix.is_empty() || prefix.contains('$') {
-        return None;
-    }
-    Some(format!("{prefix}{KEYCHAIN_SERVICE}"))
-}
-
-/// macOS Keychain-backed credential store. Reads and writes mirror the Swift
-/// item exactly (service `com.theproxycompany.proxy`, synchronizable, and the
-/// shared access group from [`keychain_access_group`]) so a key the Swift app
-/// paired is found rather than missed -- a miss would mint a fresh identity and
-/// break pairing continuity. Writes prefer the Swift bridge so the stored item
-/// carries the app's exact attributes, falling back to a direct write with the
-/// same attributes when the bridge is unavailable.
-#[cfg(target_os = "macos")]
-pub struct KeychainDeviceKeyStore;
-
-#[cfg(target_os = "macos")]
-impl DeviceKeyStore for KeychainDeviceKeyStore {
-    fn get(&self, account: &str) -> Result<Option<String>, SqliteError> {
-        use security_framework::passwords::{PasswordOptions, generic_password};
-
-        // errSecItemNotFound; security-framework does not re-export the constant.
-        const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
-
-        let mut options = PasswordOptions::new_generic_password(KEYCHAIN_SERVICE, account);
-        options.set_access_synchronized(None); // synchronizable ANY, matches Swift reads
-        if let Some(group) = keychain_access_group() {
-            options.set_access_group(&group); // matches Swift's shared access group
-        }
-        match generic_password(options) {
-            Ok(bytes) => String::from_utf8(bytes)
-                .map(Some)
-                .map_err(|_| SqliteError::Other("keychain device key is not UTF-8".to_string())),
-            Err(error) if error.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(None),
-            Err(error) => Err(SqliteError::Other(format!("keychain read failed: {error}"))),
-        }
-    }
-
-    fn set(&self, account: &str, value: &str) -> Result<(), SqliteError> {
-        if let Some(hook) = KEYCHAIN_WRITE_HOOK.get()
-            && hook(account, value)
-        {
-            return Ok(());
-        }
-
-        use security_framework::passwords::{PasswordOptions, set_generic_password_options};
-        let mut options = PasswordOptions::new_generic_password(KEYCHAIN_SERVICE, account);
-        options.set_access_synchronized(Some(true));
-        if let Some(group) = keychain_access_group() {
-            options.set_access_group(&group); // Swift must read this item back
-        }
-        set_generic_password_options(value.as_bytes(), options)
-            .map_err(|error| SqliteError::Other(format!("keychain write failed: {error}")))
-    }
 }
 
 /// File-backed credential store for platforms without a Keychain (headless
