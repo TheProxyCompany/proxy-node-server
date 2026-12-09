@@ -15,6 +15,8 @@ pub const DEVICE_LOCAL_TABLES: &[&str] = &[
     "seat_runtimes",
     "seat_deliveries",
     "resource_leases",
+    "resource_lease_waiters",
+    "seat_process_groups",
 ];
 
 pub fn thread_conversation_id(op: &ProxyDbOp) -> Option<String> {
