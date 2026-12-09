@@ -193,6 +193,7 @@ pub struct ToolCallState {
 impl ToolCallState {
     fn to_item(&self) -> ResponseOutputItem {
         ResponseOutputItem::FunctionCall(OutputFunctionCall {
+            namespace: None,
             id: Some(self.item_id.clone()),
             call_id: self.call_id.clone(),
             name: self.name.clone(),

@@ -19,12 +19,14 @@ enum TaggedInputItem {
         tool_call_id: Option<String>,
     },
     FunctionCall {
+        namespace: Option<String>,
         call_id: String,
         name: String,
         #[serde(default)]
         arguments: String,
     },
     CustomToolCall {
+        namespace: Option<String>,
         call_id: String,
         name: String,
         #[serde(default)]
@@ -74,11 +76,15 @@ impl Serialize for ResponseInputItem {
                 tool_call_id: &'a Option<String>,
             },
             FunctionCall {
+                #[serde(skip_serializing_if = "Option::is_none")]
+                namespace: &'a Option<String>,
                 call_id: &'a str,
                 name: &'a str,
                 arguments: &'a str,
             },
             CustomToolCall {
+                #[serde(skip_serializing_if = "Option::is_none")]
+                namespace: &'a Option<String>,
                 call_id: &'a str,
                 name: &'a str,
                 input: &'a str,
@@ -126,20 +132,24 @@ impl Serialize for ResponseInputItem {
             }
             .serialize(serializer),
             Self::FunctionCall {
+                namespace,
                 call_id,
                 name,
                 arguments,
             } => TaggedRef::FunctionCall {
+                namespace,
                 call_id,
                 name,
                 arguments,
             }
             .serialize(serializer),
             Self::CustomToolCall {
+                namespace,
                 call_id,
                 name,
                 input,
             } => TaggedRef::CustomToolCall {
+                namespace,
                 call_id,
                 name,
                 input,
@@ -228,19 +238,23 @@ impl<'de> Deserialize<'de> for ResponseInputItem {
                         tool_call_id,
                     },
                     TaggedInputItem::FunctionCall {
+                        namespace,
                         call_id,
                         name,
                         arguments,
                     } => Self::FunctionCall {
+                        namespace,
                         call_id,
                         name,
                         arguments,
                     },
                     TaggedInputItem::CustomToolCall {
+                        namespace,
                         call_id,
                         name,
                         input,
                     } => Self::CustomToolCall {
+                        namespace,
                         call_id,
                         name,
                         input,

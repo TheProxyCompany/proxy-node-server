@@ -51,11 +51,13 @@ pub enum ResponseInputItem {
         tool_call_id: Option<String>,
     },
     FunctionCall {
+        namespace: Option<String>,
         call_id: String,
         name: String,
         arguments: String,
     },
     CustomToolCall {
+        namespace: Option<String>,
         call_id: String,
         name: String,
         input: String,
@@ -324,11 +326,13 @@ impl ResponsesRequest {
                             }
                         }
                         ResponseInputItem::FunctionCall {
+                            namespace,
                             call_id,
                             name,
                             arguments,
                         }
                         | ResponseInputItem::CustomToolCall {
+                            namespace,
                             call_id,
                             name,
                             input: arguments,
@@ -339,11 +343,14 @@ impl ResponsesRequest {
                                 }
                                 _ => arguments.clone(),
                             };
-                            let call = serde_json::json!({
+                            let mut call = serde_json::json!({
                                 "id": call_id,
                                 "type": "function",
                                 "function": {"name": name, "arguments": arguments},
                             });
+                            if let Some(ns) = namespace {
+                                call["namespace"] = Value::String(ns.clone());
+                            }
                             match turn(&mut messages, &mut open_turn)
                                 .entry("tool_calls".to_string())
                                 .or_insert_with(|| Value::Array(Vec::new()))

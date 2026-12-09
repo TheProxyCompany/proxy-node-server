@@ -1,4 +1,3 @@
-#![allow(unused_imports)]
 use super::*;
 
 pub fn parse_sse_event(
@@ -383,11 +382,23 @@ pub fn capture_usage_extras(metadata: &InferenceStreamMetadataHandle, json: &Val
 }
 
 pub fn parse_response_snapshot(json: &Value) -> Result<ResponseSnapshot, InferenceError> {
-    let payload = json
-        .get("response")
-        .cloned()
-        .unwrap_or_else(|| json.clone());
-    serde_json::from_value(payload).map_err(|e| InferenceError::StreamParse(e.to_string()))
+    let mut payload = json.get("response").unwrap_or(json).clone();
+    let items = payload
+        .get_mut("output")
+        .and_then(Value::as_array_mut)
+        .map(std::mem::take)
+        .unwrap_or_default();
+    let mut snapshot: ResponseSnapshot =
+        serde_json::from_value(payload).map_err(|e| InferenceError::StreamParse(e.to_string()))?;
+    for (index, item) in items.into_iter().enumerate() {
+        match serde_json::from_value(item) {
+            Ok(item) => snapshot.output.push(item),
+            Err(error) => {
+                tracing::warn!(index,%error,"Skipping malformed typed Responses output item")
+            }
+        }
+    }
+    Ok(snapshot)
 }
 
 pub fn parse_event_with_sequence<T>(json: &Value, sequence_number: u64) -> Result<T, InferenceError>

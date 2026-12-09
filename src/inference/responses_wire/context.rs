@@ -34,6 +34,7 @@ pub(crate) struct ResponsesToolIdentity {
 pub(crate) struct ResponsesToolRegistry {
     entries: Vec<ResponsesToolIdentity>,
     by_provider: HashMap<String, usize>,
+    next_suffix: HashMap<String, usize>,
     by_scoped: HashMap<(ResponsesToolKind, Option<String>, String), usize>,
     by_unscoped: HashMap<(ResponsesToolKind, String), Option<usize>>,
 }
@@ -50,7 +51,12 @@ impl ResponsesToolRegistry {
         original_name: &str,
         strict: Option<bool>,
     ) -> &ResponsesToolIdentity {
-        let provider_name = unique_provider_name(namespace, original_name, &self.by_provider);
+        let provider_name = unique_provider_name(
+            namespace,
+            original_name,
+            &self.by_provider,
+            &mut self.next_suffix,
+        );
         let idx = self.entries.len();
         let ns_owned = namespace.map(str::to_string);
         let name_owned = original_name.to_string();
@@ -88,7 +94,11 @@ impl ResponsesToolRegistry {
         namespace: Option<&str>,
         original_name: &str,
     ) -> String {
-        let scoped_key = (kind, namespace.map(str::to_string), original_name.to_string());
+        let scoped_key = (
+            kind,
+            namespace.map(str::to_string),
+            original_name.to_string(),
+        );
         if let Some(&idx) = self.by_scoped.get(&scoped_key) {
             return self.entries[idx].provider_name.clone();
         }
@@ -258,6 +268,7 @@ fn unique_provider_name(
     namespace: Option<&str>,
     original_name: &str,
     used: &HashMap<String, usize>,
+    next_suffix: &mut HashMap<String, usize>,
 ) -> String {
     let mut base = match namespace {
         Some(ns) => format!(
@@ -273,12 +284,12 @@ fn unique_provider_name(
     if !used.contains_key(&base) {
         return base;
     }
-    let mut idx = 2usize;
+    let idx = next_suffix.entry(base.clone()).or_insert(2);
     loop {
         let candidate = format!("{base}_{idx}");
+        *idx += 1;
         if !used.contains_key(&candidate) {
             return candidate;
         }
-        idx += 1;
     }
 }

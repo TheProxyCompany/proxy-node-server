@@ -2,6 +2,14 @@ use super::input::ResponseInputItem;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub(super) fn deserialize_null_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Option::<T>::deserialize(d).map(Option::unwrap_or_default)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[derive(Default)]
@@ -16,9 +24,9 @@ pub enum OutputStatus {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OutputTextContent {
     pub text: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub annotations: Vec<Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub logprobs: Vec<Value>,
 }
 
@@ -113,6 +121,7 @@ pub struct OutputMessage {
     pub id: String,
     pub status: OutputStatus,
     pub role: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub content: Vec<ResponseContentPart>,
 }
 
@@ -120,9 +129,11 @@ pub struct OutputMessage {
 pub struct OutputFunctionCall {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
     pub call_id: String,
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub arguments: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Value>,
@@ -134,9 +145,11 @@ pub struct OutputFunctionCall {
 pub struct OutputCustomToolCall {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
     pub call_id: String,
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub input: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<OutputStatus>,
@@ -145,11 +158,11 @@ pub struct OutputCustomToolCall {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OutputReasoning {
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub status: OutputStatus,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub summary: Vec<ReasoningSummaryTextContent>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub content: Vec<ReasoningContent>,
     #[serde(default)]
     pub encrypted_content: Option<String>,
@@ -246,11 +259,13 @@ pub fn response_input_items(
             tool_call_id: None,
         },
         ResponseOutputItem::FunctionCall(call) => ResponseInputItem::FunctionCall {
+            namespace: call.namespace.clone(),
             call_id: call.call_id.clone(),
             name: call.name.clone(),
             arguments: call.arguments.clone(),
         },
         ResponseOutputItem::CustomToolCall(call) => ResponseInputItem::CustomToolCall {
+            namespace: call.namespace.clone(),
             call_id: call.call_id.clone(),
             name: call.name.clone(),
             input: call.input.clone(),

@@ -2,7 +2,6 @@
 //!
 //! Uses `/v1/responses` with typed SSE events.
 
-#![allow(unused_imports)]
 pub mod compact;
 pub mod sse;
 pub use compact::*;
@@ -15,8 +14,8 @@ use crate::inference::responses_wire::{
     OutputTextDeltaEvent, OutputTextDoneEvent, ReasoningDeltaEvent, ReasoningDoneEvent,
     ReasoningSummaryTextDeltaEvent, ReasoningSummaryTextDoneEvent, ResponseCompletedEvent,
     ResponseCreatedEvent, ResponseEvent, ResponseFailedEvent, ResponseInProgressEvent,
-    ResponseIncompleteEvent, ResponseOutputItem, ResponseSnapshot, ResponseUsage,
-    StreamErrorDetail, StreamErrorEvent,
+    ResponseIncompleteEvent, ResponseOutputItem, ResponseSnapshot, StreamErrorDetail,
+    StreamErrorEvent,
 };
 use crate::inference::stream::{InferenceStreamMetadataHandle, ResponseFrame, TurnUsageExtras};
 use crate::inference::{

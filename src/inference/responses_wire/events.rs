@@ -123,7 +123,7 @@ pub struct ResponseObject {
     pub top_logprobs: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::output::deserialize_null_default")]
     pub tools: Vec<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tool_calls: Option<i32>,
