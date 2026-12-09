@@ -26,25 +26,16 @@ pub use json::{json_detail_response, parse_json_body, sse_data_event, sse_json_e
 
 pub struct InferenceHttpState {
     pub backend: Arc<dyn InferenceHttpBackend>,
-    pub extensions: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl InferenceHttpState {
     pub fn new(backend: Arc<dyn InferenceHttpBackend>) -> Self {
-        Self {
-            backend,
-            extensions: None,
-        }
-    }
-
-    pub fn with_extensions(mut self, extensions: Arc<dyn std::any::Any + Send + Sync>) -> Self {
-        self.extensions = Some(extensions);
-        self
+        Self { backend }
     }
 }
 
 pub fn router(state: Arc<InferenceHttpState>) -> Router {
-    let extra_media = state.backend.extra_media_router(Arc::clone(&state));
+    let extra = state.backend.extra_routes(Arc::clone(&state));
     Router::new()
         .route("/v1/responses", post(responses::handle_response_request))
         .route("/v1/messages", post(messages::handle_message_request))
@@ -72,7 +63,7 @@ pub fn router(state: Arc<InferenceHttpState>) -> Router {
         )
         .layer(axum::extract::DefaultBodyLimit::disable())
         .with_state(state)
-        .merge(extra_media)
+        .merge(extra)
 }
 
 pub fn map_backend_error(error: BackendError) -> axum::response::Response {

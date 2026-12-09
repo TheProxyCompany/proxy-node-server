@@ -140,12 +140,8 @@ pub trait InferenceHttpBackend: Send + Sync {
     }
     fn forget_video_route(&self, _video_id: &str) {}
 
-    fn extra_media_router(&self, _state: Arc<super::InferenceHttpState>) -> Router {
+    fn extra_routes(&self, _state: Arc<super::InferenceHttpState>) -> Router {
         Router::new()
-    }
-
-    fn as_any(&self) -> Option<&dyn std::any::Any> {
-        None
     }
 
     async fn complete(&self, request: InferenceRequest) -> Result<ResponseObject, BackendError>;
