@@ -239,8 +239,12 @@ async fn concurrent_401_coalesces_to_single_refresh_callback() {
     }
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-    assert!(proxy_node_server::codex_mesh::should_failover_peer_status(429));
-    assert!(!proxy_node_server::codex_mesh::should_failover_peer_status(400));
+    assert!(proxy_node_server::codex_mesh::should_failover_peer_status(
+        429
+    ));
+    assert!(!proxy_node_server::codex_mesh::should_failover_peer_status(
+        400
+    ));
 
     let isolated = tempfile::tempdir().unwrap();
     let make_auth = |_tok: &str, acct: &str, exp: i64| {
@@ -283,16 +287,21 @@ async fn concurrent_401_coalesces_to_single_refresh_callback() {
     .unwrap();
     assert_eq!(auto_same.expires_at_unix, Some(4_102_444_800));
 
-    let auto_diff_acct = proxy_node_server::codex_mesh::read_codex_oauth_token_with_keychain_reader(
-        Some(isolated.path()),
-        true,
-        || Some(other_kc),
-    )
-    .unwrap();
+    let auto_diff_acct =
+        proxy_node_server::codex_mesh::read_codex_oauth_token_with_keychain_reader(
+            Some(isolated.path()),
+            true,
+            || Some(other_kc),
+        )
+        .unwrap();
     assert_eq!(auto_diff_acct.account_id.as_deref(), Some("acct_same"));
 
     // Explicit `cli_auth_credentials_store` modes (`file`, `keyring`, `ephemeral`).
-    std::fs::write(isolated.path().join("config.toml"), "cli_auth_credentials_store = \"file\"\n").unwrap();
+    std::fs::write(
+        isolated.path().join("config.toml"),
+        "cli_auth_credentials_store = \"file\"\n",
+    )
+    .unwrap();
     let file_only = proxy_node_server::codex_mesh::read_codex_oauth_token_with_keychain_reader(
         Some(isolated.path()),
         true,
@@ -301,7 +310,11 @@ async fn concurrent_401_coalesces_to_single_refresh_callback() {
     .unwrap();
     assert_eq!(file_only.expires_at_unix, Some(100));
 
-    std::fs::write(isolated.path().join("config.toml"), "cli_auth_credentials_store = \"keyring\"\n").unwrap();
+    std::fs::write(
+        isolated.path().join("config.toml"),
+        "cli_auth_credentials_store = \"keyring\"\n",
+    )
+    .unwrap();
     let keyring_only = proxy_node_server::codex_mesh::read_codex_oauth_token_with_keychain_reader(
         Some(isolated.path()),
         true,
@@ -310,11 +323,17 @@ async fn concurrent_401_coalesces_to_single_refresh_callback() {
     .unwrap();
     assert_eq!(keyring_only.expires_at_unix, Some(4_102_444_800));
 
-    std::fs::write(isolated.path().join("config.toml"), "cli_auth_credentials_store = \"ephemeral\"\n").unwrap();
-    assert!(proxy_node_server::codex_mesh::read_codex_oauth_token_with_keychain_reader(
-        Some(isolated.path()),
-        true,
-        || unreachable!("ephemeral mode must not read keychain"),
+    std::fs::write(
+        isolated.path().join("config.toml"),
+        "cli_auth_credentials_store = \"ephemeral\"\n",
     )
-    .is_none());
+    .unwrap();
+    assert!(
+        proxy_node_server::codex_mesh::read_codex_oauth_token_with_keychain_reader(
+            Some(isolated.path()),
+            true,
+            || unreachable!("ephemeral mode must not read keychain"),
+        )
+        .is_none()
+    );
 }

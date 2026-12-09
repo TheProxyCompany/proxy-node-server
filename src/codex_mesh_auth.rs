@@ -176,7 +176,8 @@ fn is_os_default_home() -> bool {
         let pwd = libc::getpwuid(libc::getuid());
         if !pwd.is_null() && !(*pwd).pw_dir.is_null() {
             let os_home = std::ffi::CStr::from_ptr((*pwd).pw_dir);
-            let os_str = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(os_home.to_bytes());
+            let os_str =
+                <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(os_home.to_bytes());
             return Path::new(&env_home) == Path::new(os_str);
         }
     }
