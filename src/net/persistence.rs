@@ -128,10 +128,10 @@ fn load_keys(path: &Path, registry: &mut DeviceRegistry) -> usize {
     };
     let mut n = 0;
     for key in keys {
-        if let Ok(sec1) = <[u8; 33]>::try_from(key.as_slice()) {
-            if registry.insert_sec1(&sec1).is_ok() {
-                n += 1;
-            }
+        if let Ok(sec1) = <[u8; 33]>::try_from(key.as_slice())
+            && registry.insert_sec1(&sec1).is_ok()
+        {
+            n += 1;
         }
     }
     n

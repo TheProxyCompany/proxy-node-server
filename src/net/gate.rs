@@ -182,10 +182,10 @@ pub fn family_of(method: &Method, path: &str) -> Option<&'static str> {
 }
 
 pub fn party_route(method: &Method, path: &str) -> PartyRoute {
-    if *method == Method::GET {
-        if let Some(agent) = agent_of_avatar_path(path) {
-            return PartyRoute::Avatar(agent.to_string());
-        }
+    if *method == Method::GET
+        && let Some(agent) = agent_of_avatar_path(path)
+    {
+        return PartyRoute::Avatar(agent.to_string());
     }
     let Some(rest) = path.strip_prefix("/client/v1/threads") else {
         return PartyRoute::Nothing;

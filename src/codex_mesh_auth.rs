@@ -49,10 +49,10 @@ pub fn resolve_codex_home(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(dir) = explicit {
         return Some(dir.to_path_buf());
     }
-    if let Ok(dir) = std::env::var("CODEX_HOME") {
-        if !dir.trim().is_empty() {
-            return Some(PathBuf::from(dir.trim()));
-        }
+    if let Ok(dir) = std::env::var("CODEX_HOME")
+        && !dir.trim().is_empty()
+    {
+        return Some(PathBuf::from(dir.trim()));
     }
     std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
@@ -146,10 +146,10 @@ fn select_auto_store_token(
         (None, kc) => kc,
         (Some(f), None) => Some(f),
         (Some(f), Some(k)) => {
-            if let (Some(fa), Some(ka)) = (&f.account_id, &k.account_id) {
-                if fa != ka {
-                    return Some(f);
-                }
+            if let (Some(fa), Some(ka)) = (&f.account_id, &k.account_id)
+                && fa != ka
+            {
+                return Some(f);
             }
             let rank = |t: &CodexOAuthToken| {
                 (

@@ -100,7 +100,7 @@ identical bytes cannot both pass the durable lookup:
 
     let endpoint = PeerEndpoint::new("https://proxy-terminal-1.example")?;
     let client = PeerClient::new(identity, devices, target_device_id, endpoint)?;
-    let reply: serde_json::Value = client.command(PeerCommand::Status { agent: "jarvis".into() }).await?;
+    let reply: serde_json::Value = client.command(PeerCommand::Status { agent: "jarvis".into(), conversation_id: None, participant_id: None }).await?;
 
 `PeerEndpoint::new` rejects URL credentials, fragments and non-HTTPS schemes;
 loopback HTTP is allowed for local peers. HTTP on the fixed encrypted Tailscale
