@@ -139,15 +139,14 @@ pub(super) fn responses_input_to_messages(
                             }
                         )
                     });
-                    if !any_marked {
-                        if let Some(ContentBlock::Text { cache_control, .. }) = parsed
+                    if !any_marked
+                        && let Some(ContentBlock::Text { cache_control, .. }) = parsed
                             .blocks
                             .iter_mut()
                             .rev()
                             .find(|b| matches!(b, ContentBlock::Text { .. }))
-                        {
-                            *cache_control = Some(top_cache.clone());
-                        }
+                    {
+                        *cache_control = Some(top_cache.clone());
                     }
                 }
                 let speaker_name = item
@@ -351,8 +350,8 @@ pub(super) fn append_assistant_history(
     messages: &mut Vec<Message>,
     message: Message,
 ) -> (usize, usize) {
-    if message.role == Role::Assistant {
-        if let Some((idx, previous)) =
+    if message.role == Role::Assistant
+        && let Some((idx, previous)) =
             messages
                 .iter_mut()
                 .enumerate()
@@ -371,17 +370,16 @@ pub(super) fn append_assistant_history(
                                 matches!(block, ContentBlock::ProviderReasoning { .. })
                             }))
                 })
-        {
-            let offset = previous.content.len();
-            if previous.name.is_none() {
-                previous.name = message.name;
-            }
-            if previous.reasoning_content.is_none() {
-                previous.reasoning_content = message.reasoning_content;
-            }
-            previous.content.extend(message.content);
-            return (idx, offset);
+    {
+        let offset = previous.content.len();
+        if previous.name.is_none() {
+            previous.name = message.name;
         }
+        if previous.reasoning_content.is_none() {
+            previous.reasoning_content = message.reasoning_content;
+        }
+        previous.content.extend(message.content);
+        return (idx, offset);
     }
     let idx = messages.len();
     messages.push(message);

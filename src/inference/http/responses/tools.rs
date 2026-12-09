@@ -242,7 +242,11 @@ pub(in crate::inference::http::responses) fn parse_tools_and_choice(
     let core_tools: Vec<Tool> = callable
         .into_iter()
         .enumerate()
-        .filter(|(idx, _)| selected_indices.as_ref().is_none_or(|sel| sel.contains(idx)))
+        .filter(|(idx, _)| {
+            selected_indices
+                .as_ref()
+                .is_none_or(|sel| sel.contains(idx))
+        })
         .map(|(_, tool)| tool)
         .collect();
 
@@ -307,10 +311,10 @@ fn collect_declared_tools(
             "function" | "custom" => {
                 let explicit_ns =
                     optional_trimmed_str(object, "namespace", "Invalid tool namespace")?;
-                if let (Some(enc), Some(exp)) = (enclosing_ns, explicit_ns) {
-                    if enc != exp {
-                        return Err("Conflicting Responses tool namespace".into());
-                    }
+                if let (Some(enc), Some(exp)) = (enclosing_ns, explicit_ns)
+                    && enc != exp
+                {
+                    return Err("Conflicting Responses tool namespace".into());
                 }
                 let namespace = explicit_ns.or(enclosing_ns);
                 let fn_obj = if tool_type == "function" {
@@ -388,32 +392,30 @@ pub(super) fn normalize_native_tool(tool: &Value) -> Value {
         .and_then(Value::as_str)
         .unwrap_or("function")
         == "function"
+        && let Some(inner) = object.get("function").and_then(Value::as_object)
     {
-        if let Some(inner) = object.get("function").and_then(Value::as_object) {
-            let mut flat = inner.clone();
-            flat.insert("type".to_string(), json!("function"));
-            if let Some(ns) = object.get("namespace").filter(|v| !v.is_null()) {
-                flat.entry("namespace").or_insert_with(|| ns.clone());
-            }
-            return Value::Object(flat);
+        let mut flat = inner.clone();
+        flat.insert("type".to_string(), json!("function"));
+        if let Some(ns) = object.get("namespace").filter(|v| !v.is_null()) {
+            flat.entry("namespace").or_insert_with(|| ns.clone());
         }
+        return Value::Object(flat);
     }
     tool.clone()
 }
 
 pub(super) fn normalize_native_tool_choice(value: &Value) -> Value {
     let mut choice = value.clone();
-    if let Some(fields) = choice.as_object_mut() {
-        if fields
+    if let Some(fields) = choice.as_object_mut()
+        && fields
             .get("type")
             .is_none_or(|t| t == "function" || t == "custom")
-        {
-            fields.entry("type").or_insert(json!("function"));
-            if let Some(inner) = fields.remove("function") {
-                fields
-                    .entry("name")
-                    .or_insert_with(|| inner["name"].clone());
-            }
+    {
+        fields.entry("type").or_insert(json!("function"));
+        if let Some(inner) = fields.remove("function") {
+            fields
+                .entry("name")
+                .or_insert_with(|| inner["name"].clone());
         }
     }
     choice

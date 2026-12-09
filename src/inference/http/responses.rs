@@ -466,10 +466,10 @@ pub(super) async fn handle_response_request(
                 if let Some(metadata) = request.metadata.clone() {
                     object.insert("metadata".to_string(), json!(metadata));
                 }
-                if let Some(reasoning_value) = request.reasoning.as_ref() {
-                    if let Ok(Some(reasoning_payload)) = reasoning_value.as_response_value() {
-                        object.insert("reasoning".to_string(), reasoning_payload);
-                    }
+                if let Some(reasoning_value) = request.reasoning.as_ref()
+                    && let Ok(Some(reasoning_payload)) = reasoning_value.as_response_value()
+                {
+                    object.insert("reasoning".to_string(), reasoning_payload);
                 }
             }
             Json(payload).into_response()

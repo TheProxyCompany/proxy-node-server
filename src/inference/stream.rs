@@ -291,12 +291,11 @@ impl InferenceStream {
                 ResponseEvent::ResponseCompleted(_)
                     | ResponseEvent::ResponseFailed(_)
                     | ResponseEvent::ResponseIncomplete(_)
-            ) {
-                if let Some((_, raw)) = frame.wire {
-                    let mut value: serde_json::Value = serde_json::from_str(&raw)
-                        .map_err(|e| InferenceError::StreamParse(e.to_string()))?;
-                    wire = value.as_object_mut().and_then(|obj| obj.remove("response"));
-                }
+            ) && let Some((_, raw)) = frame.wire
+            {
+                let mut value: serde_json::Value = serde_json::from_str(&raw)
+                    .map_err(|e| InferenceError::StreamParse(e.to_string()))?;
+                wire = value.as_object_mut().and_then(|obj| obj.remove("response"));
             }
             match event {
                 ResponseEvent::ResponseCompleted(e) => {

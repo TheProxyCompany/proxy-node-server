@@ -126,14 +126,13 @@ fn parse_media_object(part_type: &str, obj: &Map<String, Value>) -> Result<Parse
     } else {
         let mut s = ImageSource::from_url_or_data_uri(extract_url_field(&obj["video_url"])?)
             .into_normalized();
-        if !s.is_video() {
-            if let ImageSource::Url {
+        if !s.is_video()
+            && let ImageSource::Url {
                 media_type: slot @ None,
                 ..
             } = &mut s
-            {
-                *slot = Some("video/mp4".to_string());
-            }
+        {
+            *slot = Some("video/mp4".to_string());
         }
         s
     };

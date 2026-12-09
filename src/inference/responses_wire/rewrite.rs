@@ -25,11 +25,11 @@ impl TranslatedStreamRewriter {
     }
 
     fn stamp(&mut self, mut payload: Value) -> Value {
-        if let Some(obj) = payload.as_object_mut() {
-            if obj.contains_key("sequence_number") {
-                obj.insert("sequence_number".to_string(), json!(self.next_seq));
-                self.next_seq += 1;
-            }
+        if let Some(obj) = payload.as_object_mut()
+            && obj.contains_key("sequence_number")
+        {
+            obj.insert("sequence_number".to_string(), json!(self.next_seq));
+            self.next_seq += 1;
         }
         payload
     }
@@ -45,25 +45,23 @@ impl TranslatedStreamRewriter {
                     if let (Some(orig_item_id), Some(provider_name)) = (
                         payload["item"]["id"].as_str().map(str::to_string),
                         payload["item"]["name"].as_str(),
-                    ) {
-                        if let Some(identity) =
-                            self.registry.by_provider_name(provider_name).cloned()
-                        {
-                            let wire_item_id = if identity.kind == ResponsesToolKind::Custom {
-                                custom_wire_item_id(&orig_item_id)
-                            } else {
-                                orig_item_id.clone()
-                            };
-                            self.active_tools.insert(
-                                orig_item_id,
-                                ActiveStreamTool {
-                                    identity,
-                                    wire_item_id,
-                                    decoder: InputDelta::default(),
-                                    emitted_prefix: String::new(),
-                                },
-                            );
-                        }
+                    ) && let Some(identity) =
+                        self.registry.by_provider_name(provider_name).cloned()
+                    {
+                        let wire_item_id = if identity.kind == ResponsesToolKind::Custom {
+                            custom_wire_item_id(&orig_item_id)
+                        } else {
+                            orig_item_id.clone()
+                        };
+                        self.active_tools.insert(
+                            orig_item_id,
+                            ActiveStreamTool {
+                                identity,
+                                wire_item_id,
+                                decoder: InputDelta::default(),
+                                emitted_prefix: String::new(),
+                            },
+                        );
                     }
                     self.registry.rewrite_output_item_json(&mut payload["item"]);
                 }
@@ -73,23 +71,23 @@ impl TranslatedStreamRewriter {
                 let item_id = payload["item_id"].as_str().unwrap_or_default().to_string();
                 let delta = payload["delta"].as_str().unwrap_or_default().to_string();
                 let output_index = payload["output_index"].as_u64().unwrap_or(0);
-                if let Some(active) = self.active_tools.get_mut(&item_id) {
-                    if active.identity.kind == ResponsesToolKind::Custom {
-                        let chunk = active.decoder.push(&delta);
-                        if !chunk.is_empty() {
-                            active.emitted_prefix.push_str(&chunk);
-                            let wire_id = active.wire_item_id.clone();
-                            let ev = self.stamp(json!({
-                                "type": "response.custom_tool_call_input.delta",
-                                "sequence_number": 0,
-                                "output_index": output_index,
-                                "item_id": wire_id,
-                                "delta": chunk,
-                            }));
-                            return vec![("response.custom_tool_call_input.delta".to_string(), ev)];
-                        }
-                        return Vec::new();
+                if let Some(active) = self.active_tools.get_mut(&item_id)
+                    && active.identity.kind == ResponsesToolKind::Custom
+                {
+                    let chunk = active.decoder.push(&delta);
+                    if !chunk.is_empty() {
+                        active.emitted_prefix.push_str(&chunk);
+                        let wire_id = active.wire_item_id.clone();
+                        let ev = self.stamp(json!({
+                            "type": "response.custom_tool_call_input.delta",
+                            "sequence_number": 0,
+                            "output_index": output_index,
+                            "item_id": wire_id,
+                            "delta": chunk,
+                        }));
+                        return vec![("response.custom_tool_call_input.delta".to_string(), ev)];
                     }
+                    return Vec::new();
                 }
                 vec![(event_name, self.stamp(payload))]
             }

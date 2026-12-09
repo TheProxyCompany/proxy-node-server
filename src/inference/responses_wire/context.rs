@@ -102,10 +102,10 @@ impl ResponsesToolRegistry {
         if let Some(&idx) = self.by_scoped.get(&scoped_key) {
             return self.entries[idx].provider_name.clone();
         }
-        if namespace.is_none() {
-            if let Some(Some(idx)) = self.by_unscoped.get(&(kind, scoped_key.2)) {
-                return self.entries[*idx].provider_name.clone();
-            }
+        if namespace.is_none()
+            && let Some(Some(idx)) = self.by_unscoped.get(&(kind, scoped_key.2))
+        {
+            return self.entries[*idx].provider_name.clone();
         }
         self.register(kind, namespace, original_name, None)
             .provider_name
@@ -189,18 +189,17 @@ impl NativeResponses {
         let Some(items) = self.input.as_mut() else {
             return;
         };
-        if let Some(slot) = self.media_slots.remove(&(message_index, block_index)) {
-            if let Some(part) = items
+        if let Some(slot) = self.media_slots.remove(&(message_index, block_index))
+            && let Some(part) = items
                 .get_mut(slot.item_index)
                 .and_then(|item| item.get_mut(slot.field))
                 .and_then(Value::as_array_mut)
                 .and_then(|parts| parts.get_mut(slot.part_index))
-            {
-                *part = json!({
-                    "type": slot.text_type,
-                    "text": caption,
-                });
-            }
+        {
+            *part = json!({
+                "type": slot.text_type,
+                "text": caption,
+            });
         }
     }
 

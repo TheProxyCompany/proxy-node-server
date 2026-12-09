@@ -296,7 +296,7 @@ pub fn build_request(request: &InferenceRequest) -> Value {
     let has_native_field = |key: &str| native.is_some_and(|n| n.fields.contains_key(key));
 
     let tools = (!has_native_field("tools"))
-        .then(|| request.core_tools.as_ref())
+        .then_some(request.core_tools.as_ref())
         .flatten()
         .map(|tools| {
             tools
@@ -313,7 +313,7 @@ pub fn build_request(request: &InferenceRequest) -> Value {
         });
 
     let tool_choice = (!has_native_field("tool_choice"))
-        .then(|| request.tool_choice.as_ref())
+        .then_some(request.tool_choice.as_ref())
         .flatten()
         .map(|choice| match choice {
             ToolChoice::Auto => json!("auto"),
@@ -343,22 +343,22 @@ pub fn build_request(request: &InferenceRequest) -> Value {
     if let Some(top_p) = request.top_p {
         body.insert("top_p".to_string(), json!(top_p));
     }
-    if !has_native_field("reasoning") {
-        if let Some(reasoning_effort) = request.reasoning_effort.as_deref() {
-            let normalized = reasoning_effort.trim().to_ascii_lowercase();
-            if normalized != "adaptive" && !normalized.is_empty() {
-                let mapped = if normalized == "max" {
-                    "xhigh"
-                } else {
-                    normalized.as_str()
-                };
-                body.insert(
-                    "reasoning".to_string(),
-                    json!({
-                        "effort": mapped,
-                    }),
-                );
-            }
+    if !has_native_field("reasoning")
+        && let Some(reasoning_effort) = request.reasoning_effort.as_deref()
+    {
+        let normalized = reasoning_effort.trim().to_ascii_lowercase();
+        if normalized != "adaptive" && !normalized.is_empty() {
+            let mapped = if normalized == "max" {
+                "xhigh"
+            } else {
+                normalized.as_str()
+            };
+            body.insert(
+                "reasoning".to_string(),
+                json!({
+                    "effort": mapped,
+                }),
+            );
         }
     }
     if let Some(tools) = tools {
@@ -367,10 +367,10 @@ pub fn build_request(request: &InferenceRequest) -> Value {
     if let Some(tool_choice) = tool_choice {
         body.insert("tool_choice".to_string(), tool_choice);
     }
-    if !has_native_field("text") {
-        if let Some(text) = request.response_format.as_ref().filter(|v| !v.is_null()) {
-            body.insert("text".to_string(), responses_text_config(text));
-        }
+    if !has_native_field("text")
+        && let Some(text) = request.response_format.as_ref().filter(|v| !v.is_null())
+    {
+        body.insert("text".to_string(), responses_text_config(text));
     }
     if let Some(parallel) = request.parallel_tool_calls {
         body.insert("parallel_tool_calls".to_string(), Value::Bool(parallel));
