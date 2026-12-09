@@ -30,9 +30,13 @@ impl CleanupReceiptState {
                 }
             }
             Some("host_worker_completed") if event["cleanup_confirmed"] == true => {
-                self.confirmed = Some(true);
+                if event["shells_exited"] == true {
+                    self.confirmed = Some(true);
+                } else if self.confirmed == Some(true) {
+                    self.confirmed = None;
+                }
                 self.shutdown_ack = None;
-                self.needs_shell_check = false;
+                self.needs_shell_check = self.confirmed.is_none();
             }
             Some("host_cancelled" | "host_deadline_expired") => {
                 self.confirmed = event["cleanup_confirmed"].as_bool();
@@ -40,7 +44,6 @@ impl CleanupReceiptState {
                 self.needs_shell_check = false;
             }
             Some("host_process_exit") => {
-                self.needs_shell_check = false;
                 if event["stopping"] == true && event["code"] == 0 {
                     match self.shutdown_ack {
                         Some(ShutdownMode::CancelInstance) => self.confirmed = Some(true),
@@ -49,8 +52,11 @@ impl CleanupReceiptState {
                         }
                         None => {}
                     }
-                } else if event["code"] != 0 && self.confirmed != Some(false) {
-                    self.confirmed = None;
+                } else if event["code"] != 0 {
+                    self.needs_shell_check = false;
+                    if self.confirmed != Some(false) {
+                        self.confirmed = None;
+                    }
                 }
                 self.shutdown_ack = None;
             }

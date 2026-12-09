@@ -31,6 +31,7 @@ pub(super) fn spawn(spec: &AgentSpec) -> Result<Child, HostError> {
 
 pub(super) fn validate_worker_completion(agent: &Agent, event: &Value) -> Result<(), HostError> {
     if event["cleanup_confirmed"] != true
+        || event["shells_exited"] != true
         || event["admission_closed"] != true
         || !agent
             .spec
