@@ -132,6 +132,8 @@ pub(crate) struct OpenAIFunction {
     pub(crate) name: String,
     pub(crate) description: String,
     pub(crate) parameters: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) strict: Option<bool>,
 }
 
 #[derive(Serialize)]

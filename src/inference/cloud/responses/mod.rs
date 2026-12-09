@@ -18,7 +18,7 @@ use crate::inference::responses_wire::{
     ResponseIncompleteEvent, ResponseOutputItem, ResponseSnapshot, ResponseUsage,
     StreamErrorDetail, StreamErrorEvent,
 };
-use crate::inference::stream::{InferenceStreamMetadataHandle, TurnUsageExtras};
+use crate::inference::stream::{InferenceStreamMetadataHandle, ResponseFrame, TurnUsageExtras};
 use crate::inference::{
     ContentBlock, CredentialStore, InferenceError, InferenceRequest, InferenceStream, Message,
     OMITTED_VIDEO_NOTICE, Role, ToolChoice,
@@ -60,7 +60,7 @@ pub async fn stream(
     }
     let response = request_builder.json(&body).send().await?;
 
-    finish_responses_stream(response, credential_provider_label).await
+    finish_responses_stream(response, credential_provider_label, &request).await
 }
 
 pub async fn stream_proxy_credits(
@@ -70,12 +70,13 @@ pub async fn stream_proxy_credits(
 ) -> Result<InferenceStream, InferenceError> {
     let body = build_request(&request);
     let response = signer.post_json(http, "/v1/responses", &[], &body).await?;
-    finish_responses_stream(response, "proxy-credits").await
+    finish_responses_stream(response, "proxy-credits", &request).await
 }
 
-pub async fn finish_responses_stream(
+async fn finish_responses_stream(
     response: reqwest::Response,
     credential_provider_label: &str,
+    request: &InferenceRequest,
 ) -> Result<InferenceStream, InferenceError> {
     let status = response.status();
     if !status.is_success() {
@@ -90,6 +91,27 @@ pub async fn finish_responses_stream(
     let mut sequence_number = 0u64;
     let metadata = InferenceStreamMetadataHandle::default();
     let parser_metadata = metadata.clone();
+    if request.native_responses.is_some() {
+        let events_rx = spawn_sse_parser(response, move |kind, data| {
+            if data.is_empty() {
+                return vec![];
+            }
+            let mut events =
+                parse_sse_event(kind, data, &mut sequence_number, &parser_metadata).into_iter();
+            let event = match events.next().transpose() {
+                Ok(e) => e,
+                Err(e) => return vec![Err(e)],
+            };
+            let mut frames = vec![Ok(ResponseFrame {
+                event,
+                wire: Some((kind.to_string(), data.to_string())),
+            })];
+            frames.extend(events.map(|event| event.map(Into::into)));
+            frames
+        })
+        .await;
+        return Ok(InferenceStream::from_responses(events_rx, metadata));
+    }
     let events_rx = spawn_sse_parser(response, move |event_type, data| {
         parse_sse_event(event_type, data, &mut sequence_number, &parser_metadata)
     })
@@ -271,35 +293,44 @@ pub fn input_items(messages: &[Message]) -> Vec<Value> {
 }
 
 pub fn build_request(request: &InferenceRequest) -> Value {
-    let input = input_items(&request.messages);
+    let native = request.native_responses.as_deref();
+    let has_native_field = |key: &str| native.is_some_and(|n| n.fields.contains_key(key));
 
-    let tools = request.core_tools.as_ref().map(|tools| {
-        tools
-            .iter()
-            .map(|tool| {
-                json!({
-                    "type": "function",
-                    "name": tool.name,
-                    "description": tool.description,
-                    "parameters": crate::inference::cloud::messages::flatten_root_schema_unions(&tool.input_schema),
+    let tools = (!has_native_field("tools"))
+        .then(|| request.core_tools.as_ref())
+        .flatten()
+        .map(|tools| {
+            tools
+                .iter()
+                .map(|tool| {
+                    json!({
+                        "type": "function",
+                        "name": tool.name,
+                        "description": tool.description,
+                        "parameters": crate::inference::cloud::messages::flatten_root_schema_unions(&tool.input_schema),
+                    })
                 })
-            })
-            .collect::<Vec<_>>()
-    });
+                .collect::<Vec<_>>()
+        });
 
-    let tool_choice = request.tool_choice.as_ref().map(|choice| match choice {
-        ToolChoice::Auto => json!("auto"),
-        ToolChoice::Required => json!("required"),
-        ToolChoice::None => json!("none"),
-        ToolChoice::Tool { name } => json!({
-            "type": "function",
-            "name": name,
-        }),
-    });
+    let tool_choice = (!has_native_field("tool_choice"))
+        .then(|| request.tool_choice.as_ref())
+        .flatten()
+        .map(|choice| match choice {
+            ToolChoice::Auto => json!("auto"),
+            ToolChoice::Required => json!("required"),
+            ToolChoice::None => json!("none"),
+            ToolChoice::Tool { name } => json!({
+                "type": "function",
+                "name": name,
+            }),
+        });
 
     let mut body = serde_json::Map::<String, Value>::new();
     body.insert("model".to_string(), json!(request.model.name));
-    body.insert("input".to_string(), Value::Array(input));
+    if native.is_none_or(|n| n.input.is_none()) {
+        body.insert("input".into(), Value::Array(input_items(&request.messages)));
+    }
     body.insert("stream".to_string(), Value::Bool(true));
     if let Some(instructions) = request.system.as_ref() {
         body.insert("instructions".to_string(), json!(instructions));
@@ -313,35 +344,42 @@ pub fn build_request(request: &InferenceRequest) -> Value {
     if let Some(top_p) = request.top_p {
         body.insert("top_p".to_string(), json!(top_p));
     }
-    if let Some(reasoning_effort) = request.reasoning_effort.as_deref() {
-        let normalized = reasoning_effort.trim().to_ascii_lowercase();
-        if normalized != "adaptive" && !normalized.is_empty() {
-            let mapped = if normalized == "max" {
-                "xhigh"
-            } else {
-                normalized.as_str()
-            };
-            body.insert(
-                "reasoning".to_string(),
-                json!({
-                    "effort": mapped,
-                }),
-            );
+    if !has_native_field("reasoning") {
+        if let Some(reasoning_effort) = request.reasoning_effort.as_deref() {
+            let normalized = reasoning_effort.trim().to_ascii_lowercase();
+            if normalized != "adaptive" && !normalized.is_empty() {
+                let mapped = if normalized == "max" {
+                    "xhigh"
+                } else {
+                    normalized.as_str()
+                };
+                body.insert(
+                    "reasoning".to_string(),
+                    json!({
+                        "effort": mapped,
+                    }),
+                );
+            }
         }
     }
-    if let Some(tools) = request.responses_tools.clone().or(tools) {
+    if let Some(tools) = tools {
         body.insert("tools".to_string(), Value::Array(tools));
     }
-    if let Some(tool_choice) = request.responses_tool_choice.clone().or(tool_choice) {
+    if let Some(tool_choice) = tool_choice {
         body.insert("tool_choice".to_string(), tool_choice);
     }
-    if let Some(text) = request.response_format.as_ref().filter(|v| !v.is_null()) {
-        body.insert("text".to_string(), responses_text_config(text));
+    if !has_native_field("text") {
+        if let Some(text) = request.response_format.as_ref().filter(|v| !v.is_null()) {
+            body.insert("text".to_string(), responses_text_config(text));
+        }
     }
     if let Some(parallel) = request.parallel_tool_calls {
         body.insert("parallel_tool_calls".to_string(), Value::Bool(parallel));
     }
 
+    if let Some(native) = native {
+        native.merge_into_body(&mut body);
+    }
     Value::Object(body)
 }
 

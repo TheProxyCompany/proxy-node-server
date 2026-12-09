@@ -1,300 +1,377 @@
-use serde_json::{Value, json};
+use std::collections::HashSet;
 
-use crate::inference::{ContentBlock, ImageSource, Role};
+use serde_json::{Map, Value, json};
 
-pub(crate) fn tool_output_value_to_blocks(
-    call_id: &str,
-    value: &Value,
-    explicit_is_error: Option<bool>,
-) -> Result<Vec<ContentBlock>, String> {
-    match value {
-        Value::String(text) => {
-            let is_error =
-                explicit_is_error.unwrap_or_else(|| text.trim_start().starts_with("error:"));
-            Ok(vec![ContentBlock::ToolResult {
-                tool_use_id: call_id.to_string(),
-                content: text.clone(),
-                is_error,
-                cache_control: None,
-                provider_metadata: None,
-            }])
+use crate::inference::responses_wire::{ResponsesToolKind, ResponsesToolRegistry};
+use crate::inference::{ContentBlock, ImageSource, OMITTED_VIDEO_NOTICE, Role, Tool, ToolChoice};
+#[path = "responses/tool_output.rs"]
+mod tool_output;
+use tool_output::image_source_from_value;
+#[path = "responses/tools.rs"]
+mod tools;
+pub(super) use tool_output::parse_tool_output;
+pub(in crate::inference::http) use tool_output::tool_output_value_to_blocks;
+pub(super) use tools::parse_tools_and_choice;
+pub(super) enum ParsedPart {
+    Text {
+        text: String,
+        cache_control: Option<Value>,
+        is_refusal: bool,
+    },
+    Media {
+        source: ImageSource,
+        detail: Option<Value>,
+    },
+    NativeFile {
+        wire_part: Value,
+    },
+}
+
+pub(super) struct ParsedContent {
+    pub blocks: Vec<ContentBlock>,
+    pub native_value: Value,
+    pub media_offsets: Vec<(usize, usize)>,
+    pub has_native_file: bool,
+}
+
+pub(super) struct ParsedToolsAndChoice {
+    pub core_tools: Option<Vec<Tool>>,
+    pub tool_choice: Option<ToolChoice>,
+    pub native_tools: Option<Vec<Value>>,
+    pub native_tool_choice: Option<Value>,
+    pub registry: ResponsesToolRegistry,
+    pub unrepresentable_reason: Option<String>,
+}
+
+fn ensure_resolved_media(source: &ImageSource) -> Result<(), String> {
+    if let ImageSource::Url { url, .. } = source {
+        let trimmed = url.trim();
+        if trimmed.starts_with("proxy://") {
+            return Err(format!(
+                "Unresolved internal content reference `{trimmed}`: backing file is missing or unreadable in the active Proxy content directory"
+            ));
         }
-        Value::Array(parts) => {
-            let mut text = String::new();
-            let mut images = Vec::new();
-            let mut part_is_error = false;
-            let mut cache_control = None;
-            for part in parts {
-                match part {
-                    Value::String(s) => {
-                        if !s.is_empty() {
-                            if !text.is_empty() {
-                                text.push('\n');
-                            }
-                            text.push_str(s);
-                        }
-                    }
-                    Value::Object(obj) => {
-                        if let Some(mark) = obj.get("cache_control").filter(|v| !v.is_null()) {
-                            cache_control = Some(mark.clone());
-                        }
-                        if obj.get("is_error").and_then(Value::as_bool) == Some(true) {
-                            part_is_error = true;
-                        }
-                        match obj.get("type").and_then(Value::as_str) {
-                            Some("text" | "input_text" | "output_text" | "refusal") => {
-                                let key = if obj["type"] == "refusal" {
-                                    "refusal"
-                                } else {
-                                    "text"
-                                };
-                                let s = obj.get(key).and_then(Value::as_str).unwrap_or_default();
-                                if !s.is_empty() {
-                                    if !text.is_empty() {
-                                        text.push('\n');
-                                    }
-                                    text.push_str(s);
-                                }
-                            }
-                            Some(
-                                "image" | "input_image" | "image_url" | "video" | "input_video"
-                                | "video_url",
-                            ) => {
-                                if let Some(source) = obj.get("source") {
-                                    if let Some(img) = image_source_from_value(source)? {
-                                        images.push(ContentBlock::Image { source: img });
-                                    }
-                                } else if let Some(media_url) = obj
-                                    .get("image_url")
-                                    .and_then(Value::as_str)
-                                    .or_else(|| {
-                                        obj.get("image_url")
-                                            .and_then(Value::as_object)
-                                            .and_then(|inner| inner.get("url"))
-                                            .and_then(Value::as_str)
-                                    })
-                                    .or_else(|| obj.get("video_url").and_then(Value::as_str))
-                                    .or_else(|| {
-                                        obj.get("video_url")
-                                            .and_then(Value::as_object)
-                                            .and_then(|inner| inner.get("url"))
-                                            .and_then(Value::as_str)
-                                    })
-                                    .or_else(|| obj.get("url").and_then(Value::as_str))
-                                {
-                                    images.push(ContentBlock::Image {
-                                        source: ImageSource::from_url_or_data_uri(media_url),
-                                    });
-                                }
-                            }
-                            _ => {
-                                let raw = Value::Object(obj.clone()).to_string();
-                                if !text.is_empty() {
-                                    text.push('\n');
-                                }
-                                text.push_str(&raw);
-                            }
-                        }
-                    }
-                    other if !other.is_null() => {
-                        let raw = other.to_string();
-                        if !text.is_empty() {
-                            text.push('\n');
-                        }
-                        text.push_str(&raw);
-                    }
-                    _ => {}
-                }
-            }
-            let is_error = explicit_is_error
-                .unwrap_or_else(|| part_is_error || text.trim_start().starts_with("error:"));
-            let mut blocks = vec![ContentBlock::ToolResult {
-                tool_use_id: call_id.to_string(),
-                content: text,
-                is_error,
-                cache_control,
-                provider_metadata: None,
-            }];
-            blocks.extend(images);
-            Ok(blocks)
-        }
-        Value::Object(obj) => {
-            let obj_err = obj.get("is_error").and_then(Value::as_bool);
-            let cache_control = obj.get("cache_control").filter(|v| !v.is_null()).cloned();
-            if let Some(inner) = obj
-                .get("content")
-                .filter(|_| obj_err.is_some() && obj.len() <= 2)
+    }
+    Ok(())
+}
+
+fn extract_url_field(val: &Value) -> Result<&str, String> {
+    match val {
+        Value::String(s) if !s.trim().is_empty() => Ok(s.trim()),
+        Value::Object(inner) => {
+            if inner.get("file_id").is_some_and(|v| !v.is_null())
+                && inner.get("url").is_some_and(|v| !v.is_null())
             {
-                return tool_output_value_to_blocks(call_id, inner, explicit_is_error.or(obj_err));
+                return Err("Conflicting Responses media sources".into());
             }
-            let text = value_to_string(value);
-            let is_error = explicit_is_error
-                .or(obj_err)
-                .unwrap_or_else(|| text.trim_start().starts_with("error:"));
-            Ok(vec![ContentBlock::ToolResult {
-                tool_use_id: call_id.to_string(),
-                content: text,
-                is_error,
-                cache_control,
-                provider_metadata: None,
-            }])
+            inner
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Invalid Responses media source".into())
         }
-        Value::Null => Ok(vec![ContentBlock::ToolResult {
-            tool_use_id: call_id.to_string(),
-            content: String::new(),
-            is_error: explicit_is_error.unwrap_or(false),
-            cache_control: None,
-            provider_metadata: None,
-        }]),
-        other => {
-            let text = value_to_string(other);
-            let is_error =
-                explicit_is_error.unwrap_or_else(|| text.trim_start().starts_with("error:"));
-            Ok(vec![ContentBlock::ToolResult {
-                tool_use_id: call_id.to_string(),
-                content: text,
-                is_error,
-                cache_control: None,
-                provider_metadata: None,
-            }])
-        }
+        _ => Err("Invalid Responses media source".into()),
     }
 }
 
-pub(crate) fn response_content_to_blocks(content: &Value) -> Result<Vec<ContentBlock>, String> {
-    match content {
-        Value::String(text) => {
-            if text.is_empty() {
-                Ok(Vec::new())
-            } else {
-                Ok(vec![ContentBlock::Text {
-                    text: text.clone(),
-                    cache_control: None,
-                }])
+fn parse_media_object(part_type: &str, obj: &Map<String, Value>) -> Result<ParsedPart, String> {
+    let has = |k: &str| obj.get(k).is_some_and(|v| !v.is_null());
+    let (has_source, has_file_id, has_image_url, has_video_url) = (
+        has("source"),
+        has("file_id"),
+        has("image_url"),
+        has("video_url"),
+    );
+    let has_invalid = has("url") || has("file_data") || has("file_url");
+    let present = usize::from(has_source)
+        + usize::from(has_file_id)
+        + usize::from(has_image_url)
+        + usize::from(has_video_url)
+        + usize::from(has_invalid);
+    if present > 1 {
+        return Err("Conflicting Responses media sources".into());
+    }
+    if present == 0 || has_invalid {
+        return Err("Invalid Responses media source".into());
+    }
+    let is_video_part = matches!(part_type, "video" | "input_video" | "video_url");
+    if is_video_part && (has_image_url || has_file_id) {
+        return Err("Invalid Responses video source".into());
+    }
+    if !is_video_part && has_video_url {
+        return Err("Invalid Responses image source".into());
+    }
+
+    let detail = obj.get("detail").filter(|v| !v.is_null()).cloned();
+    if has_file_id {
+        let file_id = obj
+            .get("file_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("Invalid Responses file_id")?;
+        let mut wire_part = json!({ "type": "input_image", "file_id": file_id });
+        if let Some(d) = detail {
+            wire_part["detail"] = d;
+        }
+        return Ok(ParsedPart::NativeFile { wire_part });
+    }
+    let source = if has_source {
+        image_source_from_value(&obj["source"])?
+            .ok_or("Invalid Responses media source")?
+            .into_normalized()
+    } else if has_image_url {
+        ImageSource::from_url_or_data_uri(extract_url_field(&obj["image_url"])?).into_normalized()
+    } else {
+        let mut s = ImageSource::from_url_or_data_uri(extract_url_field(&obj["video_url"])?)
+            .into_normalized();
+        if !s.is_video() {
+            if let ImageSource::Url {
+                media_type: slot @ None,
+                ..
+            } = &mut s
+            {
+                *slot = Some("video/mp4".to_string());
             }
         }
+        s
+    };
+    ensure_resolved_media(&source)?;
+    Ok(ParsedPart::Media {
+        source,
+        detail: (!has_video_url).then_some(detail).flatten(),
+    })
+}
+
+fn parse_file_object(obj: &Map<String, Value>) -> Result<ParsedPart, String> {
+    let keys = ["file_id", "file_data", "file_url"];
+    let present: Vec<&str> = keys
+        .iter()
+        .copied()
+        .filter(|k| obj.get(*k).is_some_and(|v| !v.is_null()))
+        .collect();
+    match present.len() {
+        0 => return Err("Missing Responses file source".into()),
+        1 => {
+            let key = present[0];
+            if obj[key].as_str().map(str::trim).is_none_or(str::is_empty) {
+                return Err(format!("Invalid Responses {key}"));
+            }
+        }
+        _ => return Err("Conflicting Responses file sources".into()),
+    }
+    let mut clean = obj.clone();
+    clean.remove("cache_control");
+    clean.insert("type".to_string(), json!("input_file"));
+    Ok(ParsedPart::NativeFile {
+        wire_part: Value::Object(clean),
+    })
+}
+
+fn parse_object_part(
+    obj: &Map<String, Value>,
+    allow_untyped_json: bool,
+) -> Result<ParsedPart, String> {
+    let cache_control = obj.get("cache_control").filter(|v| !v.is_null()).cloned();
+    let Some(part_type_val) = obj.get("type") else {
+        if allow_untyped_json {
+            return Ok(ParsedPart::Text {
+                text: Value::Object(obj.clone()).to_string(),
+                cache_control,
+                is_refusal: false,
+            });
+        }
+        return Err("Missing Responses content type".into());
+    };
+    let part_type = part_type_val
+        .as_str()
+        .ok_or("Invalid Responses content type")?;
+    match part_type {
+        "text" | "input_text" | "output_text" => Ok(ParsedPart::Text {
+            text: obj
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or("Missing Responses text")?
+                .to_string(),
+            cache_control,
+            is_refusal: false,
+        }),
+        "refusal" => Ok(ParsedPart::Text {
+            text: obj
+                .get("refusal")
+                .and_then(Value::as_str)
+                .ok_or("Missing Responses refusal text")?
+                .to_string(),
+            cache_control: None,
+            is_refusal: true,
+        }),
+        "image" | "input_image" | "image_url" | "video" | "input_video" | "video_url" => {
+            parse_media_object(part_type, obj)
+        }
+        "input_file" | "file" => parse_file_object(obj),
+        _ if allow_untyped_json => Ok(ParsedPart::Text {
+            text: Value::Object(obj.clone()).to_string(),
+            cache_control,
+            is_refusal: false,
+        }),
+        other => Err(format!("Unsupported Responses content type '{other}'")),
+    }
+}
+
+pub(super) fn parse_message_content(
+    content: &Value,
+    text_type: &'static str,
+) -> Result<ParsedContent, String> {
+    match content {
+        Value::String(text) => Ok(ParsedContent {
+            blocks: (!text.is_empty())
+                .then(|| ContentBlock::Text {
+                    text: text.clone(),
+                    cache_control: None,
+                })
+                .into_iter()
+                .collect(),
+            native_value: Value::String(text.clone()),
+            media_offsets: Vec::new(),
+            has_native_file: false,
+        }),
+        Value::Null => Ok(ParsedContent {
+            blocks: Vec::new(),
+            native_value: Value::Array(Vec::new()),
+            media_offsets: Vec::new(),
+            has_native_file: false,
+        }),
         Value::Array(parts) => {
             let mut blocks = Vec::new();
+            let mut native_parts = Vec::with_capacity(parts.len());
+            let mut media_offsets = Vec::new();
+            let mut has_native_file = false;
             for part in parts {
-                let Some(part_type) = part.get("type").and_then(Value::as_str) else {
-                    continue;
+                let parsed = match part {
+                    Value::String(s) => ParsedPart::Text {
+                        text: s.clone(),
+                        cache_control: None,
+                        is_refusal: false,
+                    },
+                    Value::Object(obj) => parse_object_part(obj, false)?,
+                    _ => return Err("Invalid Responses content part".into()),
                 };
-                match part_type {
-                    "text" | "input_text" | "output_text" | "refusal" => {
-                        let text = part
-                            .get(if part_type == "refusal" {
-                                "refusal"
-                            } else {
-                                "text"
-                            })
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string();
+                match parsed {
+                    ParsedPart::Text {
+                        text,
+                        cache_control,
+                        is_refusal,
+                    } => {
+                        let wire = if is_refusal {
+                            json!({ "type": "refusal", "refusal": text })
+                        } else {
+                            json!({ "type": text_type, "text": text })
+                        };
+                        native_parts.push(wire);
                         if !text.is_empty() {
                             blocks.push(ContentBlock::Text {
                                 text,
-                                cache_control: part
-                                    .get("cache_control")
-                                    .filter(|v| !v.is_null())
-                                    .cloned(),
+                                cache_control,
                             });
                         }
                     }
-                    "image" | "input_image" | "image_url" | "video" | "input_video"
-                    | "video_url" => {
-                        if let Some(source) = part.get("source") {
-                            if let Some(block) = image_source_from_value(source)? {
-                                blocks.push(ContentBlock::Image { source: block });
+                    ParsedPart::Media { source, detail } => {
+                        let (block_idx, part_idx) = (blocks.len(), native_parts.len());
+                        if source.is_video() {
+                            native_parts
+                                .push(json!({ "type": text_type, "text": OMITTED_VIDEO_NOTICE }));
+                        } else {
+                            let mut wire = json!({ "type": "input_image", "image_url": source.to_url_string() });
+                            if let Some(d) = detail {
+                                wire["detail"] = d;
                             }
-                        } else if let Some(media_url) = part
-                            .get("image_url")
-                            .and_then(Value::as_str)
-                            .or_else(|| {
-                                part.get("image_url")
-                                    .and_then(Value::as_object)
-                                    .and_then(|obj| obj.get("url"))
-                                    .and_then(Value::as_str)
-                            })
-                            .or_else(|| part.get("video_url").and_then(Value::as_str))
-                            .or_else(|| {
-                                part.get("video_url")
-                                    .and_then(Value::as_object)
-                                    .and_then(|obj| obj.get("url"))
-                                    .and_then(Value::as_str)
-                            })
-                        {
-                            blocks.push(ContentBlock::Image {
-                                source: ImageSource::from_url_or_data_uri(media_url),
-                            });
+                            native_parts.push(wire);
+                            media_offsets.push((block_idx, part_idx));
                         }
+                        blocks.push(ContentBlock::Image { source });
                     }
-                    _ => {}
+                    ParsedPart::NativeFile { wire_part } => {
+                        has_native_file = true;
+                        native_parts.push(wire_part);
+                    }
                 }
             }
-            Ok(blocks)
+            Ok(ParsedContent {
+                blocks,
+                native_value: Value::Array(native_parts),
+                media_offsets,
+                has_native_file,
+            })
         }
-        Value::Null => Ok(Vec::new()),
-        other => Ok(vec![ContentBlock::Text {
-            text: other.to_string(),
-            cache_control: None,
-        }]),
+        _ => Err("Expected string or array message content".into()),
     }
 }
 
-fn image_source_from_value(value: &Value) -> Result<Option<ImageSource>, String> {
-    let Some(source_type) = value.get("type").and_then(Value::as_str) else {
+pub(super) fn parse_text_format(text: Option<&Value>) -> Result<Option<Value>, String> {
+    let Some(text) = text.filter(|v| !v.is_null()) else {
         return Ok(None);
     };
-    match source_type {
-        "base64" => {
-            let media_type = value
-                .get("media_type")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "base64 image input missing media_type".to_string())?;
-            let data = value
-                .get("data")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "base64 image input missing data".to_string())?;
-            Ok(Some(ImageSource::normalized_base64(media_type, data)))
-        }
-        "url" => Ok(value
-            .get("url")
-            .and_then(Value::as_str)
-            .map(ImageSource::from_url_or_data_uri)),
-        _ => Ok(None),
-    }
-}
-
-pub(crate) fn tool_call_to_block(tool_call: &Value) -> Result<Option<ContentBlock>, String> {
-    let Some(function) = tool_call.get("function").or(Some(tool_call)) else {
+    let obj = text
+        .as_object()
+        .ok_or("Expected object for Responses text config")?;
+    let Some(format) = obj.get("format").filter(|v| !v.is_null()) else {
         return Ok(None);
     };
-    let Some(name) = function.get("name").and_then(Value::as_str) else {
-        return Ok(None);
-    };
-    let id = tool_call
-        .get("id")
+    let fmt_obj = format
+        .as_object()
+        .ok_or("Expected object for Responses text.format")?;
+    let fmt_type = fmt_obj
+        .get("type")
         .and_then(Value::as_str)
-        .unwrap_or("tool_call")
-        .to_string();
-    let arguments = function
-        .get("arguments")
-        .map(value_to_string)
-        .unwrap_or_else(|| "{}".to_string());
-
-    Ok(Some(ContentBlock::ToolUse {
-        id,
-        name: name.to_string(),
-        input: parse_tool_input_object(arguments.as_str()),
-        provider_metadata: None,
-    }))
+        .ok_or("Responses text.format requires a string type")?;
+    match fmt_type {
+        "text" | "json_object" => Ok(Some(json!({ "type": fmt_type }))),
+        "json_schema" => {
+            let spec = fmt_obj
+                .get("json_schema")
+                .and_then(Value::as_object)
+                .unwrap_or(fmt_obj);
+            let name = spec
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("Responses json_schema format requires a non-empty name")?;
+            let schema = spec
+                .get("schema")
+                .filter(|v| v.is_object())
+                .ok_or("Responses json_schema format requires an object schema")?;
+            let mut normalized = Map::new();
+            normalized.insert("type".to_string(), json!("json_schema"));
+            normalized.insert("name".to_string(), json!(name));
+            normalized.insert("schema".to_string(), schema.clone());
+            if let Some(strict) = spec.get("strict").filter(|v| !v.is_null()) {
+                normalized.insert(
+                    "strict".to_string(),
+                    json!(
+                        strict
+                            .as_bool()
+                            .ok_or("Responses json_schema strict must be a boolean")?
+                    ),
+                );
+            }
+            if let Some(desc) = spec.get("description").filter(|v| !v.is_null()) {
+                normalized.insert(
+                    "description".to_string(),
+                    json!(
+                        desc.as_str()
+                            .ok_or("Responses json_schema description must be a string")?
+                    ),
+                );
+            }
+            Ok(Some(Value::Object(normalized)))
+        }
+        other => Err(format!("Unsupported Responses text.format type '{other}'")),
+    }
 }
 
-#[path = "responses_tool_choice.rs"]
-mod tool_choice;
-pub(crate) use tool_choice::{ParsedToolChoice, parse_responses_tool_choice, parse_tools};
-
-pub(crate) fn parse_role(role: &str) -> Result<Role, String> {
+pub(super) fn parse_role(role: &str) -> Result<Role, String> {
     match role.trim().to_ascii_lowercase().as_str() {
         "user" => Ok(Role::User),
         "assistant" => Ok(Role::Assistant),
@@ -303,23 +380,13 @@ pub(crate) fn parse_role(role: &str) -> Result<Role, String> {
     }
 }
 
-fn parse_json_string(raw: &str) -> Value {
-    serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_string()))
-}
-
-pub(crate) fn parse_tool_input_object(raw: &str) -> Value {
-    match parse_json_string(raw) {
-        Value::Object(map) => Value::Object(map),
-        Value::String(s) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                json!({})
-            } else if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
-                Value::Object(map)
-            } else {
-                json!({})
-            }
-        }
+pub(super) fn parse_tool_input_object(raw: &str) -> Value {
+    match serde_json::from_str::<Value>(raw) {
+        Ok(Value::Object(map)) => Value::Object(map),
+        Ok(Value::String(s)) => match serde_json::from_str::<Value>(s.trim()) {
+            Ok(Value::Object(map)) => Value::Object(map),
+            _ => json!({}),
+        },
         _ => json!({}),
     }
 }
@@ -331,13 +398,15 @@ fn value_to_string(value: &Value) -> String {
     }
 }
 
-pub(crate) fn normalize_reasoning_effort(value: &str) -> Result<Option<String>, String> {
+pub(super) fn normalize_reasoning_effort(value: &str) -> Result<Option<String>, String> {
     let normalized = value.trim().to_lowercase();
     match normalized.as_str() {
         "adaptive" | "auto" | "dynamic" => Ok(Some("adaptive".to_string())),
-        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" => Ok(Some(normalized)),
+        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" => {
+            Ok(Some(normalized))
+        }
         _ => Err(format!(
-            "Invalid reasoning effort '{value}'. Expected one of [\"adaptive\", \"high\", \"low\", \"medium\", \"minimal\", \"xhigh\", \"max\"]."
+            "Invalid reasoning effort '{value}'. Expected one of [\"adaptive\", \"high\", \"low\", \"medium\", \"minimal\", \"xhigh\", \"max\", \"ultra\"]."
         )),
     }
 }

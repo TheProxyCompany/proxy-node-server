@@ -89,10 +89,8 @@ pub struct InferenceRequest {
     /// Prompt-rendered tool surface for local models.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub core_tools: Option<Vec<Tool>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub responses_tools: Option<Vec<Value>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub responses_tool_choice: Option<Value>,
+    #[serde(skip)]
+    pub native_responses: Option<std::sync::Arc<crate::inference::responses_wire::NativeResponses>>,
     /// Grammar/runtime tool surface for local models. Falls back to core_tools when absent or empty.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_tools: Option<Vec<Tool>>,
@@ -128,6 +126,31 @@ pub fn is_default_image_input_mode(mode: &ImageInputMode) -> bool {
 }
 
 impl InferenceRequest {
+    pub fn validate_responses_route(
+        &self,
+        uses_native_responses: bool,
+    ) -> Result<(), crate::inference::InferenceError> {
+        let Some(native) = self.native_responses.as_deref() else {
+            return Ok(());
+        };
+        if uses_native_responses {
+            let has_native_input = native.input.as_ref().is_some_and(|items| !items.is_empty());
+            if !has_native_input && self.messages.is_empty() {
+                return Err(crate::inference::InferenceError::InvalidRequest(
+                    "Responses input must include at least one item".into(),
+                ));
+            }
+            return Ok(());
+        }
+        native.validate_translated_route()?;
+        if self.messages.is_empty() {
+            return Err(crate::inference::InferenceError::InvalidRequest(
+                "Responses input must include at least one representable message".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Normalize all media sources in place (resolving `data:` URIs, `proxy://content/` URIs,
     /// generic MIME base64, and macOS UTIs) without fetching arbitrary remote URLs.
     pub fn normalize_media_sources(&mut self) {
@@ -190,8 +213,7 @@ impl InferenceRequest {
             best_of: None,
             final_candidates: None,
             core_tools: None,
-            responses_tools: None,
-            responses_tool_choice: None,
+            native_responses: None,
             active_tools: None,
             tool_choice: None,
             parallel_tool_calls: None,

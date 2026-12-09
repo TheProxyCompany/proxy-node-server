@@ -151,3 +151,52 @@ pub fn non_empty_tool_name(name: &str) -> String {
 }
 
 pub(crate) use stream::*;
+
+fn chat_response_format(value: &Value) -> Option<Value> {
+    if value.is_null() {
+        return None;
+    }
+    if let Some(inner) = value.get("format") {
+        return chat_response_format(inner);
+    }
+    match value.get("type").and_then(Value::as_str) {
+        Some("text") => Some(serde_json::json!({ "type": "text" })),
+        Some("json_object") => Some(serde_json::json!({ "type": "json_object" })),
+        Some("json_schema") => {
+            let spec = value
+                .get("json_schema")
+                .filter(|v| v.is_object())
+                .unwrap_or(value);
+            let mut js = serde_json::Map::new();
+            js.insert(
+                "name".to_string(),
+                spec.get("name")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!("response")),
+            );
+            js.insert(
+                "schema".to_string(),
+                spec.get("schema")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({ "type": "object" })),
+            );
+            if let Some(strict) = spec.get("strict").filter(|v| !v.is_null()) {
+                js.insert("strict".to_string(), strict.clone());
+            }
+            if let Some(desc) = spec.get("description").filter(|v| !v.is_null()) {
+                js.insert("description".to_string(), desc.clone());
+            }
+            Some(serde_json::json!({
+                "type": "json_schema",
+                "json_schema": Value::Object(js),
+            }))
+        }
+        _ => Some(serde_json::json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "response",
+                "schema": value,
+            }
+        })),
+    }
+}

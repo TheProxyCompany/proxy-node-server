@@ -41,9 +41,22 @@ impl InferenceStreamMetadataHandle {
     }
 }
 
+pub struct ResponseFrame {
+    pub event: Option<ResponseEvent>,
+    pub wire: Option<(String, String)>,
+}
+impl From<ResponseEvent> for ResponseFrame {
+    fn from(event: ResponseEvent) -> Self {
+        Self {
+            event: Some(event),
+            wire: None,
+        }
+    }
+}
+
 /// Unified streaming response for all backends.
 pub struct InferenceStream {
-    prefix: std::collections::VecDeque<ResponseEvent>,
+    prefix: std::collections::VecDeque<ResponseFrame>,
     inner: InferenceStreamInner,
     metadata: InferenceStreamMetadataHandle,
     cancel: Option<CancelFn>,
@@ -55,6 +68,8 @@ enum InferenceStreamInner {
 
     /// Cloud stream mapped into ResponseEvent.
     Cloud(mpsc::UnboundedReceiver<Result<ResponseEvent, InferenceError>>),
+
+    Responses(mpsc::UnboundedReceiver<Result<ResponseFrame, InferenceError>>),
 
     /// Empty stream (for errors during setup).
     Empty,
@@ -135,13 +150,39 @@ impl InferenceStream {
 
     /// Get the next event from the stream.
     pub async fn next(&mut self) -> Option<Result<ResponseEvent, InferenceError>> {
-        if let Some(buffered) = self.prefix.pop_front() {
-            return Some(Ok(buffered));
+        futures::StreamExt::next(self).await
+    }
+
+    pub fn from_responses(
+        rx: mpsc::UnboundedReceiver<Result<ResponseFrame, InferenceError>>,
+        metadata: InferenceStreamMetadataHandle,
+    ) -> Self {
+        Self {
+            inner: InferenceStreamInner::Responses(rx),
+            prefix: Default::default(),
+            metadata,
+            cancel: None,
+        }
+    }
+
+    pub async fn next_frame(&mut self) -> Option<Result<ResponseFrame, InferenceError>> {
+        futures::future::poll_fn(|cx| self.poll_frame(cx)).await
+    }
+
+    fn poll_frame(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<ResponseFrame, InferenceError>>> {
+        if let Some(frame) = self.prefix.pop_front() {
+            return Poll::Ready(Some(Ok(frame)));
         }
         match &mut self.inner {
-            InferenceStreamInner::Local(rx) => rx.recv().await.map(Ok),
-            InferenceStreamInner::Cloud(rx) => rx.recv().await,
-            InferenceStreamInner::Empty => None,
+            InferenceStreamInner::Local(rx) => rx.poll_recv(cx).map(|v| v.map(|e| Ok(e.into()))),
+            InferenceStreamInner::Cloud(rx) => {
+                rx.poll_recv(cx).map(|v| v.map(|e| e.map(Into::into)))
+            }
+            InferenceStreamInner::Responses(rx) => rx.poll_recv(cx),
+            InferenceStreamInner::Empty => Poll::Ready(None),
         }
     }
 
@@ -158,27 +199,34 @@ impl InferenceStream {
         let mut buffered = std::collections::VecDeque::new();
         let mut failed_response_id: Option<String> = None;
         let outcome = tokio::time::timeout(open_timeout, async {
-            while let Some(item) = self.next().await {
-                let event = item?;
-                match event {
-                    ResponseEvent::ResponseFailed(e) => {
-                        failed_response_id = Some(e.response.id);
+            while let Some(item) = self.next_frame().await {
+                let frame = item?;
+                match frame.event.as_ref() {
+                    None => {
+                        buffered.push_back(frame);
                     }
-                    ResponseEvent::Error(err) => {
+                    Some(ResponseEvent::ResponseFailed(e)) => {
+                        failed_response_id = Some(e.response.id.clone());
+                    }
+                    Some(ResponseEvent::Error(err)) => {
                         return Err(InferenceError::from_stream_error(
                             &err.error.error_type,
-                            err.error.message,
+                            err.error.message.clone(),
                         ));
                     }
-                    ResponseEvent::Done if failed_response_id.is_some() => {
-                        let id = failed_response_id.take().unwrap_or_default();
-                        return Err(InferenceError::from_stream_error(
-                            "response_failed",
-                            format!("Upstream response {id} failed before output"),
+                    Some(ResponseEvent::Done) => {
+                        if let Some(id) = failed_response_id.take() {
+                            return Err(InferenceError::from_stream_error(
+                                "response_failed",
+                                format!("Upstream response {id} failed before output"),
+                            ));
+                        }
+                        return Err(InferenceError::StreamParse(
+                            "Upstream stream ended before emitting a response event".to_string(),
                         ));
                     }
-                    other => {
-                        buffered.push_back(other);
+                    Some(_) => {
+                        buffered.push_back(frame);
                         return Ok(());
                     }
                 }
@@ -189,7 +237,9 @@ impl InferenceStream {
                     format!("Upstream response {id} failed before output"),
                 ));
             }
-            Ok(())
+            Err(InferenceError::StreamParse(
+                "Upstream stream ended before emitting a response event".to_string(),
+            ))
         })
         .await;
 
@@ -218,19 +268,44 @@ impl InferenceStream {
     }
 
     /// Collect all events into a complete ResponseObject.
-    pub async fn collect(mut self) -> Result<ResponseObject, InferenceError> {
+    pub async fn collect(self) -> Result<ResponseObject, InferenceError> {
+        self.collect_with_wire().await.map(|(response, _)| response)
+    }
+
+    pub async fn collect_with_wire(
+        mut self,
+    ) -> Result<(ResponseObject, Option<serde_json::Value>), InferenceError> {
+        let mut wire = None;
+        let mut accepted = false;
         let mut terminal_snapshot: Option<ResponseSnapshot> = None;
         let mut terminal_status: Option<OutputStatus> = None;
         let mut stream_error: Option<StreamErrorEvent> = None;
 
-        while let Some(result) = self.next().await {
-            let event = result?;
+        while let Some(result) = self.next_frame().await {
+            let frame = result?;
+            let Some(event) = frame.event else {
+                continue;
+            };
+            if matches!(
+                event,
+                ResponseEvent::ResponseCompleted(_)
+                    | ResponseEvent::ResponseFailed(_)
+                    | ResponseEvent::ResponseIncomplete(_)
+            ) {
+                if let Some((_, raw)) = frame.wire {
+                    let mut value: serde_json::Value = serde_json::from_str(&raw)
+                        .map_err(|e| InferenceError::StreamParse(e.to_string()))?;
+                    wire = value.as_object_mut().and_then(|obj| obj.remove("response"));
+                }
+            }
             match event {
                 ResponseEvent::ResponseCompleted(e) => {
+                    accepted = true;
                     terminal_status = Some(OutputStatus::Completed);
                     terminal_snapshot = Some(e.response);
                 }
                 ResponseEvent::ResponseIncomplete(e) => {
+                    accepted = true;
                     terminal_status = Some(OutputStatus::Incomplete);
                     terminal_snapshot = Some(e.response);
                 }
@@ -242,7 +317,9 @@ impl InferenceStream {
                     stream_error = Some(e);
                 }
                 ResponseEvent::Done => break,
-                _ => {}
+                _ => {
+                    accepted = true;
+                }
             }
         }
 
@@ -259,21 +336,32 @@ impl InferenceStream {
         };
 
         let error = if matches!(terminal_status, Some(OutputStatus::Failed)) {
-            Some(match stream_error {
+            let err = match stream_error {
                 Some(err) => ResponseError {
                     code: err.error.error_type,
                     message: err.error.message,
                 },
                 None => ResponseError {
                     code: "response_failed".to_string(),
-                    message: "Response failed".to_string(),
+                    message: format!("Upstream response {} failed before output", snapshot.id),
                 },
+            };
+            if !accepted {
+                return Err(InferenceError::from_stream_error(&err.code, err.message));
+            }
+            Some(if err.message.contains("failed before output") {
+                ResponseError {
+                    code: err.code,
+                    message: "Response failed".to_string(),
+                }
+            } else {
+                err
             })
         } else {
             None
         };
 
-        Ok(snapshot_to_object(snapshot, error))
+        Ok((snapshot_to_object(snapshot, error), wire))
     }
 }
 
@@ -315,17 +403,16 @@ impl Stream for InferenceStream {
     type Item = Result<ResponseEvent, InferenceError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if let Some(buffered) = self.prefix.pop_front() {
-            return Poll::Ready(Some(Ok(buffered)));
-        }
-        match &mut self.inner {
-            InferenceStreamInner::Local(rx) => match Pin::new(rx).poll_recv(cx) {
-                Poll::Ready(Some(event)) => Poll::Ready(Some(Ok(event))),
-                Poll::Ready(None) => Poll::Ready(None),
-                Poll::Pending => Poll::Pending,
-            },
-            InferenceStreamInner::Cloud(rx) => Pin::new(rx).poll_recv(cx),
-            InferenceStreamInner::Empty => Poll::Ready(None),
+        loop {
+            match std::task::ready!(self.poll_frame(cx)) {
+                Some(Ok(frame)) => {
+                    if let Some(event) = frame.event {
+                        return Poll::Ready(Some(Ok(event)));
+                    }
+                }
+                Some(Err(e)) => return Poll::Ready(Some(Err(e))),
+                None => return Poll::Ready(None),
+            }
         }
     }
 }

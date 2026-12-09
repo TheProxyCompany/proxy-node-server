@@ -85,13 +85,6 @@ fn chat_completions_request_body(request: &InferenceRequest) -> Result<Value, In
     } else if let Some(reasoning) = request.reasoning {
         body["reasoning_effort"] = json!(if reasoning { "medium" } else { "none" });
     }
-    if let Some(format) = request
-        .response_format
-        .as_ref()
-        .filter(|v| !v.is_null() && v.get("type").is_some())
-    {
-        body["response_format"] = format.clone();
-    }
     if let Some(parallel) = request.parallel_tool_calls {
         body["parallel_tool_calls"] = json!(parallel);
     }

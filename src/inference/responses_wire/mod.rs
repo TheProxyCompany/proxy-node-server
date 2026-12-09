@@ -1,9 +1,14 @@
 //! Pure-Rust Open-Responses wire types shared across `/inference/v1/*`, cloud
 //! providers, and `.proxy.ing` mesh SSE inference (zero C++ / Metal link).
 
+mod context;
 pub mod events;
 pub mod input;
 mod output;
+mod rewrite;
+pub use context::NativeResponses;
+pub(crate) use context::{ResponsesToolKind, ResponsesToolRegistry, WireMediaSlot};
+pub(crate) use rewrite::TranslatedStreamRewriter;
 
 pub use events::*;
 pub use input::*;

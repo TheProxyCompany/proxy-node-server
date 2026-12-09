@@ -166,7 +166,12 @@ impl InferenceError {
             | "billing_error"
             | "payment_required" => Some(402),
             "permission_denied" | "forbidden" => Some(403),
-            "context_length_exceeded" | "request_too_large" | "invalid_argument" => Some(400),
+            "context_length_exceeded"
+            | "request_too_large"
+            | "invalid_argument"
+            | "invalid_prompt"
+            | "invalid_request_error"
+            | "invalid_request" => Some(400),
             "rate_limit_error"
             | "rate_limit_exceeded"
             | "too_many_requests"

@@ -380,6 +380,14 @@ pub(crate) fn build_request_with_reasoning(
                         name: t.name.clone(),
                         description: t.description.clone(),
                         parameters,
+                        strict: if gemini {
+                            None
+                        } else {
+                            request
+                                .native_responses
+                                .as_deref()
+                                .and_then(|n| n.tool_registry.strict_for_provider_name(&t.name))
+                        },
                     },
                 }
             })
@@ -401,16 +409,10 @@ pub(crate) fn build_request_with_reasoning(
         .as_ref()
         .map(|bias| bias.iter().map(|(k, v)| (k.to_string(), *v)).collect());
 
-    let response_format = request.response_format.as_ref().map(|schema| {
-        serde_json::json!({
-            "type": "json_schema",
-            "json_schema": {
-                "name": "response",
-                "schema": schema
-            }
-        })
-    });
-
+    let response_format = request
+        .response_format
+        .as_ref()
+        .and_then(super::chat_response_format);
     OpenAIRequest {
         model: request.model.name.clone(),
         messages,

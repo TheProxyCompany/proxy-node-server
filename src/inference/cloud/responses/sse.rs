@@ -55,14 +55,7 @@ pub fn parse_sse_event(
                     },
                 )));
             }
-            Err(err) => {
-                tracing::warn!(
-                    event_type = %type_from_body,
-                    error = %err,
-                    payload_bytes = data.len(),
-                    "Failed to parse terminal response snapshot"
-                );
-            }
+            Err(err) => return vec![Err(err)],
         },
         "response.failed" => {
             match parse_response_snapshot(&json) {
@@ -73,14 +66,7 @@ pub fn parse_sse_event(
                         response,
                     })));
                 }
-                Err(err) => {
-                    tracing::warn!(
-                        event_type = %type_from_body,
-                        error = %err,
-                        payload_bytes = data.len(),
-                        "Failed to parse terminal response snapshot"
-                    );
-                }
+                Err(err) => return vec![Err(err)],
             }
             if let Some(error) = json.pointer("/response/error") {
                 let error_type = error
@@ -117,14 +103,7 @@ pub fn parse_sse_event(
                     },
                 )));
             }
-            Err(err) => {
-                tracing::warn!(
-                    event_type = %type_from_body,
-                    error = %err,
-                    payload_bytes = data.len(),
-                    "Failed to parse terminal response snapshot"
-                );
-            }
+            Err(err) => return vec![Err(err)],
         },
         "response.output_item.added" => {
             match (

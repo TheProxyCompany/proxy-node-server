@@ -1,31 +1,41 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::inference::{ApiFormat, ResponseEvent};
+use crate::inference::responses_wire::{NativeResponses, TranslatedStreamRewriter};
+use crate::inference::{
+    ApiFormat, InferenceRequest, ModelId, OutputStatus, ResponseEvent, ResponseObject,
+};
 use async_stream::stream;
 use axum::Json;
 use axum::extract::{State, rejection::JsonRejection};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::InferenceHttpState;
 use super::json::{CancelOnDisconnect, open_stream_within_header_grace, stream_error_kind};
 
-mod custom_tools;
 #[path = "responses_parse.rs"]
-pub(crate) mod parse;
+pub(in crate::inference::http) mod parse;
+use parse::{normalize_reasoning_effort, parse_text_format, parse_tools_and_choice};
 mod request;
-use parse::normalize_reasoning_effort;
 use request::build_inference_request;
+mod chat_input;
+mod input;
+mod output;
+use output::{build_responses_choice, responses_error_event};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 enum ReasoningValue {
     Bool(bool),
     Effort(String),
-    Object { effort: String },
+    Object {
+        effort: Option<String>,
+        #[serde(flatten)]
+        fields: Map<String, Value>,
+    },
 }
 
 impl ReasoningValue {
@@ -34,7 +44,11 @@ impl ReasoningValue {
             Self::Bool(false) => Ok(None),
             Self::Bool(true) => Ok(Some("medium".to_string())),
             Self::Effort(value) => normalize_reasoning_effort(value),
-            Self::Object { effort } => normalize_reasoning_effort(effort),
+            Self::Object { effort, .. } => effort
+                .as_deref()
+                .map(normalize_reasoning_effort)
+                .transpose()
+                .map(Option::flatten),
         }
     }
 
@@ -46,18 +60,25 @@ impl ReasoningValue {
     }
 
     fn as_response_value(&self) -> Result<Option<Value>, String> {
-        self.normalized_effort()
-            .map(|value| value.map(|effort| json!({ "effort": effort })))
+        let effort = self.normalized_effort()?;
+        if let Self::Object { fields, .. } = self {
+            let mut fields = fields.clone();
+            if let Some(effort) = effort {
+                fields.insert("effort".into(), json!(effort));
+            }
+            return Ok(Some(Value::Object(fields)));
+        }
+        Ok(effort.map(|effort| json!({ "effort": effort })))
     }
 }
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct ResponsesRequestBody {
+pub(super) struct ResponsesRequestBody {
     model: String,
     #[serde(default)]
     input: Option<Value>,
     #[serde(default)]
-    messages: Option<Vec<super::chat::request::ChatMessage>>,
+    messages: Option<Vec<Value>>,
     #[serde(default)]
     stream: Option<bool>,
     #[serde(default)]
@@ -106,13 +127,52 @@ pub(crate) struct ResponsesRequestBody {
     previous_response_id: Option<String>,
     #[serde(default)]
     store: Option<bool>,
+    prompt_cache_key: Option<String>,
     #[serde(default)]
     background: Option<bool>,
     #[serde(default)]
     cache_control: Option<Value>,
 }
 
-pub(crate) async fn handle_response_request(
+enum TerminalAccounting {
+    Succeeded {
+        usage: Option<crate::inference::responses_wire::ResponseUsage>,
+    },
+    Failed {
+        usage: Option<crate::inference::responses_wire::ResponseUsage>,
+        error_message: String,
+    },
+    Broken {
+        error_message: String,
+    },
+}
+
+fn record_terminal_accounting(seat_token: Option<&str>, outcome: &TerminalAccounting) {
+    let Some(token) = seat_token else {
+        return;
+    };
+    match outcome {
+        TerminalAccounting::Succeeded { usage } => {
+            if let Some(usage) = usage.as_ref() {
+                super::chat::record_seat_usage(token, usage);
+            }
+        }
+        TerminalAccounting::Failed {
+            usage,
+            error_message,
+        } => {
+            if let Some(usage) = usage.as_ref() {
+                super::chat::record_seat_usage(token, usage);
+            }
+            crate::inference::seat_usage::record_error(token, error_message);
+        }
+        TerminalAccounting::Broken { error_message } => {
+            crate::inference::seat_usage::record_error(token, error_message);
+        }
+    }
+}
+
+pub(super) async fn handle_response_request(
     State(state): State<Arc<InferenceHttpState>>,
     headers: axum::http::HeaderMap,
     payload: Result<Json<ResponsesRequestBody>, JsonRejection>,
@@ -126,15 +186,6 @@ pub(crate) async fn handle_response_request(
         Ok(request) => request,
         Err(response) => return response,
     };
-    let _ = (
-        &request.stream_options,
-        &request.task,
-        &request.include,
-        &request.previous_response_id,
-        &request.store,
-        &request.background,
-    );
-
     let model = match super::require_ready_model(
         state.as_ref(),
         request.model.as_str(),
@@ -161,7 +212,12 @@ pub(crate) async fn handle_response_request(
         .backend
         .record_seat_wire_composition(seat_participant, &inference_request);
 
-    let mut custom_tools = custom_tools::CustomTools::new(request.tools.as_deref());
+    let tool_registry = inference_request
+        .native_responses
+        .as_deref()
+        .map(|n| n.tool_registry.clone())
+        .unwrap_or_default();
+
     if request.stream.unwrap_or(false) {
         let model_name = request.model.clone();
         let backend = Arc::clone(&state.backend);
@@ -178,9 +234,12 @@ pub(crate) async fn handle_response_request(
         {
             Ok(open_state) => open_state,
             Err(error) => {
-                if let Some(token) = seat_token.as_deref() {
-                    crate::inference::seat_usage::record_error(token, &error.to_string());
-                }
+                record_terminal_accounting(
+                    seat_token.as_deref(),
+                    &TerminalAccounting::Broken {
+                        error_message: error.to_string(),
+                    },
+                );
                 return super::map_backend_error(error);
             }
         };
@@ -195,9 +254,12 @@ pub(crate) async fn handle_response_request(
                         "streaming /v1/responses failed after SSE headers were flushed"
                     );
                     let message = error.to_string();
-                    if let Some(token) = seat_token.as_deref() {
-                        crate::inference::seat_usage::record_error(token, &message);
-                    }
+                    record_terminal_accounting(
+                        seat_token.as_deref(),
+                        &TerminalAccounting::Broken {
+                            error_message: message.clone(),
+                        },
+                    );
                     yield Ok(responses_error_event(
                         stream_error_kind(&error),
                         error.sse_status_code(),
@@ -207,16 +269,20 @@ pub(crate) async fn handle_response_request(
                 }
             };
 
-            while let Some(result) = inference_stream.next().await {
-                let mut event = match result {
+            let mut relaying_native = false;
+            let mut rewriter = TranslatedStreamRewriter::new(tool_registry);
+            let mut terminal: Option<TerminalAccounting> = None;
+
+            while let Some(result) = inference_stream.next_frame().await {
+                let frame = match result {
                     Ok(event) => event,
                     Err(error) => {
                         let message = error.to_string();
                         let backend_error = super::BackendError::from(error);
                         let error_type = stream_error_kind(&backend_error);
-                        if let Some(token) = seat_token.as_deref() {
-                            crate::inference::seat_usage::record_error(token, &message);
-                        }
+                        terminal = Some(TerminalAccounting::Broken {
+                            error_message: message.clone(),
+                        });
                         yield Ok(responses_error_event(
                             error_type,
                             backend_error.sse_status_code(),
@@ -226,40 +292,68 @@ pub(crate) async fn handle_response_request(
                     }
                 };
 
-                match custom_tools.event(&mut event) { Ok(true) => {}, Ok(false) => continue, Err(message) => {yield Ok(responses_error_event("invalid_tool_call", Some(StatusCode::BAD_GATEWAY), &message)); break;} }
-                match &event {
-                    ResponseEvent::ResponseCompleted(payload) => {
-                        if let (Some(token), Some(usage)) =
-                            (seat_token.as_deref(), payload.response.usage.as_ref())
-                        {
-                            super::chat::record_seat_usage(token, usage);
-                        }
+                match &frame.event {
+                    Some(ResponseEvent::ResponseCompleted(payload)) => {
+                        terminal = Some(TerminalAccounting::Succeeded {
+                            usage: payload.response.usage.clone(),
+                        });
                     }
-                    ResponseEvent::ResponseIncomplete(payload) => {
-                        if let (Some(token), Some(usage)) =
-                            (seat_token.as_deref(), payload.response.usage.as_ref())
-                        {
-                            super::chat::record_seat_usage(token, usage);
-                        }
+                    Some(ResponseEvent::ResponseIncomplete(payload)) => {
+                        terminal = Some(TerminalAccounting::Succeeded {
+                            usage: payload.response.usage.clone(),
+                        });
                     }
-                    ResponseEvent::ResponseFailed(payload) => {
-                        if let (Some(token), Some(usage)) =
-                            (seat_token.as_deref(), payload.response.usage.as_ref())
-                        {
-                            super::chat::record_seat_usage(token, usage);
-                        }
+                    Some(ResponseEvent::ResponseFailed(payload)) => {
+                        let wire_msg = frame
+                            .wire
+                            .as_ref()
+                            .and_then(|(_, raw)| serde_json::from_str::<Value>(raw).ok())
+                            .and_then(|v| {
+                                v.pointer("/response/error/message")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                            });
+                        terminal = Some(TerminalAccounting::Failed {
+                            usage: payload.response.usage.clone(),
+                            error_message: wire_msg
+                                .unwrap_or_else(|| "Response failed".to_string()),
+                        });
                     }
-                    ResponseEvent::Error(payload) => {
-                        if let Some(token) = seat_token.as_deref() {
-                            crate::inference::seat_usage::record_error(
-                                token,
-                                &payload.error.message,
-                            );
+                    Some(ResponseEvent::Error(payload)) => match &mut terminal {
+                        Some(TerminalAccounting::Failed { error_message, .. })
+                        | Some(TerminalAccounting::Broken { error_message }) => {
+                            *error_message = payload.error.message.clone();
                         }
-                    }
+                        None => {
+                            terminal = Some(TerminalAccounting::Broken {
+                                error_message: payload.error.message.clone(),
+                            });
+                        }
+                        Some(TerminalAccounting::Succeeded { .. }) => {}
+                    },
                     _ => {}
                 }
 
+                if let Some((kind, data)) = frame.wire {
+                    relaying_native = true;
+                    let mut sse = super::sse_data_event(&data);
+                    if !kind.is_empty() {
+                        sse = sse.event(kind);
+                    }
+                    yield Ok(sse);
+                    if data == "[DONE]" {
+                        break;
+                    }
+                    continue;
+                }
+                if relaying_native {
+                    continue;
+                }
+                let Some(event) = frame.event else {
+                    continue;
+                };
                 if matches!(event, ResponseEvent::Done) {
                     yield Ok(super::sse_data_event("[DONE]"));
                     break;
@@ -267,32 +361,81 @@ pub(crate) async fn handle_response_request(
 
                 let event_name = event.event_type().to_string();
                 match response_event_payload(event) {
-                    Ok(payload) => match super::sse_json_event(event_name.as_str(), &payload) {
-                        Ok(event) => yield Ok(event),
-                        Err(_) => break,
-                    },
+                    Ok(payload) => {
+                        let mut failed_serialize = false;
+                        for (out_name, out_payload) in rewriter.transform(event_name, payload) {
+                            match super::sse_json_event(out_name.as_str(), &out_payload) {
+                                Ok(sse) => yield Ok(sse),
+                                Err(_) => {
+                                    failed_serialize = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if failed_serialize {
+                            break;
+                        }
+                    }
                     Err(_) => break,
                 }
             }
+
+            let final_outcome = match terminal {
+                Some(outcome) => outcome,
+                None => {
+                    let message = "Stream ended without terminal response snapshot".to_string();
+                    yield Ok(responses_error_event(
+                        "server_error",
+                        Some(StatusCode::BAD_GATEWAY),
+                        &message,
+                    ));
+                    TerminalAccounting::Broken {
+                        error_message: message,
+                    }
+                }
+            };
+            record_terminal_accounting(seat_token.as_deref(), &final_outcome);
             disconnect_guard.disarm();
         };
 
         return super::json::boxed_sse(event_stream).into_response();
     }
 
-    match state.backend.complete(inference_request).await {
-        Ok(mut response) => {
-            for item in &mut response.output {
-                if let Err(message) = custom_tools.item(item) {
-                    return super::json_detail_response(StatusCode::BAD_GATEWAY, message);
+    let result = match state.backend.stream(inference_request).await {
+        Ok(stream) => stream
+            .collect_with_wire()
+            .await
+            .map_err(super::BackendError::from),
+        Err(error) => Err(error),
+    };
+    match result {
+        Ok((response, native)) => {
+            let outcome = if response.status == OutputStatus::Failed {
+                let error_message = response
+                    .error
+                    .as_ref()
+                    .map(|e| e.message.clone())
+                    .unwrap_or_else(|| "Response failed".to_string());
+                TerminalAccounting::Failed {
+                    usage: response.usage.clone(),
+                    error_message,
                 }
+            } else {
+                TerminalAccounting::Succeeded {
+                    usage: response.usage.clone(),
+                }
+            };
+            record_terminal_accounting(seat_token.as_deref(), &outcome);
+
+            if let Some(mut payload) = native {
+                let choice = build_responses_choice(&response, &payload["output"]);
+                payload["choices"] = json!([choice]);
+                return Json(payload).into_response();
             }
-            if let (Some(token), Some(usage)) = (seat_token.as_deref(), response.usage.as_ref()) {
-                super::chat::record_seat_usage(token, usage);
-            }
-            let choice = super::chat::response_to_chat_choice(&response, 0);
-            let mut payload = serde_json::to_value(response)
+            let mut payload = serde_json::to_value(&response)
                 .unwrap_or_else(|_| json!({ "detail": "Failed to serialize response." }));
+            tool_registry.rewrite_response_output_array(&mut payload["output"]);
+            let choice = build_responses_choice(&response, &payload["output"]);
             if let Some(object) = payload.as_object_mut() {
                 object.insert("choices".to_string(), json!([choice]));
                 object.insert("model".to_string(), Value::String(request.model));
@@ -323,128 +466,24 @@ pub(crate) async fn handle_response_request(
                 if let Some(metadata) = request.metadata.clone() {
                     object.insert("metadata".to_string(), json!(metadata));
                 }
-                if let Some(reasoning_value) = request.reasoning.as_ref()
-                    && let Ok(Some(reasoning_payload)) = reasoning_value.as_response_value()
-                {
-                    object.insert("reasoning".to_string(), reasoning_payload);
+                if let Some(reasoning_value) = request.reasoning.as_ref() {
+                    if let Ok(Some(reasoning_payload)) = reasoning_value.as_response_value() {
+                        object.insert("reasoning".to_string(), reasoning_payload);
+                    }
                 }
             }
             Json(payload).into_response()
         }
         Err(error) => {
-            if let Some(token) = seat_token.as_deref() {
-                crate::inference::seat_usage::record_error(token, &error.to_string());
-            }
+            record_terminal_accounting(
+                seat_token.as_deref(),
+                &TerminalAccounting::Broken {
+                    error_message: error.to_string(),
+                },
+            );
             super::map_backend_error(error)
         }
     }
 }
 
-fn responses_error_event(
-    error_type: &str,
-    status: Option<StatusCode>,
-    message: &str,
-) -> axum::response::sse::Event {
-    let mut error_obj = json!({
-        "type": error_type,
-        "message": message,
-    });
-    let mut payload = json!({
-        "type": "error",
-        "code": error_type,
-        "message": message,
-    });
-    if let Some(status) = status {
-        let code = json!(status.as_u16());
-        error_obj["status"] = code.clone();
-        payload["status"] = code;
-    }
-    payload["error"] = error_obj;
-    super::sse_json_event("error", &payload).expect("serialize error event")
-}
-
-pub(crate) fn response_event_payload(event: ResponseEvent) -> Result<Value, serde_json::Error> {
-    match event {
-        ResponseEvent::ResponseCreated(payload) => add_event_type("response.created", payload),
-        ResponseEvent::ResponseInProgress(payload) => {
-            add_event_type("response.in_progress", payload)
-        }
-        ResponseEvent::ResponseCompleted(payload) => add_event_type("response.completed", payload),
-        ResponseEvent::ResponseFailed(payload) => add_event_type("response.failed", payload),
-        ResponseEvent::ResponseIncomplete(payload) => {
-            add_event_type("response.incomplete", payload)
-        }
-        ResponseEvent::OutputItemAdded(payload) => {
-            add_event_type("response.output_item.added", payload)
-        }
-        ResponseEvent::OutputItemDone(payload) => {
-            add_event_type("response.output_item.done", payload)
-        }
-        ResponseEvent::ContentPartAdded(payload) => {
-            add_event_type("response.content_part.added", payload)
-        }
-        ResponseEvent::ContentPartDone(payload) => {
-            add_event_type("response.content_part.done", payload)
-        }
-        ResponseEvent::OutputTextDelta(payload) => {
-            add_event_type("response.output_text.delta", payload)
-        }
-        ResponseEvent::RefusalDelta(payload) => add_event_type("response.refusal.delta", payload),
-        ResponseEvent::RefusalDone(payload) => add_event_type("response.refusal.done", payload),
-        ResponseEvent::OutputTextDone(payload) => {
-            add_event_type("response.output_text.done", payload)
-        }
-        ResponseEvent::OutputToken(payload) => add_event_type("response.output_token", payload),
-        ResponseEvent::CustomToolCallInputDelta(payload) => {
-            add_event_type("response.custom_tool_call_input.delta", payload)
-        }
-        ResponseEvent::CustomToolCallInputDone(payload) => {
-            add_event_type("response.custom_tool_call_input.done", payload)
-        }
-        ResponseEvent::FunctionCallArgumentsDelta(payload) => {
-            add_event_type("response.function_call_arguments.delta", payload)
-        }
-        ResponseEvent::FunctionCallArgumentsDone(payload) => {
-            add_event_type("response.function_call_arguments.done", payload)
-        }
-        ResponseEvent::ReasoningDelta(payload) => {
-            add_event_type("response.reasoning.delta", payload)
-        }
-        ResponseEvent::ReasoningDone(payload) => add_event_type("response.reasoning.done", payload),
-        ResponseEvent::ReasoningSummaryTextDelta(payload) => {
-            add_event_type("response.reasoning_summary_text.delta", payload)
-        }
-        ResponseEvent::ReasoningSummaryTextDone(payload) => {
-            add_event_type("response.reasoning_summary_text.done", payload)
-        }
-        ResponseEvent::Error(payload) => {
-            let status = crate::inference::InferenceError::sse_status_from_error_type(
-                &payload.error.error_type,
-            )
-            .and_then(|code| StatusCode::from_u16(code).ok());
-            let mut value = add_event_type("error", payload)?;
-            if let Some(status) = status {
-                let code = json!(status.as_u16());
-                if let Some(error_obj) = value.get_mut("error").and_then(Value::as_object_mut) {
-                    error_obj.insert("status".to_string(), code.clone());
-                }
-                if let Some(object) = value.as_object_mut() {
-                    object.insert("status".to_string(), code);
-                }
-            }
-            Ok(value)
-        }
-        ResponseEvent::Done => Ok(json!({ "type": "done" })),
-    }
-}
-
-fn add_event_type<T: serde::Serialize>(
-    event_type: &str,
-    payload: T,
-) -> Result<Value, serde_json::Error> {
-    let mut value = serde_json::to_value(payload)?;
-    if let Some(object) = value.as_object_mut() {
-        object.insert("type".to_string(), Value::String(event_type.to_string()));
-    }
-    Ok(value)
-}
+pub(crate) use output::response_event_payload;
