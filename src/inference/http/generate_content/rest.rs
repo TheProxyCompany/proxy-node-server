@@ -131,6 +131,10 @@ pub(crate) fn usage_metadata_value(usage: &ResponseUsage) -> Value {
     {
         meta["thoughtsTokenCount"] = json!(details.reasoning_tokens);
     }
+    if let (Some(id), Some(cost)) = (&usage.request_id, usage.billed_cost_usd) {
+        meta["request_id"] = json!(id);
+        meta["billed_cost_usd"] = json!(cost);
+    }
     meta
 }
 
@@ -155,6 +159,9 @@ pub(crate) fn record_event_seat_usage(seat_token: Option<&str>, event: &Response
             }
         }
         ResponseEvent::Error(p) => {
+            if let Some(usage) = &p.usage {
+                crate::inference::http::chat::record_seat_usage(token, usage);
+            }
             crate::inference::seat_usage::record_error(token, &p.error.message);
         }
         _ => {}
@@ -321,7 +328,11 @@ impl GeminiStreamAdapter {
                     return Vec::new();
                 }
                 self.state = GeminiStreamState::Terminal;
-                vec![gemini_error_payload(502, "UNAVAILABLE", &ev.error.message)]
+                let mut error = gemini_error_payload(502, "UNAVAILABLE", &ev.error.message);
+                if let Some(usage) = &ev.usage {
+                    error["usageMetadata"] = usage_metadata_value(usage);
+                }
+                vec![error]
             }
             _ => Vec::new(),
         }

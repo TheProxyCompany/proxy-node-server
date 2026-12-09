@@ -243,6 +243,9 @@ pub(crate) async fn stream_chat_responses(
                     &mut terminal_usage,
                 ),
                 ResponseEvent::ResponseFailed(payload) => {
+                    if let (Some(token), Some(usage)) = (seat_token.as_deref(), payload.response.usage.as_ref()) {
+                        record_seat_usage(token, usage);
+                    }
                     terminal_usage.insert(index, payload.response.usage.clone());
                     if !reported_errors.contains(&index) {
                         pending_failures.insert(index);
@@ -251,7 +254,10 @@ pub(crate) async fn stream_chat_responses(
                 }
                 ResponseEvent::Error(payload) => {
                     pending_failures.remove(&index);
-                    terminal_usage.entry(index).or_insert(None);
+                    if let Some(usage) = payload.usage.as_ref() {
+                        if let Some(token) = seat_token.as_deref() { record_seat_usage(token, usage); }
+                        terminal_usage.insert(index, Some(usage.clone()));
+                    }
                     if reported_errors.insert(index) {
                         let usage = (expected_usage == 1)
                             .then(|| terminal_usage.get(&index).and_then(Option::as_ref))

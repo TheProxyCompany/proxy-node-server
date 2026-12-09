@@ -130,7 +130,7 @@ impl MessagesStream {
                 }
             }
             "response.completed" | "response.incomplete" => {
-                out.push(json!({"type":"message_delta","delta":{"stop_reason":if self.has_tools {"tool_use"} else if event["type"]=="response.incomplete" {"max_tokens"} else {"end_turn"},"stop_sequence":null},"usage":{"input_tokens":event["response"]["usage"]["input_tokens"].as_u64().unwrap_or(0),"output_tokens":event["response"]["usage"]["output_tokens"].as_u64().unwrap_or(0)}}));
+                out.push(json!({"type":"message_delta","delta":{"stop_reason":if self.has_tools {"tool_use"} else if event["type"]=="response.incomplete" {"max_tokens"} else {"end_turn"},"stop_sequence":null},"usage":super::message_usage(&event["response"]["usage"])}));
                 out.push(json!({"type":"message_stop"}));
             }
             "response.failed" => {
@@ -142,7 +142,11 @@ impl MessagesStream {
                 self.pending_failed = None;
                 if !self.error_emitted {
                     self.error_emitted = true;
-                    out.push(Self::format_error_event(event.get("error")));
+                    let mut error = Self::format_error_event(event.get("error"));
+                    if event["usage"]["billed_cost_usd"].is_number() {
+                        error["usage"] = super::message_usage(&event["usage"]);
+                    }
+                    out.push(error);
                 }
             }
             "done" => out.extend(self.finish()),

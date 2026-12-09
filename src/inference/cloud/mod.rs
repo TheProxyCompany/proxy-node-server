@@ -114,6 +114,7 @@ pub enum ProviderFinishReason {
 #[derive(Clone, Debug)]
 pub enum ProviderChunk {
     Started,
+    Usage(ProviderUsage),
     TextDelta(String),
     ReasoningDelta(String),
     ReasoningStart(Value),
@@ -143,6 +144,8 @@ pub enum ProviderChunk {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProviderUsage {
+    pub billed_cost_usd: Option<f64>,
+    pub request_id: Option<String>,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub total_tokens: Option<u64>,

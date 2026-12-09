@@ -120,7 +120,7 @@ pub(crate) async fn handle_message_request(
                                         &p.error.message,
                                     );
                                 }
-                                None
+                                p.usage.as_ref()
                             }
                             _ => None,
                         };
@@ -407,6 +407,18 @@ fn build_request(model: &ReadyModel, body: &Value) -> Result<InferenceRequest, S
     Ok(request)
 }
 
+fn message_usage(usage: &Value) -> Value {
+    let mut result = json!({"input_tokens":usage["input_tokens"].as_u64().unwrap_or(0), "output_tokens":usage["output_tokens"].as_u64().unwrap_or(0)});
+    if let (Some(id), Some(cost)) = (
+        usage["request_id"].as_str(),
+        usage["billed_cost_usd"].as_f64(),
+    ) {
+        result["request_id"] = json!(id);
+        result["billed_cost_usd"] = json!(cost);
+    }
+    result
+}
+
 fn message_response(model: &str, response: &Value) -> Value {
     let mut content = Vec::new();
     for item in response["output"].as_array().into_iter().flatten() {
@@ -422,5 +434,5 @@ fn message_response(model: &str, response: &Value) -> Value {
     let tools = content.iter().any(|c| c["type"] == "tool_use");
     json!({"id":response["id"], "type":"message", "role":"assistant", "model":model, "content":content,
         "stop_reason":if tools {"tool_use"} else if response["status"] == "incomplete" {"max_tokens"} else {"end_turn"}, "stop_sequence":null,
-        "usage":{"input_tokens":response["usage"]["input_tokens"].as_u64().unwrap_or(0), "output_tokens":response["usage"]["output_tokens"].as_u64().unwrap_or(0)}})
+        "usage":message_usage(&response["usage"])})
 }

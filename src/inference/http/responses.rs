@@ -321,6 +321,11 @@ pub(super) async fn handle_response_request(
                                 .unwrap_or_else(|| "Response failed".to_string()),
                         });
                     }
+                    Some(ResponseEvent::Error(payload)) if payload.usage.is_some() => {
+                        terminal = Some(TerminalAccounting::Failed {
+                            usage: payload.usage.clone(), error_message: payload.error.message.clone(),
+                        });
+                    }
                     Some(ResponseEvent::Error(payload)) => match &mut terminal {
                         Some(TerminalAccounting::Failed { error_message, .. })
                         | Some(TerminalAccounting::Broken { error_message }) => {

@@ -155,6 +155,8 @@ pub(crate) struct ChatCompletionChunkChoice {
 
 #[derive(Debug, Clone)]
 pub(crate) struct ChatCompletionUsage {
+    settled_requests: std::collections::BTreeMap<String, f64>,
+    pub(crate) cost_usd: Option<f64>,
     pub(crate) input_tokens: u64,
     pub(crate) output_tokens: u64,
     pub(crate) cached_tokens: Option<u64>,
@@ -164,6 +166,13 @@ pub(crate) struct ChatCompletionUsage {
 impl ChatCompletionUsage {
     pub(crate) fn from_response(usage: &crate::inference::responses_wire::ResponseUsage) -> Self {
         Self {
+            cost_usd: usage.cost_usd,
+            settled_requests: usage
+                .request_id
+                .clone()
+                .zip(usage.billed_cost_usd)
+                .into_iter()
+                .collect(),
             input_tokens: u64::from(usage.input_tokens),
             output_tokens: u64::from(usage.output_tokens),
             cached_tokens: usage
@@ -179,6 +188,18 @@ impl ChatCompletionUsage {
 
     pub(crate) fn add(&mut self, usage: &crate::inference::responses_wire::ResponseUsage) {
         let next = Self::from_response(usage);
+        if next
+            .settled_requests
+            .keys()
+            .any(|id| self.settled_requests.contains_key(id))
+        {
+            return;
+        }
+        self.settled_requests.extend(next.settled_requests);
+        self.cost_usd = match (self.cost_usd, next.cost_usd) {
+            (Some(left), Some(right)) => Some(left + right),
+            (left, right) => left.or(right),
+        };
         self.input_tokens += next.input_tokens;
         self.output_tokens += next.output_tokens;
         self.cached_tokens = self
@@ -201,6 +222,17 @@ impl Serialize for ChatCompletionUsage {
             "completion_tokens": self.output_tokens,
             "total_tokens": self.input_tokens + self.output_tokens,
         });
+        if let Some(cost) = self.cost_usd {
+            value["cost"] = json!(cost);
+        }
+        if self.settled_requests.len() == 1 {
+            if let Some((id, cost)) = self.settled_requests.first_key_value() {
+                value["request_id"] = json!(id);
+                value["billed_cost_usd"] = json!(cost);
+            }
+        } else if !self.settled_requests.is_empty() {
+            value["settled_requests"] = json!(self.settled_requests);
+        }
         if let Some(cached) = self.cached_tokens {
             value["prompt_tokens_details"] = json!({"cached_tokens":cached});
         }
@@ -408,21 +440,7 @@ pub(crate) fn record_seat_usage(
     seat_token: &str,
     usage: &crate::inference::responses_wire::ResponseUsage,
 ) {
-    crate::inference::seat_usage::record(
-        seat_token,
-        u64::from(usage.input_tokens),
-        u64::from(usage.output_tokens),
-        usage
-            .input_tokens_details
-            .as_ref()
-            .map(|details| u64::from(details.cached_tokens))
-            .unwrap_or(0),
-        usage
-            .output_tokens_details
-            .as_ref()
-            .map(|details| u64::from(details.reasoning_tokens))
-            .unwrap_or(0),
-    );
+    crate::inference::seat_usage::record(seat_token, usage);
 }
 
 pub(crate) use stream::*;

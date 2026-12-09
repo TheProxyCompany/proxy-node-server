@@ -2,8 +2,6 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
 use parking_lot::{Mutex, RwLock};
 
 use super::{
@@ -31,7 +29,11 @@ impl ContentImageCache {
 static CONTENT_DATA_DIR: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
 static CONTENT_IMAGE_CACHE: OnceLock<Mutex<ContentImageCache>> = OnceLock::new();
 
-pub fn register_content_data_dir(path: impl AsRef<Path>) {
+type EncodeMedia = fn(&str, &[u8]) -> Result<(String, String), String>;
+static MEDIA_ENCODER: OnceLock<EncodeMedia> = OnceLock::new();
+
+pub fn register_content_data_dir(path: impl AsRef<Path>, encode: EncodeMedia) {
+    MEDIA_ENCODER.get_or_init(|| encode);
     let slot = CONTENT_DATA_DIR.get_or_init(|| RwLock::new(None));
     *slot.write() = Some(path.as_ref().to_path_buf());
 }
@@ -97,15 +99,31 @@ pub fn warm_content_image_cache(filename: &str, media_type: &str, base64_data: &
     if !is_safe_content_filename(filename) || base64_data.is_empty() {
         return;
     }
-    let resolved_mime = resolve_media_type(Some(media_type), Some(filename), None);
-    let canonical = if is_canonical_standard_base64(base64_data) {
-        base64_data.to_string()
-    } else if let Some(decoded) = decode_flexible_base64(base64_data) {
-        STANDARD.encode(&decoded)
-    } else {
-        return;
-    };
-    put_cached_content_image(filename.to_string(), resolved_mime, Arc::new(canonical));
+    if get_cached_content_image(filename).is_none()
+        && let Some(bytes) = decode_flexible_base64(base64_data)
+    {
+        let _ = encode_content_image(filename, media_type, &bytes);
+    }
+}
+
+pub fn encode_content_image(
+    filename: &str,
+    media_type: &str,
+    bytes: &[u8],
+) -> Result<(String, Arc<String>), String> {
+    let key = filename
+        .strip_prefix("proxy://content/")
+        .unwrap_or(filename);
+    if let Some(hit) = get_cached_content_image(key) {
+        return Ok(hit);
+    }
+    let encode = MEDIA_ENCODER
+        .get()
+        .ok_or("content image wire encoder is not registered")?;
+    let (mime, data) = encode(media_type, bytes)?;
+    let encoded = Arc::new(data);
+    put_cached_content_image(key.to_owned(), mime.clone(), encoded.clone());
+    Ok((mime, encoded))
 }
 
 pub(super) fn resolve_proxy_content_url(url: &str) -> Option<ImageSource> {
@@ -125,15 +143,10 @@ pub(super) fn resolve_proxy_content_url(url: &str) -> Option<ImageSource> {
         return None;
     }
     let media_type = resolve_media_type(None, Some(filename), Some(&bytes));
-    let encoded = STANDARD.encode(&bytes);
-    put_cached_content_image(
-        filename.to_string(),
-        media_type.clone(),
-        Arc::new(encoded.clone()),
-    );
+    let (media_type, encoded) = encode_content_image(filename, &media_type, &bytes).ok()?;
     Some(ImageSource::Base64 {
         media_type,
-        data: encoded,
+        data: (*encoded).clone(),
     })
 }
 
