@@ -285,7 +285,13 @@ pub async fn message_handler(
         requested_policy.as_deref(),
     )
     .await;
-    let caller = tool_caller(address_caller, grant);
+    let caller = tool_caller(
+        address_caller,
+        grant,
+        agent_id.as_deref(),
+        participant_id.as_deref(),
+        state.surface.allows_unattributed_owner(),
+    );
 
     let response = handle_request(
         &state,
