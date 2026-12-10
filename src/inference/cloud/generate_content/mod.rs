@@ -328,7 +328,9 @@ pub async fn stream_proxy_credits(
                         Ok(ProviderChunk::Usage(u)) if u.billed_cost_usd.is_some() => {
                             guard.mark_usage(u.input_tokens, u.output_tokens);
                         }
-                        Ok(ProviderChunk::Done { usage, .. }) if usage.billed_cost_usd.is_some() => {
+                        Ok(ProviderChunk::Done { usage, .. })
+                            if usage.billed_cost_usd.is_some() =>
+                        {
                             guard.mark_usage(usage.input_tokens, usage.output_tokens);
                         }
                         _ => {}

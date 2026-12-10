@@ -321,7 +321,11 @@ pub fn commit_credits_observations(
 }
 
 pub fn snapshot(participant_id: &str) -> Option<SeatUsage> {
-    LEDGER.lock().ok()?.get(&seat_token(participant_id)).cloned()
+    LEDGER
+        .lock()
+        .ok()?
+        .get(&seat_token(participant_id))
+        .cloned()
 }
 
 /// Take and clear the accumulated usage for a seat.

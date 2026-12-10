@@ -82,14 +82,7 @@ pub(super) async fn post_signed_for_receipts(
     payload: Value,
 ) -> Result<reqwest::Response, InferenceError> {
     post_signed(
-        http,
-        identity,
-        origin,
-        path,
-        username,
-        device_id,
-        request_id,
-        payload,
+        http, identity, origin, path, username, device_id, request_id, payload,
     )
     .await
 }
