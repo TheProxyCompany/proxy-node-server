@@ -119,6 +119,8 @@ pub struct InferenceRequest {
     /// Number of top log probabilities to return
     #[serde(skip_serializing_if = "Option::is_none")]
     pub top_logprobs: Option<i32>,
+    #[serde(skip)]
+    pub seat_participant: Option<String>,
 }
 
 pub fn is_default_image_input_mode(mode: &ImageInputMode) -> bool {
@@ -222,6 +224,7 @@ impl InferenceRequest {
             reasoning_effort: None,
             task_name: None,
             top_logprobs: None,
+            seat_participant: None,
         }
     }
 

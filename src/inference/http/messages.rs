@@ -47,10 +47,11 @@ pub(crate) async fn handle_message_request(
             Ok(model) => model,
             Err(response) => return response,
         };
-    let request = match build_request(&model, &body) {
+    let mut request = match build_request(&model, &body) {
         Ok(request) => request,
         Err(error) => return invalid(&error),
     };
+    request.seat_participant = seat_participant.map(str::to_owned);
     state
         .backend
         .record_seat_wire_composition(seat_participant, &request);

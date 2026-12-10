@@ -360,7 +360,7 @@ pub(crate) async fn handle_completion_request(
         Err(response) => return response,
     };
 
-    let inference_requests = match normalized_instances
+    let mut inference_requests = match normalized_instances
         .iter()
         .map(|instance| build_instance_inference_request(&model, instance, &request))
         .collect::<Result<Vec<_>, _>>()
@@ -371,20 +371,24 @@ pub(crate) async fn handle_completion_request(
         }
     };
 
+    let affinity_participant = headers
+        .get("x-session-affinity")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|agent_id| !agent_id.is_empty())
+        .map(|agent_id| format!("proxy.direct.{agent_id}:{agent_id}"));
+    let seat_participant = seat_token
+        .as_deref()
+        .and_then(crate::inference::seat_usage::participant_for_token)
+        .or(affinity_participant.as_deref())
+        .map(str::to_owned);
+    for req in &mut inference_requests {
+        req.seat_participant = seat_participant.clone();
+    }
     if let Some(first) = inference_requests.first() {
-        let affinity_participant = headers
-            .get("x-session-affinity")
-            .and_then(|value| value.to_str().ok())
-            .map(str::trim)
-            .filter(|agent_id| !agent_id.is_empty())
-            .map(|agent_id| format!("proxy.direct.{agent_id}:{agent_id}"));
-        let seat_participant = seat_token
-            .as_deref()
-            .and_then(crate::inference::seat_usage::participant_for_token)
-            .or(affinity_participant.as_deref());
         state
             .backend
-            .record_seat_wire_composition(seat_participant, first);
+            .record_seat_wire_composition(seat_participant.as_deref(), first);
     }
 
     if request.stream.unwrap_or(false) {

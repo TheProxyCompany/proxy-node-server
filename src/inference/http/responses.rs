@@ -200,7 +200,7 @@ pub(super) async fn handle_response_request(
         Err(response) => return response,
     };
 
-    let inference_request = match build_inference_request(&model, &request) {
+    let mut inference_request = match build_inference_request(&model, &request) {
         Ok(inference_request) => inference_request,
         Err(message) => return super::json_detail_response(StatusCode::BAD_REQUEST, message),
     };
@@ -208,6 +208,7 @@ pub(super) async fn handle_response_request(
     let seat_participant = seat_token
         .as_deref()
         .and_then(crate::inference::seat_usage::participant_for_token);
+    inference_request.seat_participant = seat_participant.map(str::to_owned);
     state
         .backend
         .record_seat_wire_composition(seat_participant, &inference_request);

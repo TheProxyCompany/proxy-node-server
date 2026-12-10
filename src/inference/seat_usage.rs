@@ -320,6 +320,10 @@ pub fn commit_credits_observations(
     store.prune_acknowledged_history();
 }
 
+pub fn snapshot(participant_id: &str) -> Option<SeatUsage> {
+    LEDGER.lock().ok()?.get(&seat_token(participant_id)).cloned()
+}
+
 /// Take and clear the accumulated usage for a seat.
 pub fn drain(participant_id: &str) -> Option<SeatUsage> {
     LEDGER.lock().ok()?.remove(&seat_token(participant_id))

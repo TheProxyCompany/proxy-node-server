@@ -71,6 +71,30 @@ pub async fn request_raw_at_origin(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(super) async fn post_signed_for_receipts(
+    http: &Client,
+    identity: &crate::device_identity::DeviceIdentityHandle,
+    origin: &str,
+    path: &str,
+    username: &str,
+    device_id: &str,
+    request_id: &str,
+    payload: Value,
+) -> Result<reqwest::Response, InferenceError> {
+    post_signed(
+        http,
+        identity,
+        origin,
+        path,
+        username,
+        device_id,
+        request_id,
+        payload,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn post_signed(
     http: &Client,
     identity: &crate::device_identity::DeviceIdentityHandle,
