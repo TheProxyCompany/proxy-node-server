@@ -184,6 +184,7 @@ pub fn media_type_from_path_or_url(path_or_url: &str) -> Option<&'static str> {
         "svg" => Some("image/svg+xml"),
         "heic" => Some("image/heic"),
         "heif" => Some("image/heif"),
+        "tif" | "tiff" => Some("image/tiff"),
         "mp4" => Some("video/mp4"),
         "mov" | "qt" => Some("video/quicktime"),
         "webm" => Some("video/webm"),
