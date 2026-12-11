@@ -472,10 +472,14 @@ mod gpt_6_3_astra_tests {
     #[test]
     fn allows_gpt_6_2_and_6_3_astra_on_proxy_credits() {
         assert!(!is_excluded_from_proxy_credits("gpt-6.2-astra"));
-        assert!(!is_excluded_from_proxy_credits("proxy-credits:openai/gpt-6.2-astra"));
+        assert!(!is_excluded_from_proxy_credits(
+            "proxy-credits:openai/gpt-6.2-astra"
+        ));
         assert!(!is_excluded_from_proxy_credits("gpt-6.3-astra"));
         assert!(!is_excluded_from_proxy_credits("gpt-6-3-astra"));
-        assert!(!is_excluded_from_proxy_credits("proxy-credits:openai/gpt-6.3-astra"));
+        assert!(!is_excluded_from_proxy_credits(
+            "proxy-credits:openai/gpt-6.3-astra"
+        ));
         assert!(is_excluded_from_proxy_credits("gpt-6-astra"));
         assert!(is_excluded_from_proxy_credits("gpt-6.3-astra-pro"));
         assert!(is_excluded_from_proxy_credits("claude-fable-5-2"));
