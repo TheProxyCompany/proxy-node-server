@@ -44,6 +44,10 @@ pub enum InferenceError {
     #[error("Network error: {0}")]
     Network(String),
 
+    /// The connection was never made, so no part of the request reached the server.
+    #[error("Network error: {0}")]
+    Connect(String),
+
     /// Invalid request
     #[error("Invalid request: {0}")]
     InvalidRequest(String),
@@ -197,7 +201,10 @@ impl InferenceError {
     pub fn is_retryable(&self) -> bool {
         matches!(
             self,
-            Self::RateLimited { .. } | Self::Network(_) | Self::BackendUnavailable(_)
+            Self::RateLimited { .. }
+                | Self::Network(_)
+                | Self::Connect(_)
+                | Self::BackendUnavailable(_)
         ) || matches!(self, Self::ApiError { status, .. } if Self::is_transient_status(*status))
     }
 
@@ -218,12 +225,21 @@ fn parse_provider_error_body(body: &str) -> (Option<String>, Option<String>) {
         return (None, None);
     };
     let error = json.get("error");
+    // The billing service names its code in `error` itself, or, in the Gemini envelope whose
+    // `code` is the HTTP status, in `error.message`.
+    let named = error.and_then(machine_slug).or_else(|| {
+        error
+            .filter(|err| err.get("code").is_some_and(Value::is_number))
+            .and_then(|err| err.get("message"))
+            .and_then(machine_slug)
+    });
     let code = error
         .and_then(|err| err.get("code"))
         .or_else(|| error.and_then(|err| err.get("type")))
         .or_else(|| json.get("code"))
         .or_else(|| json.get("type"))
         .and_then(error_key_value);
+    let code = named.or(code);
     let message = error
         .and_then(|err| err.get("message"))
         .and_then(|value| value.as_str())
@@ -262,6 +278,16 @@ pub fn provider_error_detail(error: &Value) -> Option<String> {
     }
 }
 
+/// A code such as `model_not_eligible`, as opposed to a sentence written for a person.
+fn machine_slug(value: &Value) -> Option<String> {
+    let text = value.as_str()?;
+    let is_slug = text.contains('_')
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_');
+    is_slug.then(|| text.to_string())
+}
+
 fn error_key_value(value: &Value) -> Option<String> {
     match value {
         Value::String(value) if !value.trim().is_empty() => Some(value.trim().to_string()),
@@ -279,7 +305,7 @@ impl From<reqwest::Error> for InferenceError {
         if err.is_timeout() {
             Self::Network("Request timed out".into())
         } else if err.is_connect() {
-            Self::Network("Connection failed".into())
+            Self::Connect("Connection failed".into())
         } else {
             // reqwest prints the request URL, and Google's carries the API
             // key in its query string. This text reaches logs and callers.

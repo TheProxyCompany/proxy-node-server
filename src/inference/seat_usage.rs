@@ -1,6 +1,7 @@
 //! Gateway-side usage and client-observed Credits stream ledger for seats
 //! whose harness routes model calls through the local inference gateway.
 
+use super::routing_types::RouteFailure;
 use once_cell::sync::Lazy;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
@@ -119,7 +120,8 @@ impl CreditsObservationStore {
 }
 
 static LEDGER: Lazy<Mutex<HashMap<String, SeatUsage>>> = Lazy::new(|| Mutex::new(HashMap::new()));
-static ERRORS: Lazy<Mutex<HashMap<String, String>>> = Lazy::new(|| Mutex::new(HashMap::new()));
+static ERRORS: Lazy<Mutex<HashMap<String, SeatGatewayError>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
 static CREDITS_OBS: Lazy<Mutex<CreditsObservationStore>> =
     Lazy::new(|| Mutex::new(CreditsObservationStore::default()));
 
@@ -133,18 +135,34 @@ pub fn participant_for_token(bearer_token: &str) -> Option<&str> {
     bearer_token.strip_prefix(SEAT_TOKEN_PREFIX)
 }
 
+/// The last model call the gateway failed for a seat, with the routes that failed in the order tried.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeatGatewayError {
+    pub message: String,
+    pub routes: Vec<RouteFailure>,
+}
+
 /// Record a gateway error against a bearer token.
 pub fn record_error(bearer_token: &str, message: &str) {
+    record_route_error(bearer_token, message, &[]);
+}
+
+/// Record a gateway error and the routes that failed against a bearer token.
+pub fn record_route_error(bearer_token: &str, message: &str, routes: &[RouteFailure]) {
     if !bearer_token.starts_with(SEAT_TOKEN_PREFIX) {
         return;
     }
     if let Ok(mut errors) = ERRORS.lock() {
-        errors.insert(bearer_token.to_string(), message.to_string());
+        let error = SeatGatewayError {
+            message: message.to_string(),
+            routes: routes.to_vec(),
+        };
+        errors.insert(bearer_token.to_string(), error);
     }
 }
 
 /// Take and clear the last gateway error for a seat.
-pub fn drain_error(participant_id: &str) -> Option<String> {
+pub fn drain_error(participant_id: &str) -> Option<SeatGatewayError> {
     ERRORS.lock().ok()?.remove(&seat_token(participant_id))
 }
 
@@ -158,6 +176,9 @@ pub fn record(
 ) {
     if !bearer_token.starts_with(SEAT_TOKEN_PREFIX) {
         return;
+    }
+    if let Ok(mut errors) = ERRORS.lock() {
+        errors.remove(bearer_token);
     }
     if let Ok(mut ledger) = LEDGER.lock() {
         let entry = ledger.entry(bearer_token.to_string()).or_default();

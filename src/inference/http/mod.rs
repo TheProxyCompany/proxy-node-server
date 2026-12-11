@@ -18,6 +18,8 @@ use axum::response::IntoResponse;
 use axum::{Router, http::StatusCode, routing::get, routing::post};
 use serde_json::json;
 
+use crate::inference::{InferenceStream, RouteFailure};
+
 pub use backend::{
     BackendError, InferenceHttpBackend, ListedModel, ModelResolution, ModelStatusPayload,
     ReadyModel,
@@ -68,7 +70,48 @@ pub fn router(state: Arc<InferenceHttpState>) -> Router {
 
 pub fn map_backend_error(error: BackendError) -> axum::response::Response {
     let status = error.status_code();
-    json_detail_response(status, error.to_string())
+    let message = error.to_string();
+    let mut body = json!({ "detail": message });
+    if !error.routes().is_empty() {
+        let kind = json::stream_error_kind(&error);
+        let mut routed = json!({ "type": kind, "message": message, "status": status.as_u16() });
+        json::name_routes(&mut routed, error.routes());
+        body["error"] = routed;
+    }
+    (status, axum::Json(body)).into_response()
+}
+
+/// A seat's open stream. A model call that breaks after its first byte is kept on the route
+/// the stream opened on, after the routes that failed before it.
+pub struct SeatStream {
+    token: Option<String>,
+    routes: Vec<RouteFailure>,
+}
+
+impl SeatStream {
+    pub fn new(seat_token: Option<&str>, stream: &InferenceStream) -> Self {
+        Self {
+            token: seat_token.map(str::to_string),
+            routes: stream.metadata_handle().routes(),
+        }
+    }
+
+    pub fn routes(&self) -> &[RouteFailure] {
+        &self.routes
+    }
+
+    pub fn record_error(&self, message: &str) {
+        if let Some(token) = &self.token {
+            crate::inference::seat_usage::record_route_error(token, message, &self.routes);
+        }
+    }
+}
+
+/// Keep a failed model call for a seat whose harness does not pass the response body on.
+pub fn record_seat_error(seat_token: Option<&str>, error: &BackendError) {
+    if let Some(token) = seat_token {
+        crate::inference::seat_usage::record_route_error(token, &error.to_string(), error.routes());
+    }
 }
 
 pub fn pending_model_response(

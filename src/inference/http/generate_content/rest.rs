@@ -134,7 +134,11 @@ pub(crate) fn usage_metadata_value(usage: &ResponseUsage) -> Value {
     meta
 }
 
-pub(crate) fn record_event_seat_usage(seat_token: Option<&str>, event: &ResponseEvent) {
+pub(crate) fn record_event_seat_usage(
+    seat_token: Option<&str>,
+    seat: &SeatStream,
+    event: &ResponseEvent,
+) {
     let Some(token) = seat_token else {
         return;
     };
@@ -155,7 +159,7 @@ pub(crate) fn record_event_seat_usage(seat_token: Option<&str>, event: &Response
             }
         }
         ResponseEvent::Error(p) => {
-            crate::inference::seat_usage::record_error(token, &p.error.message);
+            seat.record_error(&p.error.message);
         }
         _ => {}
     }
@@ -339,6 +343,7 @@ pub(crate) fn gemini_code_and_status_for_backend(
         BackendError::BackendUnavailable(_) => (StatusCode::BAD_GATEWAY, "UNAVAILABLE"),
         BackendError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL"),
         BackendError::Status(status, _) => (*status, grpc_status_for_http(*status)),
+        BackendError::Routed(error, _) => gemini_code_and_status_for_backend(error),
     }
 }
 

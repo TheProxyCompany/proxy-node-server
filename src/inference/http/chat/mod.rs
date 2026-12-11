@@ -373,9 +373,7 @@ pub(crate) async fn handle_completion_request(
         let response = match result {
             Ok(response) => response,
             Err(error) => {
-                if let Some(token) = seat_token.as_deref() {
-                    crate::inference::seat_usage::record_error(token, &error.to_string());
-                }
+                crate::inference::http::record_seat_error(seat_token.as_deref(), &error);
                 return crate::inference::http::map_backend_error(error);
             }
         };

@@ -70,9 +70,7 @@ pub(crate) async fn handle_message_request(
         {
             Ok(open_state) => open_state,
             Err(error) => {
-                if let Some(token) = seat_token.as_deref() {
-                    crate::inference::seat_usage::record_error(token, &error.to_string());
-                }
+                super::record_seat_error(seat_token.as_deref(), &error);
                 return super::map_backend_error(error);
             }
         };
@@ -86,9 +84,7 @@ pub(crate) async fn handle_message_request(
                         "streaming /v1/messages failed after SSE headers were flushed"
                     );
                     let message = error.to_string();
-                    if let Some(token) = seat_token.as_deref() {
-                        crate::inference::seat_usage::record_error(token, &message);
-                    }
+                    super::record_seat_error(seat_token.as_deref(), &error);
                     let mut error_obj = json!({"type":stream_error_kind(&error), "message":message});
                     if let Some(status) = error.sse_status_code() {
                         error_obj["status"] = json!(status.as_u16());
@@ -98,6 +94,7 @@ pub(crate) async fn handle_message_request(
                     return;
                 }
             };
+            let seat = super::SeatStream::new(seat_token.as_deref(), &source);
             let mut adapter = MessagesStream::new(model);
             for event in adapter.start() { yield Ok::<_, std::convert::Infallible>(axum::response::sse::Event::default().event(event["type"].as_str().unwrap()).data(event.to_string())); }
             while let Some(event) = source.next().await {
@@ -114,12 +111,7 @@ pub(crate) async fn handle_message_request(
                                 p.response.usage.as_ref()
                             }
                             crate::inference::ResponseEvent::Error(p) => {
-                                if let Some(token) = seat_token.as_deref() {
-                                    crate::inference::seat_usage::record_error(
-                                        token,
-                                        &p.error.message,
-                                    );
-                                }
+                                seat.record_error(&p.error.message);
                                 None
                             }
                             _ => None,
@@ -135,9 +127,7 @@ pub(crate) async fn handle_message_request(
                         let message = error.to_string();
                         let backend_error = super::BackendError::from(error);
                         let error_type = stream_error_kind(&backend_error);
-                        if let Some(token) = seat_token.as_deref() {
-                            crate::inference::seat_usage::record_error(token, &message);
-                        }
+                        seat.record_error(&message);
                         let mut error_obj = json!({"type":error_type, "message":message});
                         if let Some(status) = backend_error.sse_status_code() {
                             error_obj["status"] = json!(status.as_u16());
@@ -165,9 +155,7 @@ pub(crate) async fn handle_message_request(
             .into_response()
         }
         Err(error) => {
-            if let Some(token) = seat_token.as_deref() {
-                crate::inference::seat_usage::record_error(token, &error.to_string());
-            }
+            super::record_seat_error(seat_token.as_deref(), &error);
             super::map_backend_error(error)
         }
     }

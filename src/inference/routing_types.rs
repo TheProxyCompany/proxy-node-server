@@ -1,6 +1,7 @@
-//! Core inference routing types (`RouteKind`, `RouteAttempt`, `FailoverPolicy`, `is_local_provider`).
+//! Core inference routing types (`RouteKind`, `RouteAttempt`, `RouteFailure`, `RouteError`,
+//! `FailoverPolicy`, `is_local_provider`).
 
-use super::ModelId;
+use super::{InferenceError, ModelId};
 
 pub fn is_local_provider(provider: &str) -> bool {
     matches!(
@@ -37,6 +38,57 @@ pub struct RouteAttempt {
 impl RouteAttempt {
     pub fn label(&self) -> &str {
         self.provider.as_str()
+    }
+}
+
+/// What one route answered when it failed, as the gateway reports it to its callers.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RouteFailure {
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+}
+
+impl RouteFailure {
+    /// The route a stream opened on. It answered, so it has no status unless the stream breaks.
+    pub fn opened(attempt: &RouteAttempt) -> Self {
+        Self {
+            provider: attempt.provider.clone(),
+            status: None,
+            code: None,
+        }
+    }
+
+    pub fn new(attempt: &RouteAttempt, error: &InferenceError) -> Self {
+        Self {
+            provider: attempt.provider.clone(),
+            status: error.status_code(),
+            code: error.api_error_code().map(str::to_string),
+        }
+    }
+}
+
+/// A route plan's last error, with every route that failed on the way in the order tried.
+#[derive(Debug)]
+pub struct RouteError {
+    pub error: InferenceError,
+    pub routes: Vec<RouteFailure>,
+}
+
+impl From<InferenceError> for RouteError {
+    fn from(error: InferenceError) -> Self {
+        Self {
+            error,
+            routes: Vec::new(),
+        }
+    }
+}
+
+impl From<RouteError> for InferenceError {
+    fn from(failure: RouteError) -> Self {
+        failure.error
     }
 }
 

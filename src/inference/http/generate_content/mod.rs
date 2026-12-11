@@ -28,7 +28,9 @@ use serde_json::{Value, json};
 use crate::inference::ApiFormat;
 use crate::inference::http::backend::ListedModel;
 use crate::inference::http::json::{CancelOnDisconnect, open_stream_within_header_grace};
-use crate::inference::http::{BackendError, InferenceHttpState, ModelResolution, ReadyModel};
+use crate::inference::http::{
+    BackendError, InferenceHttpState, ModelResolution, ReadyModel, SeatStream,
+};
 
 #[path = "../generate_content_parse.rs"]
 mod parse;
@@ -206,9 +208,7 @@ pub(super) async fn handle_model_action(
                 .into_response()
             }
             Err(error) => {
-                if let Some(token) = seat_token.as_deref() {
-                    crate::inference::seat_usage::record_error(token, &error.to_string());
-                }
+                crate::inference::http::record_seat_error(seat_token.as_deref(), &error);
                 map_gemini_backend_error(error)
             }
         };
@@ -229,9 +229,7 @@ pub(super) async fn handle_model_action(
     {
         Ok(open_state) => open_state,
         Err(error) => {
-            if let Some(token) = seat_token.as_deref() {
-                crate::inference::seat_usage::record_error(token, &error.to_string());
-            }
+            crate::inference::http::record_seat_error(seat_token.as_deref(), &error);
             return map_gemini_backend_error(error);
         }
     };
@@ -242,20 +240,19 @@ pub(super) async fn handle_model_action(
                 Ok(pair) => pair,
                 Err(error) => {
                     let message = error.to_string();
-                    if let Some(token) = seat_token.as_deref() {
-                        crate::inference::seat_usage::record_error(token, &message);
-                    }
+                    crate::inference::http::record_seat_error(seat_token.as_deref(), &error);
                     let (code, status) = gemini_code_and_status_for_backend(&error);
                     let err_json = gemini_error_payload(code.as_u16(), status, &message);
                     yield Ok::<_, Infallible>(Event::default().data(err_json.to_string()));
                     return;
                 }
             };
+            let seat = SeatStream::new(seat_token.as_deref(), &source);
             let mut adapter = GeminiStreamAdapter::new(response_model_name);
             while let Some(next_item) = source.next().await {
                 match next_item {
                     Ok(event) => {
-                        record_event_seat_usage(seat_token.as_deref(), &event);
+                        record_event_seat_usage(seat_token.as_deref(), &seat, &event);
                         if matches!(event, ResponseEvent::Done) {
                             break;
                         }
@@ -266,9 +263,7 @@ pub(super) async fn handle_model_action(
                     Err(err) => {
                         let backend_err = BackendError::from(err);
                         let message = backend_err.to_string();
-                        if let Some(token) = seat_token.as_deref() {
-                            crate::inference::seat_usage::record_error(token, &message);
-                        }
+                        seat.record_error(&message);
                         adapter.mark_terminal();
                         let (code, status) = gemini_code_and_status_for_backend(&backend_err);
                         let err_json = gemini_error_payload(code.as_u16(), status, &message);
@@ -278,11 +273,8 @@ pub(super) async fn handle_model_action(
                 }
             }
             for chunk in adapter.finish() {
-                if let (Some(token), Some(msg)) = (
-                    seat_token.as_deref(),
-                    chunk.pointer("/error/message").and_then(Value::as_str),
-                ) {
-                    crate::inference::seat_usage::record_error(token, msg);
+                if let Some(msg) = chunk.pointer("/error/message").and_then(Value::as_str) {
+                    seat.record_error(msg);
                 }
                 yield Ok::<_, Infallible>(Event::default().data(chunk.to_string()));
             }
@@ -296,9 +288,7 @@ pub(super) async fn handle_model_action(
             Ok(pair) => pair,
             Err(error) => {
                 let message = error.to_string();
-                if let Some(token) = seat_token.as_deref() {
-                    crate::inference::seat_usage::record_error(token, &message);
-                }
+                crate::inference::http::record_seat_error(seat_token.as_deref(), &error);
                 let (code, status) = gemini_code_and_status_for_backend(&error);
                 let err_json = gemini_error_payload(code.as_u16(), status, &message);
                 yield Ok::<Bytes, Infallible>(Bytes::from(format!("[{err_json}]")));
@@ -307,11 +297,12 @@ pub(super) async fn handle_model_action(
         };
         yield Ok::<Bytes, Infallible>(Bytes::from_static(b"["));
         let mut first = true;
+        let seat = SeatStream::new(seat_token.as_deref(), &source);
         let mut adapter = GeminiStreamAdapter::new(response_model_name);
         while let Some(next_item) = source.next().await {
             match next_item {
                 Ok(event) => {
-                    record_event_seat_usage(seat_token.as_deref(), &event);
+                    record_event_seat_usage(seat_token.as_deref(), &seat, &event);
                     if matches!(event, ResponseEvent::Done) {
                         break;
                     }
@@ -328,9 +319,7 @@ pub(super) async fn handle_model_action(
                 Err(err) => {
                     let backend_err = BackendError::from(err);
                     let message = backend_err.to_string();
-                    if let Some(token) = seat_token.as_deref() {
-                        crate::inference::seat_usage::record_error(token, &message);
-                    }
+                    seat.record_error(&message);
                     adapter.mark_terminal();
                     let (code, status) = gemini_code_and_status_for_backend(&backend_err);
                     let err_json = gemini_error_payload(code.as_u16(), status, &message);
@@ -346,11 +335,8 @@ pub(super) async fn handle_model_action(
             }
         }
         for chunk in adapter.finish() {
-            if let (Some(token), Some(msg)) = (
-                seat_token.as_deref(),
-                chunk.pointer("/error/message").and_then(Value::as_str),
-            ) {
-                crate::inference::seat_usage::record_error(token, msg);
+            if let Some(msg) = chunk.pointer("/error/message").and_then(Value::as_str) {
+                seat.record_error(msg);
             }
             let serialized = if first {
                 first = false;

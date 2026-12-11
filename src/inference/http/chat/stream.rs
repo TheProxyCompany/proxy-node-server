@@ -1,5 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
+use crate::inference::http::SeatStream;
 
 pub(crate) async fn stream_chat_responses(
     state: Arc<InferenceHttpState>,
@@ -26,9 +27,7 @@ pub(crate) async fn stream_chat_responses(
     {
         Ok(open_state) => open_state,
         Err(error) => {
-            if let Some(token) = seat_token.as_deref() {
-                crate::inference::seat_usage::record_error(token, &error.to_string());
-            }
+            crate::inference::http::record_seat_error(seat_token.as_deref(), &error);
             return crate::inference::http::map_backend_error(error);
         }
     };
@@ -45,13 +44,14 @@ pub(crate) async fn stream_chat_responses(
                     error = %error,
                     "streaming /v1/chat/completions failed after SSE headers were flushed"
                 );
+                crate::inference::http::record_seat_error(seat_token.as_deref(), &error);
                 yield Ok(emit_stream_error(
                     &requested_model,
                     0,
                     stream_error_kind(&error),
                     error.sse_status_code(),
                     &error.to_string(),
-                    seat_token.as_deref(),
+                    None,
                     None,
                 ));
                 yield Ok(crate::inference::http::sse_data_event("[DONE]"));
@@ -60,7 +60,10 @@ pub(crate) async fn stream_chat_responses(
         };
 
         let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut seats = std::collections::HashMap::new();
         for (index, mut inference_stream, mut disconnect_guard) in indexed_streams {
+            let seat = SeatStream::new(seat_token.as_deref(), &inference_stream);
+            seats.insert(index, seat);
             let tx = tx.clone();
             tokio::spawn(async move {
                 loop {
@@ -106,7 +109,7 @@ pub(crate) async fn stream_chat_responses(
                             stream_error_kind(&backend_error),
                             backend_error.sse_status_code(),
                             &message,
-                            seat_token.as_deref(),
+                            seats.get(&index),
                             None,
                         ));
                     }
@@ -267,7 +270,7 @@ pub(crate) async fn stream_chat_responses(
                             &payload.error.error_type,
                             status,
                             &payload.error.message,
-                            seat_token.as_deref(),
+                            seats.get(&index),
                             usage,
                         ));
                     }
@@ -291,7 +294,7 @@ pub(crate) async fn stream_chat_responses(
                 "inference_error",
                 None,
                 "Model inference failed without an error detail.",
-                seat_token.as_deref(),
+                seats.get(&index),
                 usage,
             ));
         }
@@ -366,11 +369,11 @@ pub(crate) fn emit_stream_error(
     error_type: &str,
     status: Option<StatusCode>,
     message: &str,
-    seat_token: Option<&str>,
+    seat: Option<&SeatStream>,
     usage: Option<&crate::inference::responses_wire::ResponseUsage>,
 ) -> axum::response::sse::Event {
-    if let Some(token) = seat_token {
-        crate::inference::seat_usage::record_error(token, message);
+    if let Some(seat) = seat {
+        seat.record_error(message);
     }
     tracing::warn!(
         model = %requested_model,
