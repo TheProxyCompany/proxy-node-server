@@ -108,7 +108,12 @@ pub fn is_excluded_from_proxy_credits(value: &str) -> bool {
         .unwrap_or_default()
         .to_ascii_lowercase();
     // Keep in sync with ALLOWED_ASTRA_ON_PROXY_CREDITS_RE in proxy-web-services credits/pricing.ts.
-    const CREDITS_ALLOWED_ASTRA: &[&str] = &["gpt-6.2-astra", "gpt-6-2-astra"];
+    const CREDITS_ALLOWED_ASTRA: &[&str] = &[
+        "gpt-6.2-astra",
+        "gpt-6-2-astra",
+        "gpt-6.3-astra",
+        "gpt-6-3-astra",
+    ];
     if CREDITS_ALLOWED_ASTRA.contains(&slug.as_str()) {
         return false;
     }
@@ -458,4 +463,21 @@ pub fn paid_model(model: &ModelId) -> Result<ModelId, InferenceError> {
     paid.endpoint = None;
     paid.fallback_route = None;
     Ok(paid)
+}
+
+#[cfg(test)]
+mod gpt_6_3_astra_tests {
+    use super::is_excluded_from_proxy_credits;
+
+    #[test]
+    fn allows_gpt_6_2_and_6_3_astra_on_proxy_credits() {
+        assert!(!is_excluded_from_proxy_credits("gpt-6.2-astra"));
+        assert!(!is_excluded_from_proxy_credits("proxy-credits:openai/gpt-6.2-astra"));
+        assert!(!is_excluded_from_proxy_credits("gpt-6.3-astra"));
+        assert!(!is_excluded_from_proxy_credits("gpt-6-3-astra"));
+        assert!(!is_excluded_from_proxy_credits("proxy-credits:openai/gpt-6.3-astra"));
+        assert!(is_excluded_from_proxy_credits("gpt-6-astra"));
+        assert!(is_excluded_from_proxy_credits("gpt-6.3-astra-pro"));
+        assert!(is_excluded_from_proxy_credits("claude-fable-5-2"));
+    }
 }
