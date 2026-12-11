@@ -40,7 +40,7 @@ impl ProxyCreditsSigner {
         Self::at_origin(context, ORIGIN).await
     }
 
-    async fn at_origin(
+    pub async fn at_origin(
         context: &RemoteOrchardContext<impl crate::mesh_sync::host::MeshPoolHost>,
         origin: &str,
     ) -> Result<Self, InferenceError> {
