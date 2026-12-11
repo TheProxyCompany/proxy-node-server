@@ -47,9 +47,7 @@ fn ensure_resolved_media(source: &ImageSource) -> Result<(), String> {
     if let ImageSource::Url { url, .. } = source {
         let trimmed = url.trim();
         if trimmed.starts_with("proxy://") {
-            return Err(format!(
-                "Unresolved internal content reference `{trimmed}`: backing file is missing or unreadable in the active Proxy content directory"
-            ));
+            return Err(crate::inference::content_cache::unresolved_internal_media_error(trimmed));
         }
     }
     Ok(())
