@@ -42,7 +42,9 @@ pub fn strip_openrouter_tier_suffix(value: &str) -> &str {
     let trimmed = value.trim();
     for suffix in [":free", ":extended"] {
         if trimmed.len() > suffix.len()
-            && trimmed[trimmed.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+            && trimmed
+                .get(trimmed.len() - suffix.len()..)
+                .is_some_and(|end| end.eq_ignore_ascii_case(suffix))
         {
             return &trimmed[..trimmed.len() - suffix.len()];
         }
@@ -96,29 +98,23 @@ fn is_bare_model_version_slug(value: &str) -> bool {
 }
 
 pub fn is_excluded_from_proxy_credits(value: &str) -> bool {
-    let stripped = strip_openrouter_tier_suffix(
-        value
-            .trim()
-            .strip_prefix(MODEL_PREFIX)
-            .unwrap_or(value.trim()),
-    );
-    let slug = stripped
-        .rsplit('/')
+    use std::sync::LazyLock;
+    static ALLOWED: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"^gpt-6[.p-][23]-astra$").unwrap());
+    static EXCLUDED: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"^(?:gpt-[-._a-z0-9]*-astra|claude-fable)[-._a-z0-9]*$").unwrap()
+    });
+    let trimmed = value.trim();
+    let unprefixed = trimmed
+        .get(..MODEL_PREFIX.len())
+        .filter(|prefix| prefix.eq_ignore_ascii_case(MODEL_PREFIX))
+        .map_or(trimmed, |_| &trimmed[MODEL_PREFIX.len()..]);
+    let slug = strip_openrouter_tier_suffix(unprefixed)
+        .rsplit(['/', ':'])
         .next()
         .unwrap_or_default()
         .to_ascii_lowercase();
-    // Keep in sync with ALLOWED_ASTRA_ON_PROXY_CREDITS_RE in proxy-web-services credits/pricing.ts.
-    const CREDITS_ALLOWED_ASTRA: &[&str] = &[
-        "gpt-6.2-astra",
-        "gpt-6-2-astra",
-        "gpt-6.3-astra",
-        "gpt-6-3-astra",
-    ];
-    if CREDITS_ALLOWED_ASTRA.contains(&slug.as_str()) {
-        return false;
-    }
-    slug.starts_with("claude-fable")
-        || (slug.starts_with("gpt-") && (slug.ends_with("-astra") || slug.contains("-astra-")))
+    !ALLOWED.is_match(&slug) && EXCLUDED.is_match(&slug)
 }
 
 fn ensure_allowed_on_proxy_credits(raw: &str, qualified: &str) -> Result<String, InferenceError> {

@@ -174,12 +174,13 @@ pub(super) async fn handle_model_action(
         Err(response) => return response,
     };
 
-    let inference_request = match build_inference_request(&model, &body) {
+    let mut inference_request = match build_inference_request(&model, &body) {
         Ok(req) => req,
         Err(msg) => {
             return gemini_error_response(StatusCode::BAD_REQUEST, "INVALID_ARGUMENT", msg);
         }
     };
+    inference_request.seat_participant = seat_participant.map(str::to_owned);
 
     state
         .backend

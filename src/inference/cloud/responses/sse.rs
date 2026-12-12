@@ -83,6 +83,7 @@ pub fn parse_sse_event(
                     .filter(|s| !s.is_empty());
                 if error_type.is_some() || message.is_some() {
                     events.push(Ok(ResponseEvent::Error(StreamErrorEvent {
+                        usage: None,
                         sequence_number: next_sequence(sequence_number),
                         error: StreamErrorDetail {
                             error_type: error_type.unwrap_or_else(|| "response_failed".to_string()),
@@ -335,6 +336,12 @@ pub fn parse_sse_event(
                 })
                 .unwrap_or_else(|| "stream_error".to_string());
             events.push(Ok(ResponseEvent::Error(StreamErrorEvent {
+                usage: json
+                    .get("usage")
+                    .filter(|value| {
+                        value["request_id"].is_string() && value["billed_cost_usd"].is_number()
+                    })
+                    .and_then(|value| serde_json::from_value(value.clone()).ok()),
                 sequence_number: next_sequence(sequence_number),
                 error: StreamErrorDetail {
                     message,

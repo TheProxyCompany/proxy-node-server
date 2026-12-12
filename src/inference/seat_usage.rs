@@ -2,14 +2,17 @@
 //! whose harness routes model calls through the local inference gateway.
 
 use once_cell::sync::Lazy;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 
 const SEAT_TOKEN_PREFIX: &str = "seat-";
 const MAX_TRACKED_CREDITS_REQUESTS: usize = 1024;
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct SeatUsage {
+    seen_requests: HashSet<String>,
+    pub settled_requests: std::collections::BTreeMap<String, f64>,
+    pub cost_usd: Option<f64>,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cached_input_tokens: u64,
@@ -20,8 +23,6 @@ pub struct SeatUsage {
 }
 
 /// Strictly what the local gateway observed on a 2xx Proxy Credits SSE stream.
-/// Terminal SSE usage is a token-count receipt, not a server payment settlement
-/// confirmation (server hold settlement happens asynchronously in `credits/ledger.ts`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum CreditsStreamObservation {
@@ -149,22 +150,41 @@ pub fn drain_error(participant_id: &str) -> Option<String> {
 }
 
 /// Record one gateway response's usage against a bearer token.
-pub fn record(
-    bearer_token: &str,
-    input_tokens: u64,
-    output_tokens: u64,
-    cached_input_tokens: u64,
-    reasoning_tokens: u64,
-) {
+pub fn record(bearer_token: &str, usage: &super::responses_wire::ResponseUsage) {
     if !bearer_token.starts_with(SEAT_TOKEN_PREFIX) {
         return;
     }
     if let Ok(mut ledger) = LEDGER.lock() {
         let entry = ledger.entry(bearer_token.to_string()).or_default();
+        if let Some(id) = usage.request_id.as_ref().filter(|id| !id.is_empty()) {
+            if let Some(cost) = usage
+                .billed_cost_usd
+                .filter(|cost| cost.is_finite() && *cost >= 0.0)
+            {
+                entry.settled_requests.entry(id.clone()).or_insert(cost);
+            }
+            if !entry.seen_requests.insert(id.clone()) {
+                return;
+            }
+        }
+        let input_tokens = u64::from(usage.input_tokens);
+        let output_tokens = u64::from(usage.output_tokens);
+        if let Some(cost) = usage
+            .cost_usd
+            .filter(|cost| cost.is_finite() && *cost >= 0.0)
+        {
+            entry.cost_usd = Some(entry.cost_usd.unwrap_or(0.0) + cost);
+        }
         entry.input_tokens += input_tokens;
         entry.output_tokens += output_tokens;
-        entry.cached_input_tokens += cached_input_tokens;
-        entry.reasoning_tokens += reasoning_tokens;
+        entry.cached_input_tokens += usage
+            .input_tokens_details
+            .as_ref()
+            .map_or(0, |details| u64::from(details.cached_tokens));
+        entry.reasoning_tokens += usage
+            .output_tokens_details
+            .as_ref()
+            .map_or(0, |details| u64::from(details.reasoning_tokens));
         if input_tokens > 0 || output_tokens > 0 {
             entry.context_tokens = Some(input_tokens.saturating_add(output_tokens));
         }
@@ -298,6 +318,14 @@ pub fn commit_credits_observations(
         }
     }
     store.prune_acknowledged_history();
+}
+
+pub fn snapshot(participant_id: &str) -> Option<SeatUsage> {
+    LEDGER
+        .lock()
+        .ok()?
+        .get(&seat_token(participant_id))
+        .cloned()
 }
 
 /// Take and clear the accumulated usage for a seat.

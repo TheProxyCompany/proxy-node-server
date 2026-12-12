@@ -38,6 +38,10 @@ pub(crate) fn parse_sse_event(
             .as_str()
             .unwrap_or("Unknown error")
             .to_string();
+        if json["usage"]["billed_cost_usd"].is_number() {
+            merge_usage(&mut state.usage, json.get("usage"));
+            events.push(Ok(ProviderChunk::Usage(normalized_usage(&state.usage))));
+        }
         events.push(Ok(ProviderChunk::Error {
             error_type,
             message,
@@ -137,7 +141,9 @@ pub(crate) fn parse_sse_event(
             let delta = &json["delta"];
             merge_usage(&mut state.usage, json.get("usage"));
 
-            let stop_reason = delta["stop_reason"].as_str().unwrap_or("stop");
+            let Some(stop_reason) = delta["stop_reason"].as_str() else {
+                return events;
+            };
             let finish_reason = match stop_reason {
                 "end_turn" | "stop" => ProviderFinishReason::Stop,
                 "max_tokens" => ProviderFinishReason::Length,
@@ -161,7 +167,13 @@ pub(crate) fn parse_sse_event(
             events.push(Ok(ProviderChunk::Started));
         }
 
-        "message_stop" | "ping" => {}
+        "message_stop" if json["usage"]["billed_cost_usd"].is_number() => {
+            merge_usage(&mut state.usage, json.get("usage"));
+            events.push(Ok(ProviderChunk::Done {
+                usage: normalized_usage(&state.usage),
+                finish_reason: ProviderFinishReason::Stop,
+            }));
+        }
 
         _ => {}
     }
@@ -190,6 +202,13 @@ pub(crate) fn merge_usage(current: &mut ProviderUsage, usage: Option<&Value>) {
     current.input_tokens = usage["input_tokens"]
         .as_u64()
         .unwrap_or(current.input_tokens);
+    if let (Some(id), Some(cost)) = (
+        usage["request_id"].as_str(),
+        usage["billed_cost_usd"].as_f64(),
+    ) {
+        current.request_id = Some(id.to_owned());
+        current.billed_cost_usd = Some(cost);
+    }
     current.output_tokens = usage["output_tokens"]
         .as_u64()
         .unwrap_or(current.output_tokens);

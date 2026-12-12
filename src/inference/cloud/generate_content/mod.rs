@@ -276,10 +276,10 @@ pub async fn stream_proxy_credits(
     let initial_request =
         build_request_for_endpoint(&request, Some(PROXY_CREDITS_ENDPOINT_KEY), false);
     let body = serde_json::to_value(&initial_request)?;
-    let first_response = signer.post_json(http, &path, &[], &body).await?;
+    let (first_id, first_response) = signer.post_json(http, &path, &[], &body).await?;
 
-    let response = if first_response.status().is_success() {
-        first_response
+    let (request_id, response) = if first_response.status().is_success() {
+        (first_id, first_response)
     } else {
         let first_status = first_response.status().as_u16();
         let first_error = first_response.text().await.unwrap_or_default();
@@ -298,9 +298,9 @@ pub async fn stream_proxy_credits(
             ));
         };
         let retry_body = serde_json::to_value(&retry_request)?;
-        let retry_response = signer.post_json(http, &path, &[], &retry_body).await?;
+        let (retry_id, retry_response) = signer.post_json(http, &path, &[], &retry_body).await?;
         if retry_response.status().is_success() {
-            retry_response
+            (retry_id, retry_response)
         } else {
             let retry_status = retry_response.status().as_u16();
             let retry_error = retry_response.text().await.unwrap_or_default();
@@ -312,8 +312,35 @@ pub async fn stream_proxy_credits(
         }
     };
 
+    let guard = crate::inference::cloud::ProxyCreditsStreamGuard::arm(
+        request.seat_participant.as_deref(),
+        &request_id,
+    );
     let model = request.model.name.clone();
-    let provider_rx = spawn_sse_parser(response, parse_sse_event).await;
+    let provider_rx = crate::inference::cloud::spawn_sse_parser_with_guard(
+        response,
+        Some(guard),
+        |event_type, data, mut guard| {
+            let chunks = parse_sse_event(event_type, data);
+            if let Some(guard) = guard.as_deref_mut() {
+                for chunk in &chunks {
+                    match chunk {
+                        Ok(ProviderChunk::Usage(u)) if u.billed_cost_usd.is_some() => {
+                            guard.mark_usage(u.input_tokens, u.output_tokens);
+                        }
+                        Ok(ProviderChunk::Done { usage, .. })
+                            if usage.billed_cost_usd.is_some() =>
+                        {
+                            guard.mark_usage(usage.input_tokens, usage.output_tokens);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            chunks
+        },
+    )
+    .await;
     Ok(adapt_provider_stream(model, provider_rx))
 }
 
