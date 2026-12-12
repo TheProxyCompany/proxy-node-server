@@ -43,6 +43,8 @@ pub enum HostError {
     Forbidden,
     #[error("runtime acceptance is unknown; retry the same input id")]
     AcceptanceUnknown,
+    #[error("pending input authority changed; submit a newly authorized input")]
+    AuthorityRefused,
     #[error("runtime rejected input: {0}")]
     Rejected(String),
     #[error("agent process stopped")]
@@ -210,7 +212,7 @@ pub(super) struct ProcessState {
 
 type Acknowledgements = HashMap<String, Vec<oneshot::Sender<Result<Value, String>>>>;
 
-pub use event_log::CleanupReceiptState;
+pub use event_log::{CleanupReceiptState, clears_host_stop, host_stop_message};
 
 pub(super) struct HostLease(pub(super) File);
 

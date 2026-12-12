@@ -137,9 +137,31 @@ pub struct EventSubscription {
     pub(super) updates: watch::Receiver<u64>,
     pub(super) reader: BufReader<File>,
     pub(super) after_sequence: u64,
+    pub(super) initial_stop: Option<String>,
 }
 
 impl EventSubscription {
+    pub fn latest_sequence(&self) -> u64 {
+        *self.updates.borrow()
+    }
+
+    pub fn is_caught_up(&self) -> bool {
+        self.after_sequence >= self.latest_sequence()
+    }
+
+    pub fn initial_stop(&self) -> Option<&str> {
+        self.initial_stop.as_deref()
+    }
+
+    pub fn take_initial_stop(&mut self) -> Option<String> {
+        self.initial_stop.take()
+    }
+
+    pub fn latest_sequence_and_stop(&self) -> (u64, Option<String>) {
+        let log = self.agent.log.lock().unwrap();
+        (log.sequence, log.terminal_stop.clone())
+    }
+
     pub async fn recv(&mut self) -> Result<HostEvent, HostError> {
         loop {
             {
