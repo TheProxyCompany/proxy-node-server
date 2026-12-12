@@ -231,6 +231,7 @@ pub(super) const REPLICATED_TABLES: &[(&str, &[&str])] = &[
     ("sequences", &["id"]),
     ("message_attachments", &["id"]),
     ("party_reactions", &["id"]),
+    ("proxy_ing_mail", &["id"]),
 ];
 
 pub const RESTORE_BACKFILL_MARKER_KEY: &str = "restore.pending_backfill";
