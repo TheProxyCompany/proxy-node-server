@@ -70,6 +70,24 @@ pub trait RowSyncHost {
         is_delete: bool,
     ) -> Result<(), SqliteError>;
 
+    fn on_agent_file_written_in_txn(
+        &self,
+        _conn: &rusqlite::Connection,
+        _agent_id: &str,
+        _path: &str,
+        _is_delete: bool,
+    ) -> Result<(), SqliteError> {
+        Ok(())
+    }
+
+    fn on_agent_row_written_in_txn(
+        &self,
+        _conn: &rusqlite::Connection,
+        _agent_id: &str,
+    ) -> Result<(), SqliteError> {
+        Ok(())
+    }
+
     fn on_row_written_in_txn(
         &self,
         op: &ProxyDbOp,
