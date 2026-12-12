@@ -12,6 +12,8 @@ use std::task::{Context, Poll};
 use tokio::sync::mpsc;
 
 pub use crate::inference::responses_wire::TurnUsageExtras;
+pub use crate::inference::stream_observer::StreamCompletionOutcome;
+use crate::inference::stream_observer::{StreamCompletionTracker, extract_wire_error_detail};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct InferenceStreamTurnMetadata {
@@ -60,6 +62,7 @@ pub struct InferenceStream {
     inner: InferenceStreamInner,
     metadata: InferenceStreamMetadataHandle,
     cancel: Option<CancelFn>,
+    completion: StreamCompletionTracker,
 }
 
 enum InferenceStreamInner {
@@ -90,6 +93,7 @@ impl InferenceStream {
             inner: InferenceStreamInner::Local(rx),
             metadata,
             cancel: None,
+            completion: StreamCompletionTracker::default(),
         }
     }
 
@@ -99,6 +103,7 @@ impl InferenceStream {
             inner: InferenceStreamInner::Local(rx),
             metadata: InferenceStreamMetadataHandle::default(),
             cancel: Some(cancel),
+            completion: StreamCompletionTracker::default(),
         }
     }
 
@@ -118,6 +123,7 @@ impl InferenceStream {
             inner: InferenceStreamInner::Cloud(rx),
             metadata,
             cancel: None,
+            completion: StreamCompletionTracker::default(),
         }
     }
 
@@ -128,6 +134,7 @@ impl InferenceStream {
             inner: InferenceStreamInner::Empty,
             metadata: InferenceStreamMetadataHandle::default(),
             cancel: None,
+            completion: StreamCompletionTracker::default(),
         }
     }
 
@@ -148,6 +155,16 @@ impl InferenceStream {
         self
     }
 
+    /// Observe the terminal outcome at the consumer boundary (at most once,
+    /// either when the consumer reads the terminal frame or on `Drop`).
+    pub fn with_completion_observer(
+        mut self,
+        observer: impl FnOnce(StreamCompletionOutcome) + Send + 'static,
+    ) -> Self {
+        self.completion.set_observer(Box::new(observer));
+        self
+    }
+
     /// Get the next event from the stream.
     pub async fn next(&mut self) -> Option<Result<ResponseEvent, InferenceError>> {
         futures::StreamExt::next(self).await
@@ -162,6 +179,7 @@ impl InferenceStream {
             prefix: Default::default(),
             metadata,
             cancel: None,
+            completion: StreamCompletionTracker::default(),
         }
     }
 
@@ -173,17 +191,24 @@ impl InferenceStream {
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<ResponseFrame, InferenceError>>> {
-        if let Some(frame) = self.prefix.pop_front() {
-            return Poll::Ready(Some(Ok(frame)));
-        }
-        match &mut self.inner {
-            InferenceStreamInner::Local(rx) => rx.poll_recv(cx).map(|v| v.map(|e| Ok(e.into()))),
-            InferenceStreamInner::Cloud(rx) => {
-                rx.poll_recv(cx).map(|v| v.map(|e| e.map(Into::into)))
+        let poll = if let Some(frame) = self.prefix.pop_front() {
+            Poll::Ready(Some(Ok(frame)))
+        } else {
+            match &mut self.inner {
+                InferenceStreamInner::Local(rx) => {
+                    rx.poll_recv(cx).map(|v| v.map(|e| Ok(e.into())))
+                }
+                InferenceStreamInner::Cloud(rx) => {
+                    rx.poll_recv(cx).map(|v| v.map(|e| e.map(Into::into)))
+                }
+                InferenceStreamInner::Responses(rx) => rx.poll_recv(cx),
+                InferenceStreamInner::Empty => Poll::Ready(None),
             }
-            InferenceStreamInner::Responses(rx) => rx.poll_recv(cx),
-            InferenceStreamInner::Empty => Poll::Ready(None),
+        };
+        if let Poll::Ready(ref item) = poll {
+            self.completion.observe_frame(item);
         }
+        poll
     }
 
     /// Wait for the first upstream event before committing the stream to a
@@ -197,7 +222,7 @@ impl InferenceStream {
         open_timeout: std::time::Duration,
     ) -> Result<(), InferenceError> {
         let mut buffered = std::collections::VecDeque::new();
-        let mut failed_response_id: Option<String> = None;
+        let mut failed_detail: Option<(String, String)> = None;
         let outcome = tokio::time::timeout(open_timeout, async {
             while let Some(item) = self.next_frame().await {
                 let frame = item?;
@@ -206,7 +231,17 @@ impl InferenceStream {
                         buffered.push_back(frame);
                     }
                     Some(ResponseEvent::ResponseFailed(e)) => {
-                        failed_response_id = Some(e.response.id.clone());
+                        failed_detail = Some(
+                            extract_wire_error_detail(frame.wire.as_ref()).unwrap_or_else(|| {
+                                (
+                                    "response_failed".to_string(),
+                                    format!(
+                                        "Upstream response {} failed before output",
+                                        e.response.id
+                                    ),
+                                )
+                            }),
+                        );
                     }
                     Some(ResponseEvent::Error(err)) => {
                         return Err(InferenceError::from_stream_error(
@@ -215,11 +250,8 @@ impl InferenceStream {
                         ));
                     }
                     Some(ResponseEvent::Done) => {
-                        if let Some(id) = failed_response_id.take() {
-                            return Err(InferenceError::from_stream_error(
-                                "response_failed",
-                                format!("Upstream response {id} failed before output"),
-                            ));
+                        if let Some((code, msg)) = failed_detail.take() {
+                            return Err(InferenceError::from_stream_error(&code, msg));
                         }
                         return Err(InferenceError::StreamParse(
                             "Upstream stream ended before emitting a response event".to_string(),
@@ -231,11 +263,8 @@ impl InferenceStream {
                     }
                 }
             }
-            if let Some(id) = failed_response_id {
-                return Err(InferenceError::from_stream_error(
-                    "response_failed",
-                    format!("Upstream response {id} failed before output"),
-                ));
+            if let Some((code, msg)) = failed_detail {
+                return Err(InferenceError::from_stream_error(&code, msg));
             }
             Err(InferenceError::StreamParse(
                 "Upstream stream ended before emitting a response event".to_string(),
@@ -280,12 +309,16 @@ impl InferenceStream {
         let mut terminal_snapshot: Option<ResponseSnapshot> = None;
         let mut terminal_status: Option<OutputStatus> = None;
         let mut stream_error: Option<StreamErrorEvent> = None;
+        let mut failed_wire_error: Option<(String, String)> = None;
 
         while let Some(result) = self.next_frame().await {
             let frame = result?;
             let Some(event) = frame.event else {
                 continue;
             };
+            if matches!(event, ResponseEvent::ResponseFailed(_)) {
+                failed_wire_error = extract_wire_error_detail(frame.wire.as_ref());
+            }
             if matches!(
                 event,
                 ResponseEvent::ResponseCompleted(_)
@@ -340,9 +373,12 @@ impl InferenceStream {
                     code: err.error.error_type,
                     message: err.error.message,
                 },
-                None => ResponseError {
-                    code: "response_failed".to_string(),
-                    message: format!("Upstream response {} failed before output", snapshot.id),
+                None => match failed_wire_error {
+                    Some((code, message)) => ResponseError { code, message },
+                    None => ResponseError {
+                        code: "response_failed".to_string(),
+                        message: format!("Upstream response {} failed before output", snapshot.id),
+                    },
                 },
             };
             if !accepted {
@@ -413,5 +449,11 @@ impl Stream for InferenceStream {
                 None => return Poll::Ready(None),
             }
         }
+    }
+}
+
+impl Drop for InferenceStream {
+    fn drop(&mut self) {
+        self.completion.settle_on_drop();
     }
 }
