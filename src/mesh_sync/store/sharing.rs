@@ -104,8 +104,8 @@ pub fn audience_subject(row: &ProxyDbOp) -> Option<(&str, &str)> {
     {
         return None;
     }
-    if let Mutation::Upsert { columns } = &row.mutation {
-        if columns.len() != 3
+    if let Mutation::Upsert { columns } = &row.mutation
+        && (columns.len() != 3
             || ![("element_id", id), ("field", field)]
                 .iter()
                 .all(|(name, value)| {
@@ -117,10 +117,9 @@ pub fn audience_subject(row: &ProxyDbOp) -> Option<(&str, &str)> {
             || !columns.iter().any(|col| {
                 col.name == "audience"
                     && matches!(&col.value, Scalar::Text(value) if valid_audience(value))
-            })
-        {
-            return None;
-        }
+            }))
+    {
+        return None;
     }
     Some((id, field))
 }
