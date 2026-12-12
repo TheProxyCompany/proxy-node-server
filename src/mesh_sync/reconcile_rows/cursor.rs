@@ -9,6 +9,9 @@ use crate::sqlite::rows::{ROW_RECONCILE_REPAIR_VERSION, RowReconcileCursor};
 
 const RESTORE_GATE_TIMEOUT: chrono::Duration = chrono::Duration::minutes(10);
 
+/// A pairing awaiting feed confirmation: wait for its drain, but grant no authority.
+pub const TRUST_SUSPENDED: i64 = 2;
+
 /// Whether this device has completed the current row-store repair. A restore
 /// marker always wins over the completion marker; old snapshots can contain a
 /// copied `schema_meta` value, while their oplog was intentionally excluded.
@@ -128,10 +131,12 @@ pub fn restore_backfill_gate_open(
     let conn = db.sqlite_conn();
     let peers: Vec<String> = {
         let mut stmt = conn
-            .prepare("SELECT device_id FROM devices WHERE trusted = 1 AND device_id != ?1")
+            .prepare("SELECT device_id FROM devices WHERE trusted IN (1, ?2) AND device_id != ?1")
             .map_err(|e| SqliteError::Other(format!("restore gate peers prepare: {e}")))?;
         let rows = stmt
-            .query_map(params![local_device.to_hex()], |row| row.get(0))
+            .query_map(params![local_device.to_hex(), TRUST_SUSPENDED], |row| {
+                row.get(0)
+            })
             .map_err(|e| SqliteError::Other(format!("restore gate peers query: {e}")))?;
         rows.collect::<Result<_, _>>()
             .map_err(|e| SqliteError::Other(format!("restore gate peers row: {e}")))?
