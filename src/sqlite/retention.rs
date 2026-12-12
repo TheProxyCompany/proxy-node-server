@@ -333,15 +333,8 @@ pub fn safe_relay_floor_with_ttl(
     horizon: Duration,
     peer_ack_ttl: Duration,
 ) -> Result<CompactionBounds, GCError> {
-    let peers: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM devices
-             WHERE trusted = 1 AND device_id != ?1
-               AND COALESCE(introduced_by, '') != 'local-history'",
-            params![local_device.to_hex()],
-            |row| row.get(0),
-        )
-        .map_err(|e| GCError::Other(format!("compaction peer count: {e}")))?;
+    let paired = super::retention_pins::paired_devices(conn, local_device)?;
+    let peers = paired.len() as i64;
     let now = chrono::Utc::now();
     let cutoff = now.timestamp() - horizon.as_secs() as i64;
     let horizon_hlc_max = if cutoff > 0 {
@@ -366,9 +359,9 @@ pub fn safe_relay_floor_with_ttl(
     let ack_ttl = horizon.min(peer_ack_ttl);
     let ack_cutoff_secs = now.timestamp() - ack_ttl.as_secs() as i64;
     let dormant_before = (now - chrono::Duration::seconds(ack_ttl.as_secs() as i64)).to_rfc3339();
-    let active_ack = coverage::min_peer_ack_with_ttl(
+    let active_ack = coverage::minimum_ack_for_peers(
         conn,
-        local_device,
+        &paired,
         &epoch,
         Some(&dormant_before),
         Some(ack_cutoff_secs),

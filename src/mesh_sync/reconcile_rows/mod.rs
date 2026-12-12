@@ -52,7 +52,7 @@ pub use crate::sqlite::rows::{
 use cursor::{REPLICATED_TABLES, load_row_reconcile_cursor, save_row_reconcile_cursor};
 pub use cursor::{
     RESTORE_BACKFILL_MARKER_KEY, ROW_RECONCILE_CURSOR_KEY, ROW_RECONCILE_VERSION_KEY,
-    mark_row_reconcile_complete, note_peer_drained, restore_backfill_gate_open,
+    TRUST_SUSPENDED, mark_row_reconcile_complete, note_peer_drained, restore_backfill_gate_open,
     row_reconcile_complete,
 };
 use filters::{for_each_live_row, skip_derived_row};

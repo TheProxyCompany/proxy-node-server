@@ -55,8 +55,8 @@ pub use pull_policy::{
 };
 pub use reconcile_rows::{
     RESTORE_BACKFILL_MARKER_KEY, ROW_RECONCILE_CURSOR_KEY, ROW_RECONCILE_REPAIR_VERSION,
-    ROW_RECONCILE_VERSION_KEY, RowSweep, RowSweepStep, note_peer_drained, reconcile_rows,
-    reconcile_rows_pooled, reconcile_rows_pooled_step, restore_backfill_gate_open,
+    ROW_RECONCILE_VERSION_KEY, RowSweep, RowSweepStep, TRUST_SUSPENDED, note_peer_drained,
+    reconcile_rows, reconcile_rows_pooled, reconcile_rows_pooled_step, restore_backfill_gate_open,
     row_reconcile_complete,
 };
 
