@@ -278,7 +278,12 @@ fn project_row(
             {
                 Ok(_) => Ok(RowWrite::Changed),
                 Err(rusqlite::Error::SqliteFailure(error, _))
-                    if error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
+                    if error.code == rusqlite::ErrorCode::ConstraintViolation
+                        && !matches!(
+                            error.extended_code,
+                            rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY
+                                | rusqlite::ffi::SQLITE_CONSTRAINT_PINNED
+                        ) =>
                 {
                     Ok(RowWrite::Refused)
                 }

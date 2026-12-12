@@ -1,5 +1,3 @@
-#![cfg(feature = "node-host")]
-
 use proxy_node_server::content_store::storage;
 use proxy_node_server::mesh_sync::{
     NodeRowStore, RowSyncHost, reconcile_rows::remote_write_allowed_kind,
@@ -340,12 +338,21 @@ fn sqlite_writer_uses_schema_primary_key_order_and_complete_row_identity() {
     let connection = Connection::open_in_memory().unwrap();
     connection
         .execute_batch(
-            "CREATE TABLE samples (page TEXT, book TEXT, PRIMARY KEY (book, page)) WITHOUT ROWID",
+            "CREATE TABLE samples (page TEXT, book TEXT, PRIMARY KEY (book, page)) WITHOUT ROWID;
+             CREATE TABLE books (name TEXT PRIMARY KEY) WITHOUT ROWID;
+             CREATE TABLE pages (label TEXT);
+             CREATE TRIGGER catalog BEFORE INSERT ON samples BEGIN
+               INSERT INTO books VALUES (NEW.book);
+               INSERT INTO pages(rowid,label) VALUES (NEW.page, NEW.book); END;",
         )
         .unwrap();
     let tables = &["samples"];
-    let example = row("samples", &[("book", "atlas"), ("page", "one")], &[]);
+    let example = row("samples", &[("book", "atlas"), ("page", "1")], &[]);
     assert!(write_row(&connection, &example, tables).unwrap());
+    for (book, page) in [("atlas", "2"), ("guide", "1")] {
+        let next = row("samples", &[("book", book), ("page", page)], &[]);
+        assert!(!write_row(&connection, &next, tables).unwrap());
+    }
     let mut incomplete = example.clone();
     incomplete.key.pop();
     let mut reversed = example.clone();
