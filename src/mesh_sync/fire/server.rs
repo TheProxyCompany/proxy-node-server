@@ -288,8 +288,8 @@ where
 /// body through untouched.
 #[derive(Debug)]
 pub enum FireSendError {
-    /// No connection to the peer could be opened, so it never saw the
-    /// request. The device is offline or its listener is down.
+    /// Could not connect, or the relay reported an unavailable origin for a
+    /// start carrying a stable operation ID.
     Unreachable(String),
     /// The request never completed at the HTTP layer after connecting: TLS,
     /// timeout, response decode, or a reset mid-stream. The peer may have
@@ -304,10 +304,8 @@ pub enum FireSendError {
 }
 
 impl FireSendError {
-    /// Whether the peer is known not to have started the party, so the same
-    /// request can be sent again: nothing left this device, the peer was never
-    /// reached, it refused before dispatch (409, which heals when its copy of
-    /// the party catches up), or a relay asked for a pause (429).
+    /// Whether to retry the operation. A relay response does not prove that
+    /// dispatch never happened; retrying it relies on receiver deduplication.
     pub fn safe_to_resend(&self) -> bool {
         match self {
             FireSendError::Unreachable(_) | FireSendError::Other(_) => true,
@@ -380,6 +378,16 @@ pub async fn post_signed_envelope(
     label: &str,
     bytes: Vec<u8>,
 ) -> Result<serde_json::Value, FireSendError> {
+    let response = send_envelope(base_url, route, label, bytes).await?;
+    decode_response(response, label, false).await
+}
+
+async fn send_envelope(
+    base_url: &str,
+    route: &str,
+    label: &str,
+    bytes: Vec<u8>,
+) -> Result<reqwest::Response, FireSendError> {
     // A device that is off drops the connection attempt without refusing it.
     // The connect timeout ends that wait as a connect failure (`Unreachable`),
     // before any byte of the request is sent.
@@ -390,7 +398,7 @@ pub async fn post_signed_envelope(
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|error| SqliteError::Other(format!("{label} client: {error}")))?;
-    let response = client
+    client
         .post(format!("{}{route}", base_url.trim_end_matches('/')))
         .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
         .body(bytes)
@@ -402,12 +410,33 @@ pub async fn post_signed_envelope(
             } else {
                 FireSendError::Transport(error.to_string())
             }
-        })?;
+        })
+}
+
+async fn decode_response(
+    response: reqwest::Response,
+    label: &str,
+    has_operation_id: bool,
+) -> Result<serde_json::Value, FireSendError> {
     let status = response.status();
-    let body: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|error| FireSendError::Transport(format!("{label} response decode: {error}")))?;
+    if has_operation_id && matches!(status.as_u16(), 502 | 503 | 521..=523) {
+        return Err(FireSendError::Unreachable(format!(
+            "gateway answered {status} for the device"
+        )));
+    }
+    let body: serde_json::Value = response.json().await.map_err(|error| {
+        if has_operation_id && status.is_client_error() {
+            FireSendError::Rejected {
+                status,
+                detail: status
+                    .canonical_reason()
+                    .unwrap_or("request rejected")
+                    .into(),
+            }
+        } else {
+            FireSendError::Transport(format!("{label} response decode: {error}"))
+        }
+    })?;
     if !status.is_success() {
         let detail = body
             .get("error")
@@ -428,5 +457,6 @@ pub async fn send_fire_request(
     request: &FireRequest,
 ) -> Result<serde_json::Value, FireSendError> {
     let bytes = seal_fire_request(identity, clock, request)?;
-    post_signed_envelope(base_url, START_ROUTE, "start", bytes).await
+    let response = send_envelope(base_url, START_ROUTE, "start", bytes).await?;
+    decode_response(response, "start", request.operation_id.is_some()).await
 }
