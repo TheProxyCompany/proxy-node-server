@@ -3,6 +3,16 @@ use super::*;
 #[test]
 fn sparse_party_rows_survive_reordering_cache_loss_and_compaction() {
     let author = DeviceIdentity::generate();
+    let Mutation::Upsert { mut columns } = upsert("direct", "Initial", Value::Null, 0) else {
+        unreachable!()
+    };
+    for name in ["created_at", "updated_at"] {
+        columns.push(Column {
+            name: name.into(),
+            value: Scalar::Text("2026-12-01".into()),
+        });
+    }
+    let initial = seal(&author, 6, Mutation::Upsert { columns });
     let party = seal(
         &author,
         10,
@@ -20,12 +30,26 @@ fn sparse_party_rows_survive_reordering_cache_loss_and_compaction() {
         name: "parent_id".into(),
         value: Scalar::Text("project".into()),
     });
+    columns.push(Column {
+        name: "updated_at".into(),
+        value: Scalar::Text("2026-12-11".into()),
+    });
     let direct = seal(&author, 30, Mutation::Upsert { columns });
     let delete = seal(&author, 5, Mutation::Delete);
-    for ops in [[&party, &direct], [&direct, &party]] {
+    for ops in [
+        [&initial, &party, &direct],
+        [&initial, &direct, &party],
+        [&party, &direct, &initial],
+        [&direct, &party, &initial],
+        [&party, &initial, &direct],
+        [&direct, &initial, &party],
+    ] {
         for compact in [false, true] {
             let mut peer = Peer::store();
-            peer.inner().db.execute_batch("ALTER TABLE conversations ADD COLUMN parent_id TEXT; INSERT INTO conversations(id) VALUES ('project')").unwrap();
+            peer.inner().db.execute_batch("ALTER TABLE conversations ADD COLUMN parent_id TEXT;
+                ALTER TABLE conversations ADD COLUMN created_at TEXT NOT NULL;
+                ALTER TABLE conversations ADD COLUMN updated_at TEXT NOT NULL;
+                INSERT INTO conversations(id, created_at, updated_at) VALUES ('project','2026-12-01','2026-12-01')").unwrap();
             for op in ops {
                 assert!(peer.apply_remote(op).unwrap());
             }
@@ -45,7 +69,7 @@ fn sparse_party_rows_survive_reordering_cache_loss_and_compaction() {
                         None
                     )
                     .unwrap(),
-                    1
+                    2
                 );
                 db.execute("DELETE FROM oplog_db.conversation_images", [])
                     .unwrap();
@@ -63,12 +87,16 @@ fn sparse_party_rows_survive_reordering_cache_loss_and_compaction() {
             let db = &peer.inner().db;
             assert_eq!(
                 db.query_row(
-                    "SELECT parent_id FROM conversations WHERE id='child'",
+                    "SELECT parent_id, created_at, updated_at FROM conversations WHERE id='child'",
                     [],
-                    |row| row.get::<_, Option<String>>(0)
+                    |row| Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?
+                    ))
                 )
                 .unwrap(),
-                None
+                (None, "2026-12-01".into(), "2026-12-11".into())
             );
             let live = proxy_node_server::mesh_sync::emit::read_row_image(
                 db,

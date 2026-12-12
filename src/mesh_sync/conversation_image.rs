@@ -6,6 +6,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+mod completion;
+use completion::Timestamps;
+
 type Stamp = (u64, [u8; 32], [u8; 32]);
 type Register<T> = Option<(Stamp, T)>;
 const CONFIG_KEYS: [&str; 4] = [
@@ -27,6 +30,8 @@ struct Images {
     direct: Register<Vec<Column>>,
     boundary: Register<Mutation>,
     config: [Register<String>; 4],
+    #[serde(skip)]
+    timestamps: Timestamps,
 }
 
 fn text<'a>(columns: &'a [Column], name: &str) -> Option<&'a str> {
@@ -52,6 +57,7 @@ impl Images {
         if self.boundary.as_ref().is_some_and(|(cut, _)| stamp <= *cut) {
             return;
         }
+        self.timestamps.include(stamp, mutation);
         match mutation {
             Mutation::Upsert { columns } if text(columns, "kind") == Some("party") => {
                 assign(&mut self.party, stamp, || columns.clone());
@@ -150,9 +156,7 @@ fn load(conn: &Connection, id: &str) -> Result<Option<Images>, SqliteError> {
         .prepare_cached("SELECT registers FROM oplog_db.conversation_images WHERE row_id=?")?
         .query_row([id], |row| row.get(0))
         .optional()?;
-    bytes
-        .map(|v| postcard::from_bytes(&v).map_err(codec))
-        .transpose()
+    bytes.map(|bytes| completion::decode(&bytes)).transpose()
 }
 
 fn save(conn: &Connection, id: &str, state: &Images) -> Result<(), SqliteError> {
@@ -160,7 +164,10 @@ fn save(conn: &Connection, id: &str, state: &Images) -> Result<(), SqliteError> 
         "INSERT INTO oplog_db.conversation_images(row_id, registers) VALUES (?,?)
          ON CONFLICT(row_id) DO UPDATE SET registers=excluded.registers",
     )?
-    .execute(params![id, postcard::to_allocvec(state).map_err(codec)?])?;
+    .execute(params![
+        id,
+        postcard::to_allocvec(&(state, &state.timestamps)).map_err(codec)?
+    ])?;
     Ok(())
 }
 
@@ -176,9 +183,8 @@ fn initial_images(
         .optional()?;
     let mut state: Images = checkpoint
         .as_deref()
-        .map(postcard::from_bytes)
-        .transpose()
-        .map_err(codec)?
+        .map(completion::decode)
+        .transpose()?
         .unwrap_or_default();
     if checkpoint.is_none()
         && let Some(columns) = rows::read_row_image(conn, "conversations", "id", id)?
@@ -262,6 +268,7 @@ fn current(conn: &Connection, op: &ProxyDbOp, order: OrderKey) -> Result<Images,
 pub(super) struct Prepared {
     state: Images,
     mutation: Mutation,
+    ready: bool,
 }
 
 pub(super) fn prepare(
@@ -274,9 +281,11 @@ pub(super) fn prepare(
     let image = state
         .materialized()
         .ok_or_else(|| SqliteError::Other("Empty conversation projection".into()))?;
+    let (mutation, ready) = state.timestamps.complete(conn, &op.row_pk(), image)?;
     Ok(Prepared {
         state,
-        mutation: complete_image(conn, &op.row_pk(), image)?,
+        mutation,
+        ready,
     })
 }
 
@@ -288,9 +297,10 @@ pub(super) fn record_local(
     let Prepared {
         state,
         mutation: image,
+        ready,
     } = prepare(conn, op, order)?;
     save(conn, &op.row_pk(), &state)?;
-    if image != op.mutation {
+    if ready && image != op.mutation {
         rows::write_row(
             conn,
             &ProxyDbOp {
@@ -315,7 +325,11 @@ impl Prepared {
     pub(super) fn write(self, conn: &Connection, op: &mut ProxyDbOp) -> Result<bool, SqliteError> {
         save(conn, &op.row_pk(), &self.state)?;
         op.mutation = self.mutation;
-        rows::write_row(conn, op, DEVICE_LOCAL_TABLES)
+        if self.ready {
+            rows::write_row(conn, op, DEVICE_LOCAL_TABLES)
+        } else {
+            Ok(false)
+        }
     }
 }
 
@@ -378,43 +392,11 @@ pub(super) fn projected_mutation(
             initial_images(conn, id, head, &super::EXCLUDE_NONE)?
         }
     };
-    state
-        .materialized()
-        .map(|image| complete_image(conn, id, image))
-        .transpose()
-}
-
-fn complete_image(
-    conn: &Connection,
-    id: &str,
-    mut image: Mutation,
-) -> Result<Mutation, SqliteError> {
-    use rows::ScalarSqlExt;
-    if let Mutation::Upsert { columns } = &mut image {
-        let mut schema = conn.prepare_cached("PRAGMA main.table_info(conversations)")?;
-        let mut fields = schema.query([])?;
-        while let Some(field) = fields.next()? {
-            let name: String = field.get(1)?;
-            if columns.iter().any(|column| column.name == name) {
-                continue;
-            }
-            if name == "id" {
-                columns.push(Column {
-                    name,
-                    value: Scalar::Text(id.into()),
-                });
-                continue;
-            }
-            let value = match field.get::<_, Option<String>>(4)? {
-                Some(default) => conn.query_row(&format!("SELECT {default}"), [], |row| {
-                    Ok(Scalar::from_sql(row.get_ref(0)?))
-                })?,
-                None => Scalar::Null,
-            };
-            columns.push(Column { name, value });
-        }
-    }
-    Ok(image)
+    let Some(image) = state.materialized() else {
+        return Ok(None);
+    };
+    let (image, ready) = state.timestamps.complete(conn, id, image)?;
+    Ok(ready.then_some(image))
 }
 
 pub(super) fn projected_head(
