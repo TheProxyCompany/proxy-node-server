@@ -116,8 +116,12 @@ impl AgentHost {
                     let _ = agent.write(&json!({"type":"reload"})).await;
                 }
                 drop(process);
-                if creator.is_none() && seat_changed && !skills_only_change {
-                    self.stop_spawned_habits(&id_for_habits, false).await;
+                if creator.is_none()
+                    && seat_changed
+                    && !skills_only_change
+                    && let Err(error) = self.stop_spawned_habits(&id_for_habits, false).await
+                {
+                    tracing::warn!(%error, "Habit cleanup remains unconfirmed");
                 }
                 return Ok(());
             }
@@ -136,14 +140,16 @@ impl AgentHost {
                     }
                 }
                 agent.inputs.lock().unwrap().clear();
-            } else {
+            } else if process.stop.is_some() || agent.pid.load(Ordering::SeqCst) != 0 {
                 Self::stop_locked(&agent, &mut process, ShutdownMode::PreserveShell).await?;
             }
             let id_for_habits = spec.id.clone();
             *agent.spec.lock().unwrap() = spec;
             drop(process);
-            if creator.is_none() {
-                self.stop_spawned_habits(&id_for_habits, false).await;
+            if creator.is_none()
+                && let Err(error) = self.stop_spawned_habits(&id_for_habits, false).await
+            {
+                tracing::warn!(%error, "Habit cleanup remains unconfirmed");
             }
             return Ok(());
         }

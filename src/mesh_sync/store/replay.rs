@@ -142,10 +142,11 @@ impl<H: RowSyncHost> NodeRowStore<H> {
             if remaining_maintenance_time(deadline).is_err() {
                 break;
             }
-            let starts_with_close =
-                decoded[start].1.as_ref().ok().is_some_and(|(_, row)| {
-                    super::close_gate::is_potential_conversation_close(row)
-                });
+            let starts_with_close = decoded[start]
+                .1
+                .as_ref()
+                .ok()
+                .is_some_and(|(_, row)| super::close_gate::needs_close(row));
             let kind = decoded[start..].iter().find_map(|(_, parsed)| {
                 parsed.as_ref().ok().map(|(_, row)| match &row.mutation {
                     Mutation::Upsert { .. } => ReplayMutationKind::Upsert,
@@ -157,9 +158,12 @@ impl<H: RowSyncHost> NodeRowStore<H> {
             } else {
                 let mut end = start;
                 while end < decoded.len() && end - start < REPLAY_TRANSACTION_MAX_ROWS {
-                    if decoded[end].1.as_ref().ok().is_some_and(|(_, row)| {
-                        super::close_gate::is_potential_conversation_close(row)
-                    }) {
+                    if decoded[end]
+                        .1
+                        .as_ref()
+                        .ok()
+                        .is_some_and(|(_, row)| super::close_gate::needs_close(row))
+                    {
                         break;
                     }
                     let row_kind =

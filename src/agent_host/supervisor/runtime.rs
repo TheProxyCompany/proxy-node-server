@@ -31,6 +31,7 @@ pub(super) fn spawn(spec: &AgentSpec) -> Result<Child, HostError> {
 
 pub(super) fn validate_worker_completion(agent: &Agent, event: &Value) -> Result<(), HostError> {
     if event["cleanup_confirmed"] != true
+        || event["shells_exited"] != true
         || event["admission_closed"] != true
         || !agent
             .spec
@@ -57,39 +58,31 @@ pub(super) fn publish(agent: &Agent, event: Value) -> Result<(), HostError> {
     let mut log = agent.log.lock().unwrap();
     let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
     if kind == "response" && event["command"] == "shutdown" {
-        let mode = if event["cancel_instance"] == true {
-            ShutdownMode::CancelInstance
-        } else {
-            ShutdownMode::PreserveShell
-        };
         agent.shutdown_confirmed.store(
-            if event["success"] == true {
-                mode as u8
-            } else {
-                0
-            },
+            ShutdownMode::acknowledged(&event).map_or(0, |mode| mode as u8),
             Ordering::SeqCst,
         );
     }
-    let durable = matches!(
-        kind,
-        "accepted"
-            | "steering_admitted"
-            | "agent_settled"
-            | "observation_recorded"
-            | "root_readiness"
-            | "host_process_exit"
-            | "host_party_child_started"
-            | "host_retired"
-            | "host_error"
-            | "host_deadline"
-            | "host_deadline_expired"
-            | "host_cancelled"
-            | "host_resumed"
-            | "host_restoration_complete"
-            | "host_worker_completed"
-            | "host_dispatch_completed"
-    );
+    let durable = (kind == "response" && event["command"] == "shutdown")
+        || matches!(
+            kind,
+            "accepted"
+                | "steering_admitted"
+                | "agent_settled"
+                | "observation_recorded"
+                | "root_readiness"
+                | "host_process_exit"
+                | "host_party_child_started"
+                | "host_retired"
+                | "host_error"
+                | "host_deadline"
+                | "host_deadline_expired"
+                | "host_cancelled"
+                | "host_resumed"
+                | "host_restoration_complete"
+                | "host_worker_completed"
+                | "host_dispatch_completed"
+        );
     let record = log.append(&agent.spec.lock().unwrap().id, &event, durable)?;
     agent.observe_child_lifecycle(kind, &event);
     let habit_handed_off_to_rlm_child = matches!(kind, "habit_launched" | "child_input_forwarded")

@@ -6,38 +6,64 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use super::{HostError, HostEvent};
+use super::{HostError, HostEvent, ShutdownMode};
 
 #[derive(Clone, Copy, Default)]
 pub struct CleanupReceiptState {
     pub confirmed: Option<bool>,
-    cancel_ack: bool,
+    pub needs_shell_check: bool,
+    shutdown_ack: Option<ShutdownMode>,
 }
 
 impl CleanupReceiptState {
     pub fn observe(&mut self, event: &Value) {
         match event["type"].as_str() {
             Some("response") if event["command"] == "shutdown" => {
-                self.cancel_ack = event["cancel_instance"] == true && event["success"] == true;
-                if event["cancel_instance"] == true && !self.cancel_ack {
+                self.shutdown_ack = ShutdownMode::acknowledged(event);
+                self.needs_shell_check = false;
+                if event["success"] != true {
                     self.confirmed = Some(false);
+                } else if self.shutdown_ack != Some(ShutdownMode::CancelInstance)
+                    && self.confirmed == Some(true)
+                {
+                    self.confirmed = None;
                 }
             }
             Some("host_worker_completed") if event["cleanup_confirmed"] == true => {
-                self.confirmed = Some(true);
-                self.cancel_ack = false;
+                if event["shells_exited"] == true {
+                    self.confirmed = Some(true);
+                } else if self.confirmed == Some(true) {
+                    self.confirmed = None;
+                }
+                self.shutdown_ack = None;
+                self.needs_shell_check = self.confirmed.is_none();
             }
             Some("host_cancelled" | "host_deadline_expired") => {
                 self.confirmed = event["cleanup_confirmed"].as_bool();
-                self.cancel_ack = false;
+                self.shutdown_ack = None;
+                self.needs_shell_check = false;
             }
             Some("host_process_exit") => {
-                if self.cancel_ack && event["stopping"] == true && event["code"] == 0 {
-                    self.confirmed = Some(true);
+                if event["stopping"] == true && event["code"] == 0 {
+                    match self.shutdown_ack {
+                        Some(ShutdownMode::CancelInstance) => self.confirmed = Some(true),
+                        Some(ShutdownMode::PreserveShell) => {
+                            self.needs_shell_check = self.confirmed.is_none()
+                        }
+                        None => {}
+                    }
                 } else if event["code"] != 0 {
-                    self.confirmed = None;
+                    self.needs_shell_check = false;
+                    if self.confirmed != Some(false) {
+                        self.confirmed = None;
+                    }
                 }
-                self.cancel_ack = false;
+                self.shutdown_ack = None;
+            }
+            Some("host_error") if event["cleanup_confirmed"] == false => {
+                self.confirmed = Some(false);
+                self.shutdown_ack = None;
+                self.needs_shell_check = false;
             }
             Some("host_error")
                 if event["work_stopped"] == true
@@ -54,6 +80,10 @@ impl CleanupReceiptState {
                 | "root_readiness"
                 | "steering_admitted",
             ) => *self = Self::default(),
+            Some("host_worker_completed" | "host_error") => {
+                self.shutdown_ack = None;
+                self.needs_shell_check = false;
+            }
             _ => {}
         }
     }
@@ -164,7 +194,9 @@ impl EventLog {
         let event = &record.event;
         let was_confirmed = self.receipt.confirmed == Some(true);
         self.receipt.observe(event);
-        if was_confirmed && self.receipt.confirmed != Some(true) {
+        let completed_before_shutdown = self.stop_reason.as_deref() == Some("completed")
+            && self.receipt.shutdown_ack == Some(ShutdownMode::PreserveShell);
+        if was_confirmed && self.receipt.confirmed != Some(true) && !completed_before_shutdown {
             self.stop_reason = None;
             self.work_stopped = false;
             self.resource_stopped = false;

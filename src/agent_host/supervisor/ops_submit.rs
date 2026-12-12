@@ -281,7 +281,7 @@ impl AgentHost {
     }
 
     pub async fn stop(&self, id: &str) -> Result<(), HostError> {
-        let stopped_habits = self.stop_spawned_habits(id, false).await;
+        let stopped_habits = self.stop_spawned_habits(id, false).await?;
         let agent = match self.agent(id) {
             Ok(agent) => agent,
             Err(HostError::NotFound(_)) if stopped_habits > 0 => return Ok(()),
@@ -292,7 +292,7 @@ impl AgentHost {
     }
 
     pub async fn stop_fenced(&self, id: &str) -> Result<(), HostError> {
-        let stopped_habits = self.stop_spawned_habits(id, false).await;
+        let stopped_habits = self.stop_spawned_habits(id, false).await?;
         let agent = match self.agent(id) {
             Ok(agent) => agent,
             Err(HostError::NotFound(_)) if stopped_habits > 0 => return Ok(()),
@@ -325,17 +325,17 @@ impl AgentHost {
         agent.pid.store(0, Ordering::SeqCst);
         *agent.stdin.lock().await = None;
         *agent.readiness.lock().unwrap() = None;
-        let log_cleanup_confirmed = {
+        let cleanup = {
             let log = agent.log.lock().unwrap();
             *agent.state.lock().unwrap() = json!({"status":log.stop_reason.as_deref().unwrap_or("stopped"),
                 "cleanup_confirmed":log.receipt.confirmed,"work_stopped":log.work_stopped,
                 "resource_stopped":log.resource_stopped,"work_outcome":log.work_outcome,
                 "pending":agent.inputs.lock().unwrap().len()});
-            log.receipt.confirmed == Some(true)
+            log.receipt.confirmed
         };
-        if (running || mode == ShutdownMode::CancelInstance)
+        if (running || cleanup == Some(false) || mode == ShutdownMode::CancelInstance)
             && !mode.confirmed(agent.shutdown_confirmed.load(Ordering::SeqCst))
-            && !(!running && mode == ShutdownMode::CancelInstance && log_cleanup_confirmed)
+            && !(!running && mode == ShutdownMode::CancelInstance && cleanup == Some(true))
         {
             return Err(HostError::Rejected(
                 "runtime stopped without confirming shell cleanup; work outcome is unknown".into(),
@@ -348,7 +348,7 @@ impl AgentHost {
         if !valid_id(id) {
             return Err(HostError::Invalid("valid agent id is required".into()));
         }
-        self.stop_spawned_habits(id, true).await;
+        self.stop_spawned_habits(id, true).await?;
         self.retired_ids.lock().unwrap().insert(id.into());
         let agent = self.agents.lock().unwrap().get(id).cloned();
         if let Some(agent) = agent {

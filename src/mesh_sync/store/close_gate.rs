@@ -28,19 +28,31 @@ pub(super) enum ReplayCloseDecision<G> {
     Deferred(bool),
 }
 
-pub(super) fn is_potential_conversation_close(op: &ProxyDbOp) -> bool {
-    if op.table != "conversations" || op.row_pk().is_empty() {
+pub(super) fn needs_close(op: &ProxyDbOp) -> bool {
+    if !matches!(op.table.as_str(), "agents" | "conversations") || op.row_pk().is_empty() {
         return false;
     }
-    match &op.mutation {
-        Mutation::Delete => true,
-        Mutation::Upsert { columns } => columns.iter().any(|col| {
+    match (op.table.as_str(), &op.mutation) {
+        ("agents" | "conversations", Mutation::Delete) => true,
+        ("agents", Mutation::Upsert { columns }) => columns.iter().any(|col| {
+            col.name == "source" && matches!(&col.value, Scalar::Text(value) if value == "deleted")
+        }),
+        ("conversations", Mutation::Upsert { columns }) => columns.iter().any(|col| {
             col.name == "archived" && matches!(&col.value, Scalar::Int(val) if *val != 0)
         }),
+        _ => false,
     }
 }
 
-fn is_newer_than_applied(
+fn prepare_close<H: RowSyncHost>(db: &H, target: &ProxyDbOp) -> Result<H::CloseGuard, String> {
+    if target.table == "agents" {
+        db.prepare_agent_delete(&target.row_pk())
+    } else {
+        db.prepare_conversation_close(&target.row_pk())
+    }
+}
+
+pub(super) fn is_newer_than_applied(
     conn: &rusqlite::Connection,
     materialized: &ProxyDbOp,
     order_key: OrderKey,
@@ -60,23 +72,21 @@ pub(super) fn prepare_direct_apply_close<H: RowSyncHost>(
     op: &ProxyDbOp,
     order_key: OrderKey,
 ) -> Result<Option<H::CloseGuard>, SqliteError> {
-    if !is_potential_conversation_close(op) {
+    if !needs_close(op) {
         return Ok(None);
     }
-    let target_id = {
+    let target = {
         let conn = db.sqlite_conn();
         let resolved = super::row::resolve_row(conn, op.clone())?;
-        if !is_potential_conversation_close(&resolved)
+        if !needs_close(&resolved)
             || super::row::incoming_cdn_suppressed(conn, &resolved)?
             || !is_newer_than_applied(conn, &resolved, order_key)?
         {
             return Ok(None);
         }
-        resolved.row_pk()
+        resolved
     };
-    let prepared = db
-        .prepare_conversation_close(&target_id)
-        .map_err(SqliteError::Other)?;
+    let prepared = prepare_close(db, &target).map_err(SqliteError::Other)?;
     Ok(Some(prepared))
 }
 
@@ -87,18 +97,17 @@ pub(super) fn prepare_remote_apply_close<H: RowSyncHost>(
     order_key: OrderKey,
     transaction_deadline: std::time::Instant,
 ) -> Result<RemoteCloseDecision<H::CloseGuard>, SqliteError> {
-    if !is_potential_conversation_close(signed_decoded) {
+    if !needs_close(signed_decoded) {
         return Ok(RemoteCloseDecision::Proceed(None));
     }
-    let target_id = {
+    let target = {
         let conn = db.sqlite_conn();
         let Some(canonical) = external_row_ids::canonicalize_remote_op(conn, signed_decoded)?
         else {
             return Ok(RemoteCloseDecision::Proceed(None));
         };
         let materialized = super::row::resolve_row(conn, canonical)?;
-        if !is_potential_conversation_close(&materialized)
-            || super::row::incoming_cdn_suppressed(conn, &materialized)?
+        if !needs_close(&materialized) || super::row::incoming_cdn_suppressed(conn, &materialized)?
         {
             return Ok(RemoteCloseDecision::Proceed(None));
         }
@@ -124,10 +133,10 @@ pub(super) fn prepare_remote_apply_close<H: RowSyncHost>(
         if !is_newer_than_applied(conn, &materialized, order_key)? {
             return Ok(RemoteCloseDecision::Proceed(None));
         }
-        materialized.row_pk()
+        materialized
     };
 
-    match db.prepare_conversation_close(&target_id) {
+    match prepare_close(db, &target) {
         Ok(prepared) => Ok(RemoteCloseDecision::Proceed(Some(prepared))),
         Err(close_error) => {
             let timeout = remaining_maintenance_time(transaction_deadline)?;
@@ -167,7 +176,7 @@ pub(super) fn prepare_remote_apply_close<H: RowSyncHost>(
             if matches!(decision, RemoteCloseDecision::StagedPending(_)) {
                 tracing::warn!(
                     op_id = %op.id.to_hex(),
-                    conversation_id = %target_id,
+                    row_id = %target.row_pk(),
                     %close_error,
                     "deferred replicated conversation close until seat runtime exit is confirmed"
                 );
@@ -185,11 +194,11 @@ pub(super) fn prepare_replay_close<H: RowSyncHost>(
     row: &ProxyDbOp,
     deadline: std::time::Instant,
 ) -> Result<ReplayCloseDecision<H::CloseGuard>, SqliteError> {
-    if !is_potential_conversation_close(row) {
+    if !needs_close(row) {
         return Ok(ReplayCloseDecision::Proceed(None));
     }
     let order_key = signed.order_key();
-    let target_id = {
+    let target = {
         let conn = db.sqlite_conn();
         if !super::replay::replay_job_claim_is_current(conn, job, claimed_until)? {
             return Ok(ReplayCloseDecision::Proceed(None));
@@ -198,16 +207,16 @@ pub(super) fn prepare_replay_close<H: RowSyncHost>(
             return Ok(ReplayCloseDecision::Proceed(None));
         };
         let materialized = super::row::resolve_row(conn, canonical)?;
-        if !is_potential_conversation_close(&materialized)
+        if !needs_close(&materialized)
             || super::row::incoming_cdn_suppressed(conn, &materialized)?
             || !is_newer_than_applied(conn, &materialized, order_key)?
         {
             return Ok(ReplayCloseDecision::Proceed(None));
         }
-        materialized.row_pk()
+        materialized
     };
 
-    match db.prepare_conversation_close(&target_id) {
+    match prepare_close(db, &target) {
         Ok(prepared) => Ok(ReplayCloseDecision::Proceed(Some(prepared))),
         Err(close_error) => {
             let timeout = remaining_maintenance_time(deadline)?;
@@ -249,7 +258,7 @@ pub(super) fn prepare_replay_close<H: RowSyncHost>(
             if matches!(decision, ReplayCloseDecision::Deferred(true)) {
                 tracing::warn!(
                     replay_id = job.id,
-                    conversation_id = %target_id,
+                    row_id = %target.row_pk(),
                     %close_error,
                     "deferred replayed conversation close until seat runtime exit is confirmed"
                 );

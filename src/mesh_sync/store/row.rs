@@ -230,6 +230,12 @@ pub(super) fn write_row_if_newer(
     } else {
         op
     };
+    if effective_op.table == "conversations"
+        && matches!(effective_op.mutation, Mutation::Delete)
+        && super::close_gate::is_newer_than_applied(conn, effective_op, order_key)?
+    {
+        host.before_conversation_delete_in_txn(&effective_op.row_pk())?;
+    }
     let applied = crate::sqlite::rows::write_row_if_newer(
         conn,
         crate::mesh_sync::op::STORE_ID,

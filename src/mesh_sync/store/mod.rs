@@ -79,6 +79,10 @@ pub trait RowSyncHost {
     fn prepare_conversation_close(&self, conversation_id: &str)
     -> Result<Self::CloseGuard, String>;
 
+    fn prepare_agent_delete(&self, agent_id: &str) -> Result<Self::CloseGuard, String>;
+
+    fn before_conversation_delete_in_txn(&self, conversation_id: &str) -> Result<(), SqliteError>;
+
     fn release_conversation_close(&self, guard: &Self::CloseGuard);
 
     fn request_row_reconcile(&self);
