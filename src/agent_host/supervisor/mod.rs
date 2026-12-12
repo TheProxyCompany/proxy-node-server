@@ -265,7 +265,7 @@ pub struct AgentHost {
     retired_ids: Arc<Mutex<HashSet<String>>>,
     pub(super) handoff_fenced: Arc<Mutex<HashSet<String>>>,
     lease: Arc<HostLease>,
-    closing: Arc<AtomicBool>,
+    closing: watch::Sender<bool>,
     pub(super) hooks: Arc<dyn SupervisorHooks>,
 }
 

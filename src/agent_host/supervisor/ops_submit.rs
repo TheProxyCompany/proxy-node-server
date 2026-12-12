@@ -361,7 +361,7 @@ impl AgentHost {
     }
 
     pub async fn shutdown(&self) {
-        self.closing.store(true, Ordering::SeqCst);
+        self.closing.send_replace(true);
         let agents: Vec<_> = self.agents.lock().unwrap().values().cloned().collect();
         futures_util::future::join_all(agents.into_iter().map(|agent| async move {
             let is_spawned_task = agent.creator.is_some();

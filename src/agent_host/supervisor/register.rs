@@ -25,13 +25,13 @@ impl AgentHost {
             retired_ids: Arc::new(Mutex::new(HashSet::new())),
             handoff_fenced: Arc::new(Mutex::new(HashSet::new())),
             lease: Arc::new(HostLease(lease)),
-            closing: Arc::new(AtomicBool::new(false)),
+            closing: watch::Sender::new(false),
             hooks,
         })
     }
 
     pub fn is_closing(&self) -> bool {
-        self.closing.load(Ordering::Acquire)
+        *self.closing.borrow()
     }
 
     pub async fn register(&self, spec: AgentSpec) -> Result<(), HostError> {
@@ -64,7 +64,7 @@ impl AgentHost {
         spec: AgentSpec,
         creator: Option<String>,
     ) -> Result<(), HostError> {
-        if self.closing.load(Ordering::SeqCst) {
+        if self.is_closing() {
             return Err(HostError::Stopped);
         }
         self.check_active_id(&spec.id)?;
@@ -94,7 +94,7 @@ impl AgentHost {
                 ));
             }
             let mut process = agent.process.lock().await;
-            if self.closing.load(Ordering::SeqCst) {
+            if self.is_closing() {
                 return Err(HostError::Stopped);
             }
             self.check_active_id(&spec.id)?;
@@ -197,7 +197,7 @@ impl AgentHost {
             updates,
         });
         let mut agents = self.agents.lock().unwrap();
-        if self.closing.load(Ordering::SeqCst) {
+        if self.is_closing() {
             return Err(HostError::Stopped);
         }
         self.check_active_id(&id)?;
@@ -298,7 +298,7 @@ impl AgentHost {
 
     async fn ensure_instance_started(&self, id: &str, agent: &Arc<Agent>) -> Result<(), HostError> {
         let mut process = agent.process.lock().await;
-        if self.closing.load(Ordering::SeqCst) {
+        if self.is_closing() {
             return Err(HostError::Stopped);
         }
         if self.is_handoff_fenced(id) {
@@ -351,6 +351,7 @@ impl AgentHost {
             child,
             stopped,
             generation,
+            self.closing.subscribe(),
             finished,
         ));
     }
