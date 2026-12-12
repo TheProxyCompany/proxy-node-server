@@ -268,17 +268,34 @@ where
 /// body through untouched.
 #[derive(Debug)]
 pub enum FireSendError {
-    /// The request never completed at the HTTP layer: connect, TLS, timeout,
-    /// or a reset mid-stream. The peer may not have seen it.
+    /// No connection to the peer could be opened, so it never saw the
+    /// request. The device is offline or its listener is down.
+    Unreachable(String),
+    /// The request never completed at the HTTP layer after connecting: TLS,
+    /// timeout, response decode, or a reset mid-stream. The peer may have
+    /// already started the party.
     Transport(String),
     /// The peer answered with a non-2xx status; `detail` is its `error` body
     /// (`stage: <label>; error: <cause>` for a 500).
     Rejected { status: StatusCode, detail: String },
-    /// Sealing the envelope, building the client, or decoding a response.
+    /// A failure on this device before anything was sent: fingerprinting
+    /// the definition, sealing the envelope, or building the client.
     Other(SqliteError),
 }
 
 impl FireSendError {
+    /// Whether the peer is known not to have started the party, so the same
+    /// request can be sent again: nothing left this device, the peer was never
+    /// reached, it refused before dispatch (409, which heals when its copy of
+    /// the party catches up), or a relay asked for a pause (429).
+    pub fn safe_to_resend(&self) -> bool {
+        match self {
+            FireSendError::Unreachable(_) | FireSendError::Other(_) => true,
+            FireSendError::Rejected { status, .. } => matches!(status.as_u16(), 409 | 429),
+            FireSendError::Transport(_) => false,
+        }
+    }
+
     /// The requester-facing error string: which device, at which address,
     /// failed how. `label` is the target's `display_name` when the local
     /// `devices` table has one; `address` is the mesh base URL's host.
@@ -288,7 +305,9 @@ impl FireSendError {
             None => format!("device {target_hex} ({address})"),
         };
         match self {
-            FireSendError::Transport(detail) => format!("{device} unreachable: {detail}"),
+            FireSendError::Unreachable(detail) | FireSendError::Transport(detail) => {
+                format!("{device} unreachable: {detail}")
+            }
             FireSendError::Rejected { status, detail } => {
                 format!("{device} rejected fire request ({status}): {detail}")
             }
@@ -300,7 +319,9 @@ impl FireSendError {
 impl std::fmt::Display for FireSendError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            FireSendError::Transport(detail) => write!(f, "fire request unreachable: {detail}"),
+            FireSendError::Unreachable(detail) | FireSendError::Transport(detail) => {
+                write!(f, "fire request unreachable: {detail}")
+            }
             FireSendError::Rejected { status, detail } => {
                 write!(f, "target rejected fire request ({status}): {detail}")
             }
@@ -339,7 +360,11 @@ pub async fn post_signed_envelope(
     label: &str,
     bytes: Vec<u8>,
 ) -> Result<serde_json::Value, FireSendError> {
+    // A device that is off drops the connection attempt without refusing it.
+    // The connect timeout ends that wait as a connect failure (`Unreachable`),
+    // before any byte of the request is sent.
     let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|error| SqliteError::Other(format!("{label} client: {error}")))?;
@@ -349,12 +374,26 @@ pub async fn post_signed_envelope(
         .body(bytes)
         .send()
         .await
-        .map_err(|error| FireSendError::Transport(error.to_string()))?;
+        .map_err(|error| {
+            if error.is_connect() {
+                FireSendError::Unreachable(error.to_string())
+            } else {
+                FireSendError::Transport(error.to_string())
+            }
+        })?;
     let status = response.status();
+    // A relay in front of the peer answers for it when the peer is down.
+    // Only the statuses that say the peer was not connected to: a relay
+    // timeout (504, 524) may follow a request the peer did receive.
+    if matches!(status.as_u16(), 502 | 503 | 521..=523) {
+        return Err(FireSendError::Unreachable(format!(
+            "gateway answered {status} for the device"
+        )));
+    }
     let body: serde_json::Value = response
         .json()
         .await
-        .map_err(|error| SqliteError::Other(format!("{label} response decode: {error}")))?;
+        .map_err(|error| FireSendError::Transport(format!("{label} response decode: {error}")))?;
     if !status.is_success() {
         let detail = body
             .get("error")
