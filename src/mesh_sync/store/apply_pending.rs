@@ -134,8 +134,9 @@ pub(super) fn apply_remote_op_in_txn(
         .as_ref()
         .map(|decoded| (decoded.table.as_str(), decoded.row_pk()))
         .unwrap_or_else(|| (signed_decoded.table.as_str(), signed_decoded.row_pk()));
+    let already_logged = oplog::contains(conn, &op.id)?;
     if !was_pending
-        && !oplog::contains(conn, &op.id)?
+        && !already_logged
         && oplog::is_covered_by_pruned_head(
             conn,
             crate::mesh_sync::op::STORE_ID,
@@ -146,24 +147,33 @@ pub(super) fn apply_remote_op_in_txn(
     {
         return Ok((false, false, None));
     }
-    let inserted = oplog::append_pending(conn, op, table, &row_pk, ORIGIN_REMOTE)?;
-
     let Some(materialized) = materialized else {
+        let inserted = oplog::append_pending(conn, op, table, &row_pk, ORIGIN_REMOTE)?;
         if inserted {
             queue_pending_op(conn, &op.id, signed_decoded)?;
         }
         return Ok((inserted, false, None));
     };
-    if !inserted && !was_pending {
+    if already_logged && !was_pending {
         return Ok((false, false, Some(materialized)));
     }
     let stats_conversation = stats_refresh_conversation_id(conn, &materialized)?;
-    let applied = super::row::project_logged_row(db, op, &materialized, order_key)?
-        == crate::sqlite::rows::RowWrite::Changed;
+    let result = super::row::project_and_log_row(
+        db,
+        op,
+        &materialized,
+        order_key,
+        ORIGIN_REMOTE,
+        already_logged,
+    )?;
     delete_pending_op(conn, &op.id)?;
+    if result == crate::sqlite::rows::RowWrite::Refused {
+        return Ok((false, false, None));
+    }
+    let applied = result == crate::sqlite::rows::RowWrite::Changed;
     if applied {
         db.on_row_written_in_txn(&materialized, stats_conversation.as_deref())?;
     }
     record_projection_covered(conn, op, ORIGIN_REMOTE)?;
-    Ok((inserted, applied, Some(materialized)))
+    Ok((!already_logged, applied, Some(materialized)))
 }

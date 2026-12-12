@@ -10,8 +10,19 @@ use crate::mesh_sync::reconcile_rows::{remote_op_allowed, remote_writable_tables
 use crate::sqlite::rows::RowWrite;
 
 pub(super) fn admits(host: &impl RowSyncHost, op: &ProxyDbOp) -> Result<bool, SqliteError> {
-    Ok(remote_op_allowed(host, op)
-        && crate::sqlite::rows::matches_local_schema(host.sqlite_conn(), op)?)
+    let conn = host.sqlite_conn();
+    Ok(
+        remote_op_allowed(op, |name| host.is_replicated_app_config_key(name))
+            && crate::sqlite::rows::matches_local_schema(conn, op)?
+            && !incoming_cdn_suppressed(conn, op)?
+            && !only_device_local_changes(op),
+    )
+}
+
+fn only_device_local_changes(op: &ProxyDbOp) -> bool {
+    let local = crate::mesh_sync::emit::device_local_columns(&op.table);
+    !local.is_empty()
+        && matches!(&op.mutation, Mutation::Upsert { columns } if columns.iter().all(|column| local.contains(&column.name.as_str()) || op.key.iter().any(|field| field.col == column.name)))
 }
 
 pub fn thread_conversation_id(op: &ProxyDbOp) -> Option<String> {
@@ -195,7 +206,9 @@ pub(super) fn write_row_if_newer(
     op: &ProxyDbOp,
     order_key: OrderKey,
 ) -> Result<RowWrite, SqliteError> {
-    if !remote_op_allowed(host, op) {
+    if !remote_op_allowed(op, |name| host.is_replicated_app_config_key(name))
+        || only_device_local_changes(op)
+    {
         return Ok(RowWrite::Refused);
     }
     let local_cols = crate::mesh_sync::emit::device_local_columns(&op.table);
@@ -204,12 +217,6 @@ pub(super) fn write_row_if_newer(
         if let Mutation::Upsert { columns } = &op.mutation {
             let mut filtered = columns.clone();
             filtered.retain(|col| !local_cols.contains(&col.name.as_str()));
-            if filtered
-                .iter()
-                .all(|col| op.key.iter().any(|key_field| key_field.col == col.name))
-            {
-                return Ok(RowWrite::Refused);
-            }
             sanitized = ProxyDbOp {
                 table: op.table.clone(),
                 key: op.key.clone(),
@@ -239,11 +246,13 @@ pub(super) fn write_row_if_newer(
     Ok(applied)
 }
 
-pub(super) fn project_logged_row(
+pub(super) fn project_and_log_row(
     host: &impl RowSyncHost,
     signed: &crate::SignedOp,
     op: &ProxyDbOp,
     order_key: OrderKey,
+    origin: i64,
+    already_logged: bool,
 ) -> Result<RowWrite, SqliteError> {
     let conn = host.sqlite_conn();
     let result = if incoming_cdn_suppressed(conn, op)? {
@@ -251,7 +260,11 @@ pub(super) fn project_logged_row(
     } else {
         write_row_if_newer(host, conn, op, order_key)?
     };
-    if result == RowWrite::Refused {
+    if !already_logged {
+        if result != RowWrite::Refused {
+            super::oplog::append(conn, signed, &op.table, &op.row_pk(), origin)?;
+        }
+    } else if result == RowWrite::Refused {
         super::classify::mark_unapplied(conn, &signed.id)?;
     } else {
         conn.prepare_cached(

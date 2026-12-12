@@ -2,7 +2,6 @@ use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex};
 
 use super::REPLICATED_TABLES;
-use crate::mesh_sync::RowSyncHost;
 use crate::row_op::{Mutation, ProxyDbOp, Scalar};
 
 const EVENT_ONLY_WRITABLE_TABLES: &[&str] = &["app_config", "loadout_integrations"];
@@ -34,14 +33,23 @@ pub fn remote_write_allowed_kind(table: &str, is_delete: bool) -> bool {
         }
 }
 
-fn avatar_upsert_allowed(host: &impl RowSyncHost, op: &ProxyDbOp) -> bool {
+pub fn replicated_avatar_key(name: &str) -> bool {
+    name == "user.avatar_ref" || name.starts_with("entity.avatar.")
+}
+
+pub fn replicated_avatar_value(value: &str) -> bool {
+    value.starts_with("proxy://content/")
+        && crate::content_store::parse_content_ref(value).is_some()
+}
+
+fn avatar_upsert_allowed(op: &ProxyDbOp, accepts_key: impl FnOnce(&str) -> bool) -> bool {
     let ([key], Mutation::Upsert { columns }) = (&op.key[..], &op.mutation) else {
         return false;
     };
     let Scalar::Text(name) = &key.val else {
         return false;
     };
-    if key.col != "key" || !host.is_replicated_app_config_key(name) {
+    if key.col != "key" || !accepts_key(name) {
         return false;
     }
     columns
@@ -51,17 +59,14 @@ fn avatar_upsert_allowed(host: &impl RowSyncHost, op: &ProxyDbOp) -> bool {
             let Scalar::Text(value) = &column.value else {
                 return false;
             };
-            let reference = value.trim();
-            column.name == "value"
-                && reference.starts_with("proxy://content/")
-                && crate::content_store::parse_content_ref(reference).is_some()
+            column.name == "value" && replicated_avatar_value(value)
         })
 }
 
-pub(crate) fn remote_op_allowed(host: &impl RowSyncHost, op: &ProxyDbOp) -> bool {
+pub(crate) fn remote_op_allowed(op: &ProxyDbOp, accepts_key: impl FnOnce(&str) -> bool) -> bool {
     let is_delete = matches!(op.mutation, Mutation::Delete);
     let allowed = remote_write_allowed_kind(&op.table, is_delete)
-        && (op.table != "app_config" || avatar_upsert_allowed(host, op));
+        && (op.table != "app_config" || avatar_upsert_allowed(op, accepts_key));
     if !allowed {
         static WARNED: LazyLock<Mutex<HashSet<(String, bool)>>> = LazyLock::new(Mutex::default);
         if op.table.len() <= 64

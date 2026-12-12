@@ -138,6 +138,77 @@ fn store(directory: &std::path::Path) -> NodeRowStore<Database> {
 }
 
 #[test]
+fn local_emission_logs_only_portable_avatar_values() {
+    use proxy_node_server::mesh_sync::emit::{OpBatch, emit};
+    let directory = tempfile::tempdir().unwrap();
+    let store = store(directory.path());
+    let conn = store.inner().sqlite_conn();
+    let identity = DeviceIdentity::generate();
+    let clock = proxy_node_server::NodeClock::new(&identity.device_id());
+    let reference = format!("proxy://content/{}.png", "a".repeat(64));
+    let batch = OpBatch {
+        records: vec![
+            row(
+                "app_config",
+                &[("key", "user.avatar_ref")],
+                &[("value", "proxy://content/")],
+            ),
+            row("app_config", &[("key", "theme")], &[("value", &reference)]),
+            row(
+                "app_config",
+                &[("key", "user.avatar_ref")],
+                &[("value", &reference)],
+            ),
+        ],
+    };
+    emit(conn, &identity, &clock, &batch).unwrap();
+    let result: (i64, String, i64) = conn.query_row("SELECT count(*), row_pk, (SELECT count(*) FROM oplog_db.oplog_heads) FROM oplog_db.oplog", [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).unwrap();
+    assert_eq!(result, (1, "user.avatar_ref".into(), 1));
+}
+
+#[test]
+fn projection_conflicts_do_not_enter_the_relay_log() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = store(directory.path());
+    store
+        .inner()
+        .sqlite_conn()
+        .execute(
+            "CREATE UNIQUE INDEX worksite_state ON worksite_metadata(state)",
+            [],
+        )
+        .unwrap();
+    let identity = DeviceIdentity::generate();
+    for (clock, id, state, expected) in [
+        (1, "one", "ready", true),
+        (2, "two", "ready", false),
+        (3, "two", "done", true),
+    ] {
+        let op = seal(
+            &identity,
+            clock,
+            &row(
+                "worksite_metadata",
+                &[("worksite_id", id)],
+                &[("state", state)],
+            ),
+        );
+        assert_eq!(store.apply_remote(&op).unwrap(), expected);
+        let counts: (i64, i64) = store
+            .inner()
+            .sqlite_conn()
+            .query_row(
+                "SELECT (SELECT count(*) FROM oplog_db.oplog WHERE op_id=?1),
+                    (SELECT count(*) FROM oplog_db.oplog_heads WHERE op_id=?1)",
+                [op.id.as_bytes().as_slice()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(counts, (i64::from(expected), i64::from(expected)));
+    }
+}
+
+#[test]
 fn mixed_batch_persists_only_replicated_rows_and_retains_the_latest_identical_image() {
     let directory = tempfile::tempdir().unwrap();
     let mut store = store(directory.path());

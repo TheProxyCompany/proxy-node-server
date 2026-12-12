@@ -50,6 +50,9 @@ impl<H: RowSyncHost> NodeRowStore<H> {
                 if remote_op_is_complete(conn, &op.id)? {
                     return Ok(false);
                 }
+                if !super::row::admits(&self.db, &decoded)? {
+                    return Ok(false);
+                }
                 let canonical = external_row_ids::canonicalize_remote_op(conn, &decoded)?
                     .map(|item| crate::mesh_sync::natural_keys::resolve(conn, item))
                     .transpose()?;

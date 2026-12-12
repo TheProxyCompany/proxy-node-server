@@ -369,8 +369,14 @@ pub(super) fn replay_projection_in_txn(
             delete_pending_op(conn, &signed.id)?;
             return Ok(ReplayProjection::Refused);
         }
-        Some(_) => {}
-        None => {
+        _ => {}
+    }
+
+    let materialized = external_row_ids::canonicalize_remote_op(conn, signed_decoded)?
+        .map(|decoded| super::row::resolve_row(conn, decoded))
+        .transpose()?;
+    let Some(materialized) = materialized else {
+        if durable_envelope.is_none() {
             oplog::append_pending(
                 conn,
                 signed,
@@ -379,18 +385,22 @@ pub(super) fn replay_projection_in_txn(
                 origin,
             )?;
         }
-    }
-
-    let materialized = external_row_ids::canonicalize_remote_op(conn, signed_decoded)?
-        .map(|decoded| super::row::resolve_row(conn, decoded))
-        .transpose()?;
-    let Some(materialized) = materialized else {
         queue_pending_op(conn, &signed.id, signed_decoded)?;
         return Ok(ReplayProjection::Waiting);
     };
     let stats_conversation = stats_refresh_conversation_id(conn, &materialized)?;
-    let result = super::row::project_logged_row(db, signed, &materialized, order_key)?;
+    let result = super::row::project_and_log_row(
+        db,
+        signed,
+        &materialized,
+        order_key,
+        origin,
+        durable_envelope.is_some(),
+    )?;
     let suppressed = result == crate::sqlite::rows::RowWrite::Refused;
+    if suppressed && durable_envelope.is_none() {
+        return Ok(ReplayProjection::Refused);
+    }
     let applied = result == crate::sqlite::rows::RowWrite::Changed;
     delete_pending_op(conn, &signed.id)?;
     let mut identities = vec![
