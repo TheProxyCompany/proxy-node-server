@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Proxy Home</title>
-<meta name="description" content="Personal Proxy home page, published pages, public agents, and Move inbox.">
+<meta name="description" content="Personal Proxy home page, public agents, standing parties, published pages, and skills.">
 <style>
   :root {
     color-scheme: dark light;
@@ -92,7 +92,7 @@
     border-radius: 18px;
     border: 1px solid var(--border);
     background: var(--surface);
-    margin-bottom: 28px;
+    margin-bottom: 22px;
   }
   @media (max-width: 720px) {
     .hero { grid-template-columns: 1fr; }
@@ -151,15 +151,61 @@
     font-size: 12px;
     color: var(--muted);
   }
+  .tab-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding-bottom: 16px;
+    margin-bottom: 24px;
+    border-bottom: 1px solid var(--border);
+    flex-wrap: wrap;
+  }
+  .tab-btn {
+    cursor: pointer;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--muted);
+    padding: 8px 14px;
+    border-radius: 999px;
+    font: 600 13px/1 inherit;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    transition: border-color .15s, color .15s, background .15s;
+  }
+  .tab-btn:hover {
+    border-color: var(--border-strong);
+    color: var(--text);
+  }
+  .tab-btn.active {
+    background: var(--accent-dim);
+    border-color: var(--accent);
+    color: var(--text);
+  }
+  .tab-btn:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .tab-count {
+    font-size: 11px;
+    color: var(--muted);
+    font-weight: 500;
+  }
+  .tab-panel {
+    display: none;
+  }
+  .tab-panel.active {
+    display: block;
+  }
   .section {
-    margin-bottom: 32px;
+    margin-bottom: 28px;
   }
   .section h2 {
-    font-size: 16px;
+    font-size: 15px;
     font-weight: 600;
     letter-spacing: -0.01em;
     color: var(--text);
-    margin: 0 0 14px;
+    margin: 0 0 12px;
   }
   .grid {
     display: grid;
@@ -167,7 +213,10 @@
     gap: 14px;
   }
   .card {
-    display: block;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 12px;
     padding: 18px;
     border-radius: 14px;
     border: 1px solid var(--border);
@@ -186,6 +235,66 @@
     font-size: 13px;
     color: var(--muted);
     margin: 0;
+    overflow-wrap: anywhere;
+  }
+  .card-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+  }
+  .skillset-rows {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .skillset-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 14px 18px;
+    border-radius: 14px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    transition: border-color .15s, background .15s;
+    flex-wrap: wrap;
+  }
+  .skillset-row:hover {
+    border-color: var(--border-strong);
+    background: var(--surface-hover);
+  }
+  .skillset-main {
+    min-width: 200px;
+    flex: 1;
+  }
+  .skillset-meta {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-shrink: 0;
+  }
+  .lines-badge {
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 12px;
+    color: var(--muted);
+    padding: 4px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+  }
+  .add-pill {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 6px 12px;
+    border-radius: 9px;
+    font-size: 12px;
+    font-weight: 600;
+    background: var(--accent);
+    color: #041311;
   }
   .modal-backdrop {
     position: fixed;
@@ -244,7 +353,7 @@
       <div>
         <h1 id="profile-name">Proxy</h1>
         <div class="handle" id="profile-handle">@proxy.ing</div>
-        <p class="bio" id="profile-bio">Personal Proxy node, published pages, and standing parties.</p>
+        <p class="bio" id="profile-bio">Personal Proxy node, published pages, standing parties, and pinned skills.</p>
       </div>
     </div>
     <div class="cta-box">
@@ -253,15 +362,52 @@
     </div>
   </section>
 
-  <section class="section">
-    <h2>Published Pages</h2>
-    <div class="grid" id="pages-grid"></div>
-  </section>
+  <div class="tab-bar" role="tablist" aria-label="Profile sections">
+    <button class="tab-btn active" type="button" role="tab" aria-selected="true" data-tab="agents">
+      <span>Agents</span><span class="tab-count" id="count-agents">0</span>
+    </button>
+    <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="parties">
+      <span>Parties</span><span class="tab-count" id="count-parties">0</span>
+    </button>
+    <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="pages">
+      <span>Pages</span><span class="tab-count" id="count-pages">0</span>
+    </button>
+    <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="skills">
+      <span>Skills</span><span class="tab-count" id="count-skills">0</span>
+    </button>
+  </div>
 
-  <section class="section">
-    <h2>Public Agents &amp; Standing Parties</h2>
-    <div class="grid" id="agents-grid"></div>
-  </section>
+  <div class="tab-panel active" id="panel-agents" role="tabpanel">
+    <section class="section">
+      <h2>Agents</h2>
+      <div class="grid" id="agents-grid"></div>
+    </section>
+  </div>
+
+  <div class="tab-panel" id="panel-parties" role="tabpanel">
+    <section class="section">
+      <h2>Parties</h2>
+      <div class="grid" id="parties-grid"></div>
+    </section>
+  </div>
+
+  <div class="tab-panel" id="panel-pages" role="tabpanel">
+    <section class="section">
+      <h2>Pages</h2>
+      <div class="grid" id="pages-grid"></div>
+    </section>
+  </div>
+
+  <div class="tab-panel" id="panel-skills" role="tabpanel">
+    <section class="section">
+      <h2>Skillsets</h2>
+      <div class="skillset-rows" id="skillsets-rows"></div>
+    </section>
+    <section class="section">
+      <h2>Skills</h2>
+      <div class="grid" id="skills-grid"></div>
+    </section>
+  </div>
 </div>
 
 <div class="modal-backdrop" id="move-modal">
@@ -301,6 +447,42 @@
     document.getElementById("nav-email").href = "mailto:" + fallbackUser + "@proxy.ing";
   }
 
+  var validTabs = ["agents", "parties", "pages", "skills"];
+  var tabButtons = Array.prototype.slice.call(document.querySelectorAll(".tab-btn"));
+  function activateTab(tabId, updateHash) {
+    if (validTabs.indexOf(tabId) === -1) return;
+    tabButtons.forEach(function (btn) {
+      var active = btn.getAttribute("data-tab") === tabId;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+    });
+    validTabs.forEach(function (id) {
+      var panel = document.getElementById("panel-" + id);
+      if (panel) panel.classList.toggle("active", id === tabId);
+    });
+    if (updateHash) {
+      var nextHash = "#" + tabId;
+      if (window.location.hash !== nextHash) {
+        if (window.history && window.history.replaceState) {
+          window.history.replaceState(null, "", nextHash);
+        } else {
+          window.location.hash = nextHash;
+        }
+      }
+    }
+  }
+  function syncTabFromHash() {
+    var hashTab = (window.location.hash || "").replace(/^#/, "").toLowerCase();
+    activateTab(validTabs.indexOf(hashTab) !== -1 ? hashTab : "agents", false);
+  }
+  tabButtons.forEach(function (btn) {
+    btn.onclick = function () {
+      activateTab(btn.getAttribute("data-tab"), true);
+    };
+  });
+  window.addEventListener("hashchange", syncTabFromHash);
+  syncTabFromHash();
+
   function el(tag, cls, text) {
     var node = document.createElement(tag);
     if (cls) node.className = cls;
@@ -308,10 +490,27 @@
     return node;
   }
 
+  function safeHref(raw, fallback) {
+    var s = typeof raw === "string" ? raw.trim() : "";
+    if (!s) return fallback;
+    if ((s.charAt(0) === "/" && s.charAt(1) !== "/") || /^https?:\/\//i.test(s) || /^proxy:\/\//i.test(s)) {
+      return s;
+    }
+    return fallback;
+  }
+
+  function buildAddHref(username, slug, fallbackAddUrl) {
+    var canonical = "https://" + username + ".proxy.ing/p/" + slug + "/";
+    var generated = "proxy://add?from=" + encodeURIComponent(canonical);
+    var s = typeof fallbackAddUrl === "string" ? fallbackAddUrl.trim() : "";
+    if (/^proxy:\/\//i.test(s) || /^https?:\/\//i.test(s)) return s;
+    return generated;
+  }
+
   function renderProfile(p) {
     if (!p) return;
-    var name = p.display_name || p.username || fallbackUser;
-    var username = p.username || fallbackUser;
+    var name = p.display_name || p.username || fallbackUser || "Proxy";
+    var username = p.username || fallbackUser || "proxy";
     document.title = name + " · " + username + ".proxy.ing";
     document.getElementById("nav-handle").textContent = username + ".proxy.ing";
     document.getElementById("profile-name").textContent = name;
@@ -322,40 +521,135 @@
       document.getElementById("move-price-tag").textContent = "$" + p.move_price_usdc + " USDC · x402";
     }
 
+    var agents = p.agents || [];
+    var parties = p.parties || [];
+    var pages = (p.pages || []).filter(function (item) { return item.slug !== "home"; });
+    var skillsets = p.skillsets || [];
+    var skills = p.skills || [];
+
+    document.getElementById("count-agents").textContent = String(agents.length);
+    document.getElementById("count-parties").textContent = String(parties.length);
+    document.getElementById("count-pages").textContent = String(pages.length);
+    document.getElementById("count-skills").textContent = String(skillsets.length + skills.length);
+
+    var agentsGrid = document.getElementById("agents-grid");
+    agentsGrid.innerHTML = "";
+    if (agents.length === 0) {
+      var emptyAgent = el("div", "card");
+      emptyAgent.appendChild(el("div", "card-title", "No public agents yet"));
+      emptyAgent.appendChild(el("p", "card-desc", "Share an agent to list it on your public profile."));
+      agentsGrid.appendChild(emptyAgent);
+    } else {
+      agents.forEach(function (agent) {
+        var a = el("a", "card");
+        a.href = safeHref(agent.url, "/" + agent.id);
+        var top = el("div");
+        top.appendChild(el("div", "card-title", agent.name + " · " + (agent.role || "Agent")));
+        top.appendChild(el("p", "card-desc", agent.description || ""));
+        a.appendChild(top);
+        agentsGrid.appendChild(a);
+      });
+    }
+
+    var partiesGrid = document.getElementById("parties-grid");
+    partiesGrid.innerHTML = "";
+    if (parties.length === 0) {
+      var emptyParty = el("div", "card");
+      emptyParty.appendChild(el("div", "card-title", "No standing parties yet"));
+      emptyParty.appendChild(el("p", "card-desc", "Share a party to let others inspect or add its playbook."));
+      partiesGrid.appendChild(emptyParty);
+    } else {
+      parties.forEach(function (party) {
+        var a = el("a", "card");
+        a.href = safeHref(party.url, "/" + party.id);
+        var top = el("div");
+        top.appendChild(el("div", "card-title", party.name + " · " + (party.seats || 3) + " seats"));
+        top.appendChild(el("p", "card-desc", party.description || ""));
+        a.appendChild(top);
+        partiesGrid.appendChild(a);
+      });
+    }
+
     var pagesGrid = document.getElementById("pages-grid");
     pagesGrid.innerHTML = "";
-    var pages = (p.pages || []).filter(function (item) { return item.slug !== "home"; });
     if (pages.length === 0) {
       var emptyCard = el("div", "card");
-      emptyCard.appendChild(el("div", "card-title", "Home (/p/home)"));
-      emptyCard.appendChild(el("p", "card-desc", "Edit ~/Proxy/pages/home/index.html to customize this page or add new folders in ~/Proxy/pages/<slug>/."));
+      var top = el("div");
+      top.appendChild(el("div", "card-title", "Home (/p/home)"));
+      top.appendChild(el("p", "card-desc", "Edit ~/Proxy/pages/home/index.html to customize this page or add new folders in ~/Proxy/pages/<slug>/."));
+      emptyCard.appendChild(top);
       pagesGrid.appendChild(emptyCard);
     } else {
       pages.forEach(function (page) {
         var a = el("a", "card");
-        a.href = page.url || ("/p/" + page.slug + "/");
-        a.appendChild(el("div", "card-title", page.title || page.slug));
-        a.appendChild(el("p", "card-desc", page.description || ("/p/" + page.slug + "/")));
+        a.href = safeHref(page.url, "/p/" + page.slug + "/");
+        var top = el("div");
+        top.appendChild(el("div", "card-title", page.title || page.slug));
+        top.appendChild(el("p", "card-desc", page.description || ("/p/" + page.slug + "/")));
+        a.appendChild(top);
         pagesGrid.appendChild(a);
       });
     }
 
-    var agentsGrid = document.getElementById("agents-grid");
-    agentsGrid.innerHTML = "";
-    (p.agents || []).forEach(function (agent) {
-      var a = el("a", "card");
-      a.href = agent.url || ("/" + agent.id);
-      a.appendChild(el("div", "card-title", agent.name + " · " + (agent.role || "Agent")));
-      a.appendChild(el("p", "card-desc", agent.description || ""));
-      agentsGrid.appendChild(a);
-    });
-    (p.parties || []).forEach(function (party) {
-      var a = el("a", "card");
-      a.href = party.url || ("/" + party.id);
-      a.appendChild(el("div", "card-title", party.name + " · " + (party.seats || 3) + " seats"));
-      a.appendChild(el("p", "card-desc", party.description || ""));
-      agentsGrid.appendChild(a);
-    });
+    var skillsetsRows = document.getElementById("skillsets-rows");
+    skillsetsRows.innerHTML = "";
+    if (skillsets.length === 0) {
+      var emptyRow = el("div", "skillset-row");
+      var main = el("div", "skillset-main");
+      main.appendChild(el("div", "card-title", "No skillsets published yet"));
+      main.appendChild(el("p", "card-desc", "Publish a skillset snapshot to share curated skill bundles with SHA-256 verification."));
+      emptyRow.appendChild(main);
+      skillsetsRows.appendChild(emptyRow);
+    } else {
+      skillsets.forEach(function (set) {
+        var slug = set.slug || ("skillset-" + set.id);
+        var row = el("div", "skillset-row");
+        var main = el("a", "skillset-main");
+        main.href = safeHref(set.url, "/p/" + slug + "/");
+        var count = set.skill_count || (set.skills ? set.skills.length : 0);
+        var countLabel = count + (count === 1 ? " skill" : " skills");
+        main.appendChild(el("div", "card-title", (set.name || set.id) + " · " + countLabel));
+        main.appendChild(el("p", "card-desc", set.description || ""));
+        row.appendChild(main);
+
+        var meta = el("div", "skillset-meta");
+        meta.appendChild(el("span", "lines-badge", "+" + (set.eager_lines || 0) + " lines"));
+        var addBtn = el("a", "add-pill", "Add");
+        addBtn.href = buildAddHref(username, slug, set.add_url);
+        meta.appendChild(addBtn);
+        row.appendChild(meta);
+        skillsetsRows.appendChild(row);
+      });
+    }
+
+    var skillsGrid = document.getElementById("skills-grid");
+    skillsGrid.innerHTML = "";
+    if (skills.length === 0) {
+      var emptySkill = el("div", "card");
+      var sTop = el("div");
+      sTop.appendChild(el("div", "card-title", "No individual skills published yet"));
+      sTop.appendChild(el("p", "card-desc", "Pinned skills install atomically with SHA-256 verification and auto-update off."));
+      emptySkill.appendChild(sTop);
+      skillsGrid.appendChild(emptySkill);
+    } else {
+      skills.forEach(function (skill) {
+        var slug = skill.slug || ("skill-" + skill.id);
+        var card = el("div", "card");
+        var topLink = el("a");
+        topLink.href = safeHref(skill.url, "/p/" + slug + "/");
+        topLink.appendChild(el("div", "card-title", skill.name || skill.id));
+        topLink.appendChild(el("p", "card-desc", skill.description || ""));
+        card.appendChild(topLink);
+
+        var foot = el("div", "card-foot");
+        foot.appendChild(el("span", "lines-badge", "+" + (skill.eager_lines || 0) + " lines"));
+        var addBtn = el("a", "add-pill", "Add");
+        addBtn.href = buildAddHref(username, slug, skill.add_url);
+        foot.appendChild(addBtn);
+        card.appendChild(foot);
+        skillsGrid.appendChild(card);
+      });
+    }
   }
 
   fetch("/v1/public-profile")
