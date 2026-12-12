@@ -281,36 +281,23 @@ impl Agent {
     pub(super) async fn write(&self, wire: &Value) -> Result<(), HostError> {
         self.check_active()?;
         let bytes = format!("{wire}\n").into_bytes();
-        let mut written = 0;
-        match tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let mut stdin = self.stdin.lock().await;
-                if self.retired.load(Ordering::SeqCst) {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::BrokenPipe,
-                        "agent handle is retired",
-                    ));
-                }
-                if let Some(stdin) = stdin.as_mut() {
-                    while written < bytes.len() {
-                        let count = stdin.write(&bytes[written..]).await?;
-                        if count == 0 {
-                            return Err(std::io::ErrorKind::WriteZero.into());
-                        }
-                        written += count;
-                    }
-                    stdin.flush().await?;
-                    return Ok::<_, std::io::Error>(());
-                }
-                drop(stdin);
-                tokio::time::sleep(Duration::from_millis(10)).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let Ok(mut stdin) = tokio::time::timeout_at(deadline, self.stdin.lock()).await else {
+                return Err(HostError::Stopped);
+            };
+            if self.retired.load(Ordering::SeqCst) {
+                return Err(HostError::Stopped);
             }
-        })
-        .await
-        {
-            Ok(Ok(())) => Ok(()),
-            _ if written == 0 => Err(HostError::Stopped),
-            _ => Err(HostError::AcceptanceUnknown),
+            if let Some(pipe) = stdin.as_mut() {
+                return pipe.write_line(bytes, deadline).await;
+            }
+            drop(stdin);
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(HostError::Stopped);
+            }
+            tokio::time::sleep_until((now + Duration::from_millis(10)).min(deadline)).await;
         }
     }
 }

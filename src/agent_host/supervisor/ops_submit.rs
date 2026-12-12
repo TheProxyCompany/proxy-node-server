@@ -269,15 +269,17 @@ impl AgentHost {
     ) -> Result<(), HostError> {
         let agent = self.agent(id)?;
         agent.check_active()?;
-        let mut pipe = agent.stdin.lock().await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let Ok(mut pipe) = tokio::time::timeout_at(deadline, agent.stdin.lock()).await else {
+            return Err(HostError::Stopped);
+        };
         let pipe = pipe.as_mut().ok_or(HostError::Stopped)?;
         let mut command = json!({"type":"abort"});
         if let Some(input_id) = input_id {
             command["input_id"] = input_id.into();
         }
-        pipe.write_all(format!("{command}\n").as_bytes()).await?;
-        pipe.flush().await?;
-        Ok(())
+        pipe.write_line(format!("{command}\n").into_bytes(), deadline)
+            .await
     }
 
     pub async fn stop(&self, id: &str) -> Result<(), HostError> {
