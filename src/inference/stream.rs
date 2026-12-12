@@ -16,6 +16,7 @@ pub use crate::inference::responses_wire::TurnUsageExtras;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct InferenceStreamTurnMetadata {
     pub auth_route: Option<String>,
+    pub request_id: Option<String>,
     pub usage_extras: TurnUsageExtras,
 }
 
@@ -38,6 +39,18 @@ impl InferenceStreamMetadataHandle {
 
     pub fn set_usage_extras(&self, usage_extras: TurnUsageExtras) {
         self.lock().usage_extras = usage_extras;
+    }
+
+    pub fn usage_extras(&self) -> TurnUsageExtras {
+        self.lock().usage_extras.clone()
+    }
+
+    pub fn set_request_id(&self, request_id: impl Into<String>) {
+        self.lock().request_id = Some(request_id.into());
+    }
+
+    pub fn request_id(&self) -> Option<String> {
+        self.lock().request_id.clone()
     }
 }
 

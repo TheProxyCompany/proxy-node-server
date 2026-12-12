@@ -31,6 +31,7 @@ pub struct ProxyCreditsSigner {
     origin: String,
     username: String,
     device_id: String,
+    last_request_id: std::sync::Mutex<Option<String>>,
 }
 
 impl ProxyCreditsSigner {
@@ -43,7 +44,7 @@ impl ProxyCreditsSigner {
     ) -> Result<reqwest::Response, InferenceError> {
         let request_id = uuid::Uuid::new_v4().to_string();
         let body = serde_json::to_vec(payload)?;
-        send_signed_response(
+        let response = send_signed_response(
             http,
             &self.identity,
             &self.origin,
@@ -56,7 +57,14 @@ impl ProxyCreditsSigner {
             &request_id,
             body,
         )
-        .await
+        .await?;
+        if response.status().is_success() {
+            *self
+                .last_request_id
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = Some(request_id);
+        }
+        Ok(response)
     }
 }
 
@@ -187,9 +195,10 @@ pub async fn stream_at_origin(
         origin: origin.to_string(),
         username: identity.username,
         device_id: identity.registry_device_id,
+        last_request_id: Default::default(),
     };
 
-    match native_format {
+    let stream = match native_format {
         ApiFormat::Messages => messages::stream_proxy_credits(http, &signer, request).await,
         ApiFormat::GenerateContent => {
             generate_content::stream_proxy_credits(http, &signer, request).await
@@ -210,7 +219,15 @@ pub async fn stream_at_origin(
             }
             Ok(chat_completions::stream_response(response, model).await)
         }
+    }?;
+    if let Some(id) = signer
+        .last_request_id
+        .into_inner()
+        .unwrap_or_else(|error| error.into_inner())
+    {
+        stream.metadata_handle().set_request_id(id);
     }
+    Ok(stream)
 }
 
 fn mesh_registry_device_id(
