@@ -1,12 +1,11 @@
 //! OpenAI ChatGPT `conversations.json` (mapping graph or messages array) and `.zip` archive adapter.
 
 use std::collections::HashSet;
-use std::fs;
 use std::path::Path;
 
 use serde_json::Value;
 
-use super::read_zip_entries;
+use super::zip::{read_bounded_file, read_zip_entries_from_path, sniff_zip_entries_from_path};
 use crate::chat_import::{
     CHATGPT_ADAPTER_ID, ChatImportAdapter, ChatImportAdapterDescriptor, ChatImportSourceKind,
     ImportedConversation, ImportedTurn, extract_value_text, file_mtime_secs, normalize_role,
@@ -42,15 +41,9 @@ impl ChatImportAdapter for ChatGptAdapter {
             };
         }
         if head.starts_with(b"PK\x03\x04") {
-            let Ok(bytes) = fs::read(path) else {
-                return 0;
-            };
-            let Ok(entries) = read_zip_entries(&bytes, is_conv_json_name) else {
-                return 0;
-            };
-            let matched = entries.iter().any(|(_, p)| {
-                let s = String::from_utf8_lossy(&p[..p.len().min(16_384)]);
-                s.contains("\"mapping\"") || s.contains("\"current_node\"")
+            let matched = sniff_zip_entries_from_path(path, is_conv_json_name, |_, head| {
+                let text = String::from_utf8_lossy(head);
+                text.contains("\"mapping\"") || text.contains("\"current_node\"")
             });
             return if matched { 96 } else { 0 };
         }
@@ -80,15 +73,16 @@ impl ChatImportAdapter for ChatGptAdapter {
         } else {
             path.to_path_buf()
         };
-        let raw = fs::read(&target).map_err(|e| format!("reading {}: {e}", target.display()))?;
-        if raw.starts_with(b"PK\x03\x04") {
+        if read_sniff_head(&target)?.starts_with(b"PK\x03\x04") {
             let mut out = Vec::new();
-            for (_, payload) in read_zip_entries(&raw, is_conv_json_name)? {
-                out.extend(parse_conversations_bytes(&payload, fallback_ts)?);
-            }
+            read_zip_entries_from_path(&target, is_conv_json_name, |_, payload| {
+                out.extend(parse_conversations_bytes(payload, fallback_ts)?);
+                Ok(())
+            })?;
             return Ok(out);
         }
-        parse_conversations_bytes(&raw, fallback_ts)
+        parse_conversations_bytes(&read_bounded_file(&target)?, fallback_ts)
+            .map_err(|err| format!("{}: {err}", target.display()))
     }
 }
 

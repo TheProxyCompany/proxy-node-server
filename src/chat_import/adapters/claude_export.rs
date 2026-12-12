@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::read_zip_entries;
+use super::zip::{read_bounded_file, read_zip_entries_from_path, sniff_zip_entries_from_path};
 use crate::chat_import::{
     CLAUDE_EXPORT_ADAPTER_ID, ChatImportAdapter, ChatImportAdapterDescriptor, ChatImportSourceKind,
     ImportedConversation, ImportedTurn, extract_value_text, file_mtime_secs, normalize_role,
@@ -38,24 +38,20 @@ impl ChatImportAdapter for ClaudeExportAdapter {
 
     fn sniff(&self, path: &Path, head: &[u8]) -> u8 {
         if path.is_dir() {
-            return export_files_in(path)
-                .iter()
-                .map(|file| self.sniff(file, &read_sniff_head(file).unwrap_or_default()))
-                .max()
-                .unwrap_or(0);
+            return export_files_in(path).map_or(0, |files| {
+                files
+                    .iter()
+                    .map(|file| self.sniff(file, &read_sniff_head(file).unwrap_or_default()))
+                    .max()
+                    .unwrap_or(0)
+            });
         }
         if head.starts_with(b"PK\x03\x04") {
-            let Some(entries) = fs::read(path)
-                .ok()
-                .and_then(|b| read_zip_entries(&b, is_export_name).ok())
-            else {
-                return 0;
-            };
-            return u8::from(
-                entries
-                    .iter()
-                    .any(|(name, p)| looks_like_claude_export(name, p)),
-            ) * 96;
+            return u8::from(sniff_zip_entries_from_path(
+                path,
+                is_export_name,
+                looks_like_claude_export,
+            )) * 96;
         }
         let label = entry_label_for_path(path);
         u8::from(looks_like_claude_export(&label, head)) * 95
@@ -63,104 +59,79 @@ impl ChatImportAdapter for ClaudeExportAdapter {
 
     fn parse_conversations(&self, path: &Path) -> Result<Vec<ImportedConversation>, String> {
         let fallback_ts = file_mtime_secs(path);
-        if path.is_dir() {
-            let mut matched_any = false;
-            let mut out = Vec::new();
-            for file in export_files_in(path) {
-                let raw =
-                    fs::read(&file).map_err(|e| format!("reading {}: {e}", file.display()))?;
-                if raw.starts_with(b"PK\x03\x04") {
-                    let entries = read_zip_entries(&raw, is_export_name)
-                        .map_err(|e| format!("{}: {e}", file.display()))?;
-                    if entries.is_empty() {
-                        continue;
-                    }
-                    matched_any = true;
-                    for (name, payload) in entries {
-                        let parsed = parse_anthropic_json(&payload, fallback_ts)
-                            .map_err(|e| format!("{}:{name}: {e}", file.display()))?;
-                        out.extend(parsed);
-                    }
-                } else {
-                    matched_any = true;
-                    let parsed = parse_anthropic_json(&raw, fallback_ts)
-                        .map_err(|e| format!("{}: {e}", file.display()))?;
-                    out.extend(parsed);
-                }
+        let files = if path.is_dir() {
+            export_files_in(path)?
+        } else {
+            vec![path.to_owned()]
+        };
+        let mut out = Vec::new();
+        let mut matched = false;
+        for file in files {
+            let mut parse = |name: &str, bytes: &[u8]| {
+                out.extend(parse_anthropic_json(name, bytes, fallback_ts)?);
+                Ok(())
+            };
+            if read_sniff_head(&file)?.starts_with(b"PK\x03\x04") {
+                matched |= read_zip_entries_from_path(&file, is_export_name, parse)?;
+            } else {
+                parse(&entry_label_for_path(&file), &read_bounded_file(&file)?)
+                    .map_err(|err: String| format!("{}: {err}", file.display()))?;
+                matched = true;
             }
-            if !matched_any {
-                return Err(format!(
-                    "no conversations.json, projects.json, or Claude export zip in {}",
-                    path.display()
-                ));
-            }
-            return Ok(dedupe_conversations(out));
         }
-        let raw = fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
-        if raw.starts_with(b"PK\x03\x04") {
-            let entries = read_zip_entries(&raw, is_export_name)?;
-            if entries.is_empty() {
-                return Err(format!(
-                    "no conversations.json, projects.json, or projects/*.json in {}",
-                    path.display()
-                ));
-            }
-            let mut out = Vec::new();
-            for (name, payload) in entries {
-                let parsed = parse_anthropic_json(&payload, fallback_ts)
-                    .map_err(|e| format!("{name}: {e}"))?;
-                out.extend(parsed);
-            }
-            return Ok(dedupe_conversations(out));
+        if !matched {
+            return Err(format!(
+                "no conversations.json, projects.json, or projects/*.json in {}",
+                path.display()
+            ));
         }
-        parse_anthropic_json(&raw, fallback_ts)
-            .map(dedupe_conversations)
-            .map_err(|e| format!("{}: {e}", path.display()))
+        Ok(dedupe_conversations(out))
     }
 }
 
-const EXPORT_FILE_NAMES: [&str; 2] = ["conversations.json", "projects.json"];
-
-fn export_files_in(dir: &Path) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = EXPORT_FILE_NAMES
-        .iter()
-        .map(|name| dir.join(name))
-        .filter(|file| file.is_file())
-        .collect();
-    out.extend(sorted_dir_files(&dir.join("projects"), ".json"));
-    out.extend(
-        sorted_dir_files(dir, ".zip")
-            .into_iter()
-            .filter(|p| is_split_export_zip(p)),
-    );
-    out
-}
-
-fn is_split_export_zip(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|name| {
+fn export_files_in(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut parents = vec![(dir.to_owned(), false)];
+    let mut files = Vec::new();
+    while let Some((parent, nested)) = parents.pop() {
+        let error = |err| format!("reading directory {}: {err}", parent.display());
+        let entries = fs::read_dir(&parent).map_err(error)?;
+        for entry in entries {
+            let path = entry.map_err(error)?.path();
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
             let lower = name.to_ascii_lowercase();
-            lower.starts_with("conversations-") || lower.starts_with("projects-")
-        })
-}
-
-fn sorted_dir_files(dir: &Path, suffix: &str) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut files: Vec<PathBuf> = entries
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| {
-            p.is_file()
-                && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                    !n.starts_with('.') && n.to_ascii_lowercase().ends_with(suffix)
-                })
-        })
-        .collect();
-    files.sort();
-    files
+            if !nested && lower == "projects" {
+                if fs::metadata(&path)
+                    .map_err(|err| format!("reading {}: {err}", path.display()))?
+                    .is_dir()
+                {
+                    parents.push((path, true));
+                }
+                continue;
+            }
+            let order = if nested && !name.starts_with('.') && lower.ends_with(".json") {
+                1
+            } else if !nested && matches!(lower.as_str(), "conversations.json" | "projects.json") {
+                0
+            } else if !nested
+                && lower.ends_with(".zip")
+                && (lower.starts_with("conversations-") || lower.starts_with("projects-"))
+            {
+                2
+            } else {
+                continue;
+            };
+            if fs::metadata(&path)
+                .map_err(|err| format!("reading {}: {err}", path.display()))?
+                .is_file()
+            {
+                files.push((order, path));
+            }
+        }
+    }
+    files.sort_unstable();
+    Ok(files.into_iter().map(|(_, path)| path).collect())
 }
 
 fn entry_label_for_path(path: &Path) -> String {
@@ -172,7 +143,7 @@ fn entry_label_for_path(path: &Path) -> String {
         .parent()
         .and_then(|p| p.file_name())
         .and_then(|n| n.to_str())
-        == Some("projects")
+        .is_some_and(|name| name.eq_ignore_ascii_case("projects"))
     {
         format!("projects/{file_name}")
     } else {
@@ -184,8 +155,9 @@ fn is_export_name(name: &str) -> bool {
     if name.starts_with("__MACOSX/") || name.contains("/__MACOSX/") {
         return false;
     }
-    name == "conversations.json"
-        || name.ends_with("/conversations.json")
+    name.rsplit('/')
+        .next()
+        .is_some_and(|file| file.eq_ignore_ascii_case("conversations.json"))
         || is_project_entry_name(name)
 }
 
@@ -193,12 +165,13 @@ fn is_project_entry_name(name: &str) -> bool {
     if name.starts_with("__MACOSX/") || name.contains("/__MACOSX/") {
         return false;
     }
-    if name == "projects.json" || name.ends_with("/projects.json") {
+    let lower = name.to_ascii_lowercase();
+    if lower == "projects.json" || lower.ends_with("/projects.json") {
         return true;
     }
-    let trimmed = name
+    let trimmed = lower
         .strip_prefix("projects/")
-        .or_else(|| name.rsplit_once("/projects/").map(|(_, rest)| rest));
+        .or_else(|| lower.rsplit_once("/projects/").map(|(_, rest)| rest));
     trimmed.is_some_and(|file| {
         !file.is_empty() && !file.contains('/') && !file.starts_with('.') && file.ends_with(".json")
     })
@@ -235,6 +208,7 @@ fn dedupe_conversations(items: Vec<ImportedConversation>) -> Vec<ImportedConvers
 }
 
 fn parse_anthropic_json(
+    name: &str,
     bytes: &[u8],
     fallback_ts: u64,
 ) -> Result<Vec<ImportedConversation>, String> {
@@ -254,7 +228,11 @@ fn parse_anthropic_json(
     let mut out = Vec::new();
     for conv in items {
         let Some(msgs) = conv.get("chat_messages").and_then(Value::as_array) else {
-            out.extend(parse_project(conv, fallback_ts));
+            out.extend(parse_project(
+                conv,
+                is_project_entry_name(name),
+                fallback_ts,
+            ));
             continue;
         };
         let created_at = parse_timestamp_secs(conv.get("created_at")).unwrap_or(fallback_ts);
@@ -316,7 +294,11 @@ fn parse_anthropic_json(
     Ok(out)
 }
 
-fn parse_project(project: &Value, fallback_ts: u64) -> Option<ImportedConversation> {
+fn parse_project(
+    project: &Value,
+    project_entry: bool,
+    fallback_ts: u64,
+) -> Option<ImportedConversation> {
     if project
         .get("is_starter_project")
         .and_then(Value::as_bool)
@@ -324,8 +306,14 @@ fn parse_project(project: &Value, fallback_ts: u64) -> Option<ImportedConversati
     {
         return None;
     }
+    let has_project_marker = project_entry
+        || project.get("is_private").is_some()
+        || project.get("is_starter_project").is_some();
     if !project.get("prompt_template").is_some_and(|v| !v.is_null())
         && !project.get("docs").is_some_and(Value::is_array)
+        && !(has_project_marker
+            && text(project, "uuid").is_some()
+            && text(project, "description").is_some())
     {
         return None;
     }
@@ -363,7 +351,10 @@ fn parse_project(project: &Value, fallback_ts: u64) -> Option<ImportedConversati
         let Some(content) = text(doc, "content") else {
             continue;
         };
-        let filename = text(doc, "filename").unwrap_or("Untitled");
+        let filename = ["file_name", "filename", "name"]
+            .into_iter()
+            .find_map(|key| text(doc, key))
+            .unwrap_or("Untitled");
         let timestamp =
             parse_timestamp_secs(doc.get("created_at").or_else(|| doc.get("updated_at")))
                 .unwrap_or(created_at);
