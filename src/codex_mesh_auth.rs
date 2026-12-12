@@ -88,8 +88,12 @@ pub fn read_codex_credentials_store_mode(codex_dir: &Path) -> CodexCredentialsSt
     CodexCredentialsStoreMode::Auto
 }
 
+#[path = "codex_oauth_presence.rs"]
+mod presence;
+pub use presence::{CodexOAuthPresence, check_live_codex_oauth};
+
 pub fn has_live_codex_oauth(codex_home: Option<&Path>) -> bool {
-    read_local_codex_oauth_token(codex_home).is_some_and(|token| token.is_live())
+    check_live_codex_oauth(codex_home) == CodexOAuthPresence::Present
 }
 
 pub fn read_local_codex_oauth_token(codex_home: Option<&Path>) -> Option<CodexOAuthToken> {
@@ -232,16 +236,134 @@ fn jwt_account_id(jwt: &str) -> Option<String> {
 }
 
 #[cfg(target_os = "macos")]
-fn read_macos_keychain_codex_auth() -> Option<CodexOAuthToken> {
-    let output = std::process::Command::new("/usr/bin/security")
-        .args(["find-generic-password", "-s", "Codex Auth", "-w"])
-        .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| parse_codex_auth_json(output.stdout.trim_ascii()))
+enum MacosKeychainQuery {
+    Present(Vec<u8>),
+    Absent,
+    Unknown,
+}
+
+#[cfg(target_os = "macos")]
+fn drain_pipe_capped(
+    pipe: impl std::io::Read + Send + 'static,
+    cap: usize,
+) -> std::sync::mpsc::Receiver<Option<Vec<u8>>> {
+    use std::io::Read;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let complete = pipe.take(cap as u64 + 1).read_to_end(&mut out).is_ok() && out.len() <= cap;
+        let _ = sender.send(complete.then_some(out));
+    });
+    receiver
+}
+
+/// Run `/usr/bin/security find-generic-password` with a 2-second deadline and
+/// closed stdin so a locked or prompting Keychain cannot hang callers.
+/// Only exit status 44 with `errSecItemNotFound` stderr establishes `Absent`;
+/// locked keychains, timeouts, signals, and I/O errors return `Unknown`.
+#[cfg(target_os = "macos")]
+fn query_macos_keychain_generic_password(
+    service: &str,
+    include_secret: bool,
+) -> MacosKeychainQuery {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    const SECURITY_EXIT_ITEM_NOT_FOUND: i32 = 44;
+    const KEYCHAIN_TIMEOUT: Duration = Duration::from_secs(2);
+    const MAX_STDOUT_BYTES: usize = 64 * 1024;
+    const MAX_STDERR_BYTES: usize = 1024;
+
+    let mut command = Command::new("/usr/bin/security");
+    command.args(["find-generic-password", "-s", service]);
+    if include_secret {
+        command.arg("-w");
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(if include_secret {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stderr(Stdio::piped());
+
+    let deadline = Instant::now() + KEYCHAIN_TIMEOUT;
+    let Ok(mut child) = command.spawn() else {
+        return MacosKeychainQuery::Unknown;
+    };
+    let stdout_handle = child
+        .stdout
+        .take()
+        .map(|pipe| drain_pipe_capped(pipe, MAX_STDOUT_BYTES));
+    let stderr_handle = child
+        .stderr
+        .take()
+        .map(|pipe| drain_pipe_capped(pipe, MAX_STDERR_BYTES));
+
+    let status_opt = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(
+                    Duration::from_millis(10)
+                        .min(deadline.saturating_duration_since(Instant::now())),
+                );
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let Some(status) = status_opt else {
+        return MacosKeychainQuery::Unknown;
+    };
+    let receive = |pipe: std::sync::mpsc::Receiver<Option<Vec<u8>>>| {
+        pipe.recv_timeout(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(50)),
+        )
+        .ok()
         .flatten()
+    };
+    let stdout = match stdout_handle.map(receive) {
+        Some(Some(bytes)) => bytes,
+        Some(None) => return MacosKeychainQuery::Unknown,
+        None => Vec::new(),
+    };
+    let Some(stderr) = stderr_handle.and_then(receive) else {
+        return MacosKeychainQuery::Unknown;
+    };
+    let stderr_text = String::from_utf8_lossy(&stderr);
+    if status.success() {
+        MacosKeychainQuery::Present(stdout)
+    } else if status.code() == Some(SECURITY_EXIT_ITEM_NOT_FOUND)
+        && stderr_text.contains("The specified item could not be found in the keychain")
+    {
+        MacosKeychainQuery::Absent
+    } else {
+        MacosKeychainQuery::Unknown
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_keychain_service_presence(service: &str) -> CodexOAuthPresence {
+    match query_macos_keychain_generic_password(service, false) {
+        MacosKeychainQuery::Present(_) => CodexOAuthPresence::Present,
+        MacosKeychainQuery::Absent => CodexOAuthPresence::Absent,
+        MacosKeychainQuery::Unknown => CodexOAuthPresence::Unknown,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_keychain_codex_auth() -> Option<CodexOAuthToken> {
+    match query_macos_keychain_generic_password("Codex Auth", true) {
+        MacosKeychainQuery::Present(stdout) => parse_codex_auth_json(stdout.trim_ascii()),
+        MacosKeychainQuery::Absent | MacosKeychainQuery::Unknown => None,
+    }
 }
 
 #[derive(Default)]
@@ -292,6 +414,8 @@ impl CodexRefreshCoordinator {
             }
         }
         refresh_fn().await?;
+        #[cfg(target_os = "macos")]
+        presence::invalidate();
         read_token().ok_or_else(|| "Codex OAuth credentials unavailable after refresh".to_string())
     }
 }

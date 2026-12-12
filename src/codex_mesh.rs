@@ -307,10 +307,13 @@ async fn relay_codex_responses_inner(
 #[path = "codex_mesh_auth.rs"]
 mod auth;
 use auth::TOKEN_REFRESH_SKEW_SECS;
+#[cfg(target_os = "macos")]
+pub use auth::macos_keychain_service_presence;
 pub use auth::{
-    CodexCredentialsStoreMode, CodexOAuthToken, CodexRefreshCoordinator, has_live_codex_oauth,
-    parse_codex_auth_json, read_codex_credentials_store_mode,
-    read_codex_oauth_token_with_keychain_reader, read_local_codex_oauth_token, resolve_codex_home,
+    CodexCredentialsStoreMode, CodexOAuthPresence, CodexOAuthToken, CodexRefreshCoordinator,
+    check_live_codex_oauth, has_live_codex_oauth, parse_codex_auth_json,
+    read_codex_credentials_store_mode, read_codex_oauth_token_with_keychain_reader,
+    read_local_codex_oauth_token, resolve_codex_home,
 };
 
 pub async fn forward_codex_responses_upstream<F>(
