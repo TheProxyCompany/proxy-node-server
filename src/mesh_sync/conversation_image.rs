@@ -54,10 +54,10 @@ impl Images {
             *order.device.as_bytes(),
             *order.op_id.as_bytes(),
         );
+        self.timestamps.include(stamp, mutation);
         if self.boundary.as_ref().is_some_and(|(cut, _)| stamp <= *cut) {
             return;
         }
-        self.timestamps.include(stamp, mutation);
         match mutation {
             Mutation::Upsert { columns } if text(columns, "kind") == Some("party") => {
                 assign(&mut self.party, stamp, || columns.clone());
@@ -339,9 +339,17 @@ pub(super) fn would_close(
     order: OrderKey,
 ) -> Result<bool, SqliteError> {
     let mut state = current(conn, op, order)?;
-    let previous = state.materialized();
+    let id = op.row_pk();
+    let completed = |state: &Images| -> Result<_, SqliteError> {
+        Ok(state
+            .materialized()
+            .map(|image| state.timestamps.complete(conn, &id, image))
+            .transpose()?
+            .and_then(|(image, ready)| ready.then_some(image)))
+    };
+    let previous = completed(&state)?;
     state.include(order, &op.mutation);
-    let Some(image) = state.materialized() else {
+    let Some(image) = completed(&state)? else {
         return Ok(false);
     };
     if Some(&image) == previous.as_ref() {

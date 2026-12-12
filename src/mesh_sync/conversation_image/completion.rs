@@ -1,19 +1,25 @@
 use super::{
     Column, Connection, Deserialize, Images, Mutation, Register, Scalar, Serialize, SqliteError,
-    Stamp, assign, codec, text,
+    Stamp, assign, codec,
 };
 use crate::sqlite::rows::ScalarSqlExt;
 
 const NAMES: [&str; 2] = ["created_at", "updated_at"];
 
 #[derive(Clone, PartialEq, Default, Serialize, Deserialize)]
-pub(super) struct Timestamps([Register<Scalar>; 2]);
+pub(super) struct Timestamps {
+    values: [Register<Scalar>; 2],
+    deleted: Option<Stamp>,
+}
 
 impl Timestamps {
     pub(super) fn include(&mut self, stamp: Stamp, mutation: &Mutation) {
-        if !matches!(mutation, Mutation::Upsert { columns } if text(columns, "kind") != Some("private_thread"))
-        {
-            for slot in &mut self.0 {
+        if self.deleted.is_some_and(|cut| stamp <= cut) {
+            return;
+        }
+        if matches!(mutation, Mutation::Delete) {
+            self.deleted = Some(stamp);
+            for slot in &mut self.values {
                 if slot.as_ref().is_some_and(|(order, _)| *order <= stamp) {
                     *slot = None;
                 }
@@ -25,7 +31,7 @@ impl Timestamps {
     }
 
     fn include_columns(&mut self, stamp: Stamp, columns: &[Column]) {
-        for (name, slot) in NAMES.into_iter().zip(&mut self.0) {
+        for (name, slot) in NAMES.into_iter().zip(&mut self.values) {
             if let Some(column) = columns.iter().find(|column| column.name == name) {
                 assign(slot, stamp, || column.value.clone());
             }
@@ -57,7 +63,7 @@ impl Timestamps {
                         let Some((_, value)) = NAMES
                             .iter()
                             .position(|key| *key == name)
-                            .and_then(|index| self.0[index].as_ref())
+                            .and_then(|index| self.values[index].as_ref())
                         else {
                             ready = false;
                             continue;
@@ -68,6 +74,9 @@ impl Timestamps {
                 };
                 columns.push(Column { name, value });
             }
+        }
+        if !ready && self.deleted.is_some() {
+            return Ok((Mutation::Delete, true));
         }
         Ok((image, ready))
     }
@@ -83,7 +92,15 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Images, SqliteError> {
             state.timestamps.include_columns(*stamp, columns);
         }
     } else {
-        state.timestamps = postcard::from_bytes(trailer).map_err(codec)?;
+        let (values, tail) = postcard::take_from_bytes(trailer).map_err(codec)?;
+        state.timestamps.values = values;
+        state.timestamps.deleted = if tail.is_empty() {
+            state.boundary.as_ref().and_then(|(stamp, mutation)| {
+                matches!(mutation, Mutation::Delete).then_some(*stamp)
+            })
+        } else {
+            postcard::from_bytes(tail).map_err(codec)?
+        };
     }
     Ok(state)
 }

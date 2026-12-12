@@ -125,6 +125,26 @@ fn sparse_party_rows_survive_reordering_cache_loss_and_compaction() {
                     op.to_bytes().unwrap()
                 );
             }
+            let private = seal(
+                &author,
+                40,
+                upsert("private_thread", "Private", Value::Null, 0),
+            );
+            assert!(peer.apply_remote(&private).unwrap());
+            assert_eq!(peer.inner().image().0, "private_thread");
+            let cut = seal(&author, 8, Mutation::Delete);
+            assert!(peer.apply_remote(&cut).unwrap());
+            assert_eq!(
+                peer.inner()
+                    .db
+                    .query_row(
+                        "SELECT count(*) FROM conversations WHERE id='child'",
+                        [],
+                        |row| row.get::<_, i64>(0)
+                    )
+                    .unwrap(),
+                0
+            );
         }
     }
 }
