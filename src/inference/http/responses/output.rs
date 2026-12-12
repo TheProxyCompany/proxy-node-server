@@ -61,11 +61,13 @@ pub(super) fn responses_error_event(
     error_type: &str,
     status: Option<StatusCode>,
     message: &str,
+    routes: &[crate::inference::RouteFailure],
 ) -> axum::response::sse::Event {
     let mut error_obj = json!({
         "type": error_type,
         "message": message,
     });
+    crate::inference::http::json::name_routes(&mut error_obj, routes);
     let mut payload = json!({
         "type": "error",
         "code": error_type,
@@ -78,6 +80,22 @@ pub(super) fn responses_error_event(
     }
     payload["error"] = error_obj;
     crate::inference::http::sse_json_event("error", &payload).expect("serialize error event")
+}
+
+pub(super) fn annotate_wire_error(
+    data: &str,
+    routes: &[crate::inference::RouteFailure],
+) -> Option<String> {
+    if routes.is_empty() {
+        return None;
+    }
+    let mut payload: Value = serde_json::from_str(data).ok()?;
+    if let Some(error) = payload.get_mut("error").filter(|v| v.is_object()) {
+        crate::inference::http::json::name_routes(error, routes);
+    } else {
+        crate::inference::http::json::name_routes(&mut payload, routes);
+    }
+    serde_json::to_string(&payload).ok()
 }
 
 pub(crate) fn response_event_payload(event: ResponseEvent) -> Result<Value, serde_json::Error> {

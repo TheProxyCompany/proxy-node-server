@@ -35,14 +35,13 @@ pub(crate) async fn handle_message_request(
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .map(str::to_string);
-    let seat_participant = seat_token
-        .as_deref()
-        .and_then(crate::inference::seat_usage::participant_for_token);
+    let seat_req = super::SeatRequest::from_token(seat_token);
     let Some(name) = body["model"].as_str() else {
         return invalid("model is required");
     };
     let model =
-        match super::require_ready_model(&state, name, ApiFormat::Messages, seat_participant).await
+        match super::require_ready_model(&state, name, ApiFormat::Messages, seat_req.participant())
+            .await
         {
             Ok(model) => model,
             Err(response) => return response,
@@ -53,7 +52,7 @@ pub(crate) async fn handle_message_request(
     };
     state
         .backend
-        .record_seat_wire_composition(seat_participant, &request);
+        .record_seat_wire_composition(seat_req.participant(), &request);
     if body["stream"].as_bool().unwrap_or(false) {
         let model = name.to_string();
         let backend = Arc::clone(&state.backend);
@@ -70,9 +69,7 @@ pub(crate) async fn handle_message_request(
         {
             Ok(open_state) => open_state,
             Err(error) => {
-                if let Some(token) = seat_token.as_deref() {
-                    crate::inference::seat_usage::record_error(token, &error.to_string());
-                }
+                seat_req.record_error(&error);
                 return super::map_backend_error(error);
             }
         };
@@ -86,18 +83,18 @@ pub(crate) async fn handle_message_request(
                         "streaming /v1/messages failed after SSE headers were flushed"
                     );
                     let message = error.to_string();
-                    if let Some(token) = seat_token.as_deref() {
-                        crate::inference::seat_usage::record_error(token, &message);
-                    }
+                    seat_req.record_error(&error);
                     let mut error_obj = json!({"type":stream_error_kind(&error), "message":message});
                     if let Some(status) = error.sse_status_code() {
                         error_obj["status"] = json!(status.as_u16());
                     }
+                    super::json::name_routes(&mut error_obj, error.routes());
                     let event = json!({"type":"error", "error":error_obj});
                     yield Ok::<_, std::convert::Infallible>(axum::response::sse::Event::default().event("error").data(event.to_string()));
                     return;
                 }
             };
+            let seat = seat_req.into_stream(&source);
             let mut adapter = MessagesStream::new(model);
             for event in adapter.start() { yield Ok::<_, std::convert::Infallible>(axum::response::sse::Event::default().event(event["type"].as_str().unwrap()).data(event.to_string())); }
             while let Some(event) = source.next().await {
@@ -114,49 +111,53 @@ pub(crate) async fn handle_message_request(
                                 p.response.usage.as_ref()
                             }
                             crate::inference::ResponseEvent::Error(p) => {
-                                if let Some(token) = seat_token.as_deref() {
-                                    crate::inference::seat_usage::record_error(
-                                        token,
-                                        &p.error.message,
-                                    );
-                                }
+                                seat.record_error(&p.error.message);
                                 None
                             }
                             _ => None,
                         };
-                        if let (Some(token), Some(usage)) = (seat_token.as_deref(), usage) {
-                            super::chat::record_seat_usage(token, usage);
+                        if let Some(usage) = usage {
+                            seat.record_usage(usage);
                         }
                         let event = super::responses::response_event_payload(event).unwrap_or(Value::Null);
-                        for event in adapter.push(&event) { yield Ok::<_, std::convert::Infallible>(axum::response::sse::Event::default().event(event["type"].as_str().unwrap()).data(event.to_string())); }
+                        for mut event in adapter.push(&event) {
+                            if event["type"] == "error" && let Some(err) = event.get_mut("error") {
+                                super::json::name_routes(err, seat.routes());
+                            }
+                            yield Ok::<_, std::convert::Infallible>(axum::response::sse::Event::default().event(event["type"].as_str().unwrap()).data(event.to_string()));
+                        }
                     }
                     Err(error) => {
                         adapter.clear_pending_failure();
                         let message = error.to_string();
                         let backend_error = super::BackendError::from(error);
                         let error_type = stream_error_kind(&backend_error);
-                        if let Some(token) = seat_token.as_deref() {
-                            crate::inference::seat_usage::record_error(token, &message);
-                        }
+                        seat.record_error(&message);
                         let mut error_obj = json!({"type":error_type, "message":message});
                         if let Some(status) = backend_error.sse_status_code() {
                             error_obj["status"] = json!(status.as_u16());
                         }
+                        super::json::name_routes(&mut error_obj, seat.routes());
                         let event = json!({"type":"error", "error":error_obj});
                         yield Ok::<_, std::convert::Infallible>(axum::response::sse::Event::default().event("error").data(event.to_string()));
                         break;
                     }
                 }
             }
-            for event in adapter.finish() { yield Ok::<_, std::convert::Infallible>(axum::response::sse::Event::default().event(event["type"].as_str().unwrap()).data(event.to_string())); }
+            for mut event in adapter.finish() {
+                if event["type"] == "error" && let Some(err) = event.get_mut("error") {
+                    super::json::name_routes(err, seat.routes());
+                }
+                yield Ok::<_, std::convert::Infallible>(axum::response::sse::Event::default().event(event["type"].as_str().unwrap()).data(event.to_string()));
+            }
             disconnect_guard.disarm();
         };
         return super::json::boxed_sse(output).into_response();
     }
     match state.backend.complete(request).await {
         Ok(response) => {
-            if let (Some(token), Some(usage)) = (seat_token.as_deref(), response.usage.as_ref()) {
-                super::chat::record_seat_usage(token, usage);
+            if let Some(usage) = response.usage.as_ref() {
+                seat_req.record_usage(usage);
             }
             Json(message_response(
                 name,
@@ -165,9 +166,7 @@ pub(crate) async fn handle_message_request(
             .into_response()
         }
         Err(error) => {
-            if let Some(token) = seat_token.as_deref() {
-                crate::inference::seat_usage::record_error(token, &error.to_string());
-            }
+            seat_req.record_error(&error);
             super::map_backend_error(error)
         }
     }

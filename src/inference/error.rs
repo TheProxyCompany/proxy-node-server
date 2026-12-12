@@ -28,6 +28,7 @@ pub enum InferenceError {
     #[error("API error: {status} - {message}")]
     ApiError {
         status: u16,
+        error_type: Option<String>,
         code: Option<String>,
         message: String,
     },
@@ -43,6 +44,10 @@ pub enum InferenceError {
     /// Network error
     #[error("Network error: {0}")]
     Network(String),
+
+    /// The connection was never made, so no part of the request reached the server.
+    #[error("Network error: {0}")]
+    Connect(String),
 
     /// Invalid request
     #[error("Invalid request: {0}")]
@@ -64,11 +69,19 @@ pub enum InferenceError {
 impl InferenceError {
     /// Build an API error from a provider response body while preserving the structured error code.
     pub fn api_error_from_body(status: u16, body: String) -> Self {
-        let (code, message) = parse_provider_error_body(&body);
+        let (error_type, code, message) = parse_provider_error_body(&body);
         Self::ApiError {
             status,
+            error_type,
             code,
             message: message.unwrap_or(body),
+        }
+    }
+
+    pub fn api_error_type(&self) -> Option<&str> {
+        match self {
+            Self::ApiError { error_type, .. } => error_type.as_deref(),
+            _ => None,
         }
     }
 
@@ -79,8 +92,32 @@ impl InferenceError {
         }
     }
 
+    pub fn error_kind(&self) -> &'static str {
+        match self {
+            Self::NoCredentials(_) | Self::NoApiKeyOrCreditsAvailable(_) => "auth",
+            Self::BackendUnavailable(_) => "backend_unavailable",
+            Self::ApiError { status, .. } => match status {
+                401 | 403 => "auth",
+                402 => "insufficient_quota",
+                408 | 504 => "timeout",
+                429 => "rate_limit",
+                _ => "api_error",
+            },
+            Self::RateLimited { .. } => "rate_limit",
+            Self::InsufficientQuota { .. } => "insufficient_quota",
+            Self::Network(msg) if msg == "Request timed out" => "timeout",
+            Self::Network(_) => "network",
+            Self::Connect(_) => "connect",
+            Self::InvalidRequest(_) => "invalid_request",
+            Self::StreamParse(_) => "stream_error",
+            Self::Cancelled | Self::Internal(_) => "internal",
+        }
+    }
+
     pub fn from_stream_error(error_type: &str, message: String) -> Self {
         if let Some(status) = Self::sse_status_from_error_type(error_type) {
+            let trimmed = error_type.trim();
+            let parsed_type = (!trimmed.is_empty()).then(|| trimmed.to_string());
             return match status {
                 402 => Self::InsufficientQuota {
                     provider: "provider".to_string(),
@@ -89,7 +126,8 @@ impl InferenceError {
                 429 => Self::RateLimited { message },
                 _ => Self::ApiError {
                     status,
-                    code: Some(error_type.trim().to_string()),
+                    error_type: parsed_type.clone(),
+                    code: parsed_type,
                     message,
                 },
             };
@@ -122,9 +160,12 @@ impl InferenceError {
             || normalized.contains("unauthorized")
             || normalized.contains("permission_denied")
         {
+            let trimmed = error_type.trim();
+            let parsed_type = (!trimmed.is_empty()).then(|| trimmed.to_string());
             return Self::ApiError {
                 status: 401,
-                code: Some(error_type.to_string()),
+                error_type: parsed_type.clone(),
+                code: parsed_type,
                 message,
             };
         }
@@ -197,7 +238,10 @@ impl InferenceError {
     pub fn is_retryable(&self) -> bool {
         matches!(
             self,
-            Self::RateLimited { .. } | Self::Network(_) | Self::BackendUnavailable(_)
+            Self::RateLimited { .. }
+                | Self::Network(_)
+                | Self::Connect(_)
+                | Self::BackendUnavailable(_)
         ) || matches!(self, Self::ApiError { status, .. } if Self::is_transient_status(*status))
     }
 
@@ -213,17 +257,35 @@ impl InferenceError {
     }
 }
 
-fn parse_provider_error_body(body: &str) -> (Option<String>, Option<String>) {
+fn parse_provider_error_body(body: &str) -> (Option<String>, Option<String>, Option<String>) {
     let Ok(json) = serde_json::from_str::<Value>(body) else {
-        return (None, None);
+        return (None, None, None);
     };
     let error = json.get("error");
+    let error_type = error
+        .and_then(|err| err.get("type"))
+        .or_else(|| {
+            error
+                .filter(|err| err.get("code").is_some_and(Value::is_number))
+                .and_then(|err| err.get("status"))
+        })
+        .or_else(|| json.get("type"))
+        .and_then(specific_error_code);
+    // The billing service names its code in `error` itself, or, in the Gemini envelope whose
+    // `code` is the HTTP status, in `error.message`.
+    let named = error.and_then(machine_slug).or_else(|| {
+        error
+            .filter(|err| err.get("code").is_some_and(Value::is_number))
+            .and_then(|err| err.get("message"))
+            .and_then(machine_slug)
+    });
     let code = error
         .and_then(|err| err.get("code"))
         .or_else(|| error.and_then(|err| err.get("type")))
         .or_else(|| json.get("code"))
         .or_else(|| json.get("type"))
         .and_then(error_key_value);
+    let code = named.or(code);
     let message = error
         .and_then(|err| err.get("message"))
         .and_then(|value| value.as_str())
@@ -234,7 +296,7 @@ fn parse_provider_error_body(body: &str) -> (Option<String>, Option<String>) {
             Some(detail) if !message.contains(&detail) => format!("{message} ({detail})"),
             _ => message,
         });
-    (code, message)
+    (error_type, code, message)
 }
 
 const PROVIDER_ERROR_DETAIL_MAX_CHARS: usize = 600;
@@ -262,6 +324,16 @@ pub fn provider_error_detail(error: &Value) -> Option<String> {
     }
 }
 
+/// A code such as `model_not_eligible`, as opposed to a sentence written for a person.
+fn machine_slug(value: &Value) -> Option<String> {
+    let text = value.as_str()?;
+    let is_slug = text.contains('_')
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_');
+    is_slug.then(|| text.to_string())
+}
+
 fn error_key_value(value: &Value) -> Option<String> {
     match value {
         Value::String(value) if !value.trim().is_empty() => Some(value.trim().to_string()),
@@ -279,7 +351,7 @@ impl From<reqwest::Error> for InferenceError {
         if err.is_timeout() {
             Self::Network("Request timed out".into())
         } else if err.is_connect() {
-            Self::Network("Connection failed".into())
+            Self::Connect("Connection failed".into())
         } else {
             // reqwest prints the request URL, and Google's carries the API
             // key in its query string. This text reaches logs and callers.

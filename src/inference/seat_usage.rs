@@ -1,6 +1,7 @@
 //! Gateway-side usage and client-observed Credits stream ledger for seats
 //! whose harness routes model calls through the local inference gateway.
 
+use super::routing_types::RouteFailure;
 use once_cell::sync::Lazy;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
@@ -88,6 +89,8 @@ struct CreditsObservationStore {
     order: VecDeque<String>,
     by_request_id: HashMap<String, CreditsObservationEntry>,
     active_turn_by_seat: HashMap<String, String>,
+    errors: HashMap<String, SeatGatewayError>,
+    usage: HashMap<String, SeatUsage>,
 }
 
 impl CreditsObservationStore {
@@ -118,8 +121,6 @@ impl CreditsObservationStore {
     }
 }
 
-static LEDGER: Lazy<Mutex<HashMap<String, SeatUsage>>> = Lazy::new(|| Mutex::new(HashMap::new()));
-static ERRORS: Lazy<Mutex<HashMap<String, String>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 static CREDITS_OBS: Lazy<Mutex<CreditsObservationStore>> =
     Lazy::new(|| Mutex::new(CreditsObservationStore::default()));
 
@@ -133,19 +134,59 @@ pub fn participant_for_token(bearer_token: &str) -> Option<&str> {
     bearer_token.strip_prefix(SEAT_TOKEN_PREFIX)
 }
 
+/// The last model call the gateway failed for a seat, with the routes that failed in the order tried.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeatGatewayError {
+    pub message: String,
+    pub routes: Vec<RouteFailure>,
+}
+
 /// Record a gateway error against a bearer token.
 pub fn record_error(bearer_token: &str, message: &str) {
-    if !bearer_token.starts_with(SEAT_TOKEN_PREFIX) {
+    record_route_error(bearer_token, message, &[]);
+}
+
+/// Record a gateway error and the routes that failed against a bearer token.
+pub fn record_route_error(bearer_token: &str, message: &str, routes: &[RouteFailure]) {
+    let origin_turn = participant_for_token(bearer_token).and_then(current_active_turn);
+    record_route_error_with_turn(bearer_token, origin_turn.as_deref(), message, routes);
+}
+
+/// Record a gateway error stamped with the seat turn that admitted the request.
+/// If the request was admitted under a specific turn and the seat has since moved on
+/// to another turn (or finished its turn), the stale failure is dropped so it cannot
+/// overwrite a newer turn's error slot.
+pub fn record_route_error_with_turn(
+    bearer_token: &str,
+    origin_turn: Option<&str>,
+    message: &str,
+    routes: &[RouteFailure],
+) {
+    let Some(pid) = participant_for_token(bearer_token) else {
         return;
-    }
-    if let Ok(mut errors) = ERRORS.lock() {
-        errors.insert(bearer_token.to_string(), message.to_string());
+    };
+    let mut store = CREDITS_OBS.lock().unwrap_or_else(|err| err.into_inner());
+    if store.active_turn_by_seat.get(pid).map(String::as_str) == origin_turn {
+        store.errors.insert(
+            pid.to_owned(),
+            SeatGatewayError {
+                message: message.to_string(),
+                routes: routes.to_vec(),
+            },
+        );
     }
 }
 
+/// Clear accumulated gateway usage and route errors for a seat.
+pub fn clear_seat_usage(participant_id: &str) {
+    let mut store = CREDITS_OBS.lock().unwrap_or_else(|err| err.into_inner());
+    store.usage.remove(participant_id);
+    store.errors.remove(participant_id);
+}
+
 /// Take and clear the last gateway error for a seat.
-pub fn drain_error(participant_id: &str) -> Option<String> {
-    ERRORS.lock().ok()?.remove(&seat_token(participant_id))
+pub fn drain_error(participant_id: &str) -> Option<SeatGatewayError> {
+    CREDITS_OBS.lock().ok()?.errors.remove(participant_id)
 }
 
 /// Record one gateway response's usage against a bearer token.
@@ -156,11 +197,33 @@ pub fn record(
     cached_input_tokens: u64,
     reasoning_tokens: u64,
 ) {
-    if !bearer_token.starts_with(SEAT_TOKEN_PREFIX) {
+    let origin_turn = participant_for_token(bearer_token).and_then(current_active_turn);
+    record_with_turn(
+        bearer_token,
+        origin_turn.as_deref(),
+        input_tokens,
+        output_tokens,
+        cached_input_tokens,
+        reasoning_tokens,
+    );
+}
+
+/// Record one gateway response's usage stamped with the seat turn that admitted the request.
+pub fn record_with_turn(
+    bearer_token: &str,
+    origin_turn: Option<&str>,
+    input_tokens: u64,
+    output_tokens: u64,
+    cached_input_tokens: u64,
+    reasoning_tokens: u64,
+) {
+    let Some(pid) = participant_for_token(bearer_token) else {
         return;
-    }
-    if let Ok(mut ledger) = LEDGER.lock() {
-        let entry = ledger.entry(bearer_token.to_string()).or_default();
+    };
+    let mut store = CREDITS_OBS.lock().unwrap_or_else(|err| err.into_inner());
+    if store.active_turn_by_seat.get(pid).map(String::as_str) == origin_turn {
+        store.errors.remove(pid);
+        let entry = store.usage.entry(pid.to_owned()).or_default();
         entry.input_tokens += input_tokens;
         entry.output_tokens += output_tokens;
         entry.cached_input_tokens += cached_input_tokens;
@@ -177,9 +240,12 @@ pub fn set_active_turn(participant_id: &str, turn_input_id: Option<&str>) {
     let mut store = CREDITS_OBS.lock().unwrap_or_else(|err| err.into_inner());
     match turn_input_id {
         Some(id) => {
-            store
+            let prev = store
                 .active_turn_by_seat
                 .insert(participant_id.to_owned(), id.to_owned());
+            if prev.as_deref() != Some(id) {
+                store.errors.remove(participant_id);
+            }
         }
         None => {
             store.active_turn_by_seat.remove(participant_id);
@@ -302,5 +368,65 @@ pub fn commit_credits_observations(
 
 /// Take and clear the accumulated usage for a seat.
 pub fn drain(participant_id: &str) -> Option<SeatUsage> {
-    LEDGER.lock().ok()?.remove(&seat_token(participant_id))
+    CREDITS_OBS.lock().ok()?.usage.remove(participant_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn late_route_error_from_prior_turn_cannot_overwrite_next_turn() {
+        let seat = "test-seat-turn-isolation";
+        let token = seat_token(seat);
+
+        set_active_turn(seat, Some("turn-a"));
+        let turn_a = current_active_turn(seat);
+        assert_eq!(turn_a.as_deref(), Some("turn-a"));
+
+        // Turn A settles, Turn B starts and clears the seat ledger.
+        set_active_turn(seat, None);
+        set_active_turn(seat, Some("turn-b"));
+        clear_seat_usage(seat);
+        let turn_b = current_active_turn(seat);
+
+        let b_route = RouteFailure {
+            provider: "openrouter".into(),
+            kind: Some("api_error".into()),
+            status: Some(502),
+            error_type: None,
+            code: None,
+        };
+        record_route_error_with_turn(
+            &token,
+            turn_b.as_deref(),
+            "openrouter 502",
+            std::slice::from_ref(&b_route),
+        );
+
+        // Turn A's orphaned HTTP call returns late with a Proxy Credits 402.
+        let late_a_route = RouteFailure {
+            provider: "proxy-credits".into(),
+            kind: Some("insufficient_quota".into()),
+            status: Some(402),
+            error_type: Some("proxy_billing_error".into()),
+            code: Some("insufficient_credits".into()),
+        };
+        record_route_error_with_turn(
+            &token,
+            turn_a.as_deref(),
+            "late turn A 402",
+            &[late_a_route],
+        );
+
+        // Turn B must still drain its own OpenRouter 502, never Turn A's 402.
+        let drained = drain_error(seat).expect("turn B error remains intact");
+        assert_eq!(drained.message, "openrouter 502");
+        assert_eq!(drained.routes, vec![b_route]);
+
+        // After Turn B finishes, a late Turn B error is also dropped.
+        set_active_turn(seat, None);
+        record_route_error_with_turn(&token, turn_b.as_deref(), "late turn B", &[]);
+        assert_eq!(drain_error(seat), None);
+    }
 }

@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use crate::inference::responses_wire::{NativeResponses, TranslatedStreamRewriter};
 use crate::inference::{
-    ApiFormat, InferenceRequest, ModelId, OutputStatus, ResponseEvent, ResponseObject,
+    ApiFormat, InferenceRequest, ModelId, OutputStatus, ResponseEvent, ResponseObject, RouteError,
 };
 use async_stream::stream;
 use axum::Json;
@@ -147,28 +147,20 @@ enum TerminalAccounting {
     },
 }
 
-fn record_terminal_accounting(seat_token: Option<&str>, outcome: &TerminalAccounting) {
-    let Some(token) = seat_token else {
-        return;
-    };
-    match outcome {
-        TerminalAccounting::Succeeded { usage } => {
-            if let Some(usage) = usage.as_ref() {
-                super::chat::record_seat_usage(token, usage);
-            }
-        }
+fn record_terminal_accounting(seat: &super::SeatStream, outcome: &TerminalAccounting) {
+    let (usage, error_message) = match outcome {
+        TerminalAccounting::Succeeded { usage } => (usage, None),
         TerminalAccounting::Failed {
             usage,
             error_message,
-        } => {
-            if let Some(usage) = usage.as_ref() {
-                super::chat::record_seat_usage(token, usage);
-            }
-            crate::inference::seat_usage::record_error(token, error_message);
-        }
-        TerminalAccounting::Broken { error_message } => {
-            crate::inference::seat_usage::record_error(token, error_message);
-        }
+        } => (usage, Some(error_message)),
+        TerminalAccounting::Broken { error_message } => (&None, Some(error_message)),
+    };
+    if let Some(usage) = usage {
+        seat.record_usage(usage);
+    }
+    if let Some(error_message) = error_message {
+        seat.record_error(error_message);
     }
 }
 
@@ -177,11 +169,7 @@ pub(super) async fn handle_response_request(
     headers: axum::http::HeaderMap,
     payload: Result<Json<ResponsesRequestBody>, JsonRejection>,
 ) -> Response {
-    let seat_token = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .map(str::to_string);
+    let seat_req = super::SeatRequest::from_headers(&headers);
     let request = match super::parse_json_body(payload) {
         Ok(request) => request,
         Err(response) => return response,
@@ -190,9 +178,7 @@ pub(super) async fn handle_response_request(
         state.as_ref(),
         request.model.as_str(),
         ApiFormat::Responses,
-        seat_token
-            .as_deref()
-            .and_then(crate::inference::seat_usage::participant_for_token),
+        seat_req.participant(),
     )
     .await
     {
@@ -205,12 +191,9 @@ pub(super) async fn handle_response_request(
         Err(message) => return super::json_detail_response(StatusCode::BAD_REQUEST, message),
     };
 
-    let seat_participant = seat_token
-        .as_deref()
-        .and_then(crate::inference::seat_usage::participant_for_token);
     state
         .backend
-        .record_seat_wire_composition(seat_participant, &inference_request);
+        .record_seat_wire_composition(seat_req.participant(), &inference_request);
 
     let tool_registry = inference_request
         .native_responses
@@ -234,12 +217,7 @@ pub(super) async fn handle_response_request(
         {
             Ok(open_state) => open_state,
             Err(error) => {
-                record_terminal_accounting(
-                    seat_token.as_deref(),
-                    &TerminalAccounting::Broken {
-                        error_message: error.to_string(),
-                    },
-                );
+                seat_req.record_error(&error);
                 return super::map_backend_error(error);
             }
         };
@@ -253,21 +231,17 @@ pub(super) async fn handle_response_request(
                         error = %error,
                         "streaming /v1/responses failed after SSE headers were flushed"
                     );
-                    let message = error.to_string();
-                    record_terminal_accounting(
-                        seat_token.as_deref(),
-                        &TerminalAccounting::Broken {
-                            error_message: message.clone(),
-                        },
-                    );
+                    seat_req.record_error(&error);
                     yield Ok(responses_error_event(
                         stream_error_kind(&error),
                         error.sse_status_code(),
-                        &message,
+                        &error.to_string(),
+                        error.routes(),
                     ));
                     return;
                 }
             };
+            let seat = seat_req.into_stream(&inference_stream);
 
             let mut relaying_native = false;
             let mut rewriter = TranslatedStreamRewriter::new(tool_registry);
@@ -287,6 +261,7 @@ pub(super) async fn handle_response_request(
                             error_type,
                             backend_error.sse_status_code(),
                             &message,
+                            seat.routes(),
                         ));
                         break;
                     }
@@ -338,7 +313,11 @@ pub(super) async fn handle_response_request(
 
                 if let Some((kind, data)) = frame.wire {
                     relaying_native = true;
-                    let mut sse = super::sse_data_event(&data);
+                    let is_error = matches!(frame.event, Some(ResponseEvent::Error(_)));
+                    let out = is_error
+                        .then(|| output::annotate_wire_error(&data, seat.routes()))
+                        .flatten();
+                    let mut sse = super::sse_data_event(out.as_deref().unwrap_or(&data));
                     if !kind.is_empty() {
                         sse = sse.event(kind);
                     }
@@ -360,8 +339,12 @@ pub(super) async fn handle_response_request(
                 }
 
                 let event_name = event.event_type().to_string();
+                let failed = matches!(event, ResponseEvent::Error(_));
                 match response_event_payload(event) {
-                    Ok(payload) => {
+                    Ok(mut payload) => {
+                        if let Some(error) = payload.get_mut("error").filter(|_| failed) {
+                            super::json::name_routes(error, seat.routes());
+                        }
                         let mut failed_serialize = false;
                         for (out_name, out_payload) in rewriter.transform(event_name, payload) {
                             match super::sse_json_event(out_name.as_str(), &out_payload) {
@@ -388,27 +371,29 @@ pub(super) async fn handle_response_request(
                         "server_error",
                         Some(StatusCode::BAD_GATEWAY),
                         &message,
+                        seat.routes(),
                     ));
                     TerminalAccounting::Broken {
                         error_message: message,
                     }
                 }
             };
-            record_terminal_accounting(seat_token.as_deref(), &final_outcome);
+            record_terminal_accounting(&seat, &final_outcome);
             disconnect_guard.disarm();
         };
 
         return super::json::boxed_sse(event_stream).into_response();
     }
 
-    let result = match state.backend.stream(inference_request).await {
-        Ok(stream) => stream
-            .collect_with_wire()
-            .await
-            .map_err(super::BackendError::from),
-        Err(error) => Err(error),
+    let stream = match state.backend.stream(inference_request).await {
+        Ok(stream) => stream,
+        Err(error) => {
+            seat_req.record_error(&error);
+            return super::map_backend_error(error);
+        }
     };
-    match result {
+    let seat = seat_req.clone().into_stream(&stream);
+    match stream.collect_with_wire().await {
         Ok((response, native)) => {
             let outcome = if response.status == OutputStatus::Failed {
                 let error_message = response
@@ -425,7 +410,7 @@ pub(super) async fn handle_response_request(
                     usage: response.usage.clone(),
                 }
             };
-            record_terminal_accounting(seat_token.as_deref(), &outcome);
+            record_terminal_accounting(&seat, &outcome);
 
             if let Some(mut payload) = native {
                 let choice = build_responses_choice(&response, &payload["output"]);
@@ -475,12 +460,9 @@ pub(super) async fn handle_response_request(
             Json(payload).into_response()
         }
         Err(error) => {
-            record_terminal_accounting(
-                seat_token.as_deref(),
-                &TerminalAccounting::Broken {
-                    error_message: error.to_string(),
-                },
-            );
+            let routes = seat.routes().to_vec();
+            let error = super::BackendError::from(RouteError { error, routes });
+            seat_req.record_error(&error);
             super::map_backend_error(error)
         }
     }
