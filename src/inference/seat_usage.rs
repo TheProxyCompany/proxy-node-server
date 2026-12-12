@@ -401,7 +401,7 @@ mod tests {
             &token,
             turn_b.as_deref(),
             "openrouter 502",
-            &[b_route.clone()],
+            std::slice::from_ref(&b_route),
         );
 
         // Turn A's orphaned HTTP call returns late with a Proxy Credits 402.
