@@ -137,10 +137,11 @@ pub fn replay_oplog_file(
             Err(_) => break, // corruption boundary: trust nothing past here
         };
         valid_end += 4 + len as u64;
-        if let Some(key) = registry.key_for(&op.body.device) {
-            if op.verify(key).is_ok() && log.append(op) {
-                appended += 1;
-            }
+        if let Some(key) = registry.key_for(&op.body.device)
+            && op.verify(key).is_ok()
+            && log.append(op)
+        {
+            appended += 1;
         }
     }
     if valid_end < file_len {

@@ -101,6 +101,10 @@ pub trait McpToolSurface: Send + Sync + 'static {
         ToolGrant::Full
     }
 
+    fn allows_unattributed_owner(&self) -> bool {
+        true
+    }
+
     fn grant_allows(&self, grant: ToolGrant, tool_name: &str) -> bool {
         match grant {
             ToolGrant::Full => true,

@@ -145,3 +145,33 @@ pub mod mcp_protocol;
 
 #[cfg(feature = "pull-http")]
 pub mod mcp_server;
+
+#[cfg(feature = "pull-http")]
+pub mod codex_mesh;
+
+#[cfg(feature = "node-host")]
+pub mod address_http_client;
+#[cfg(feature = "node-host")]
+pub mod agent_host;
+#[cfg(feature = "node-host")]
+pub mod cli_transports;
+#[cfg(feature = "node-host")]
+pub mod content_store;
+#[cfg(feature = "node-host")]
+pub mod data_root;
+#[cfg(feature = "node-host")]
+pub mod device_identity;
+#[cfg(feature = "node-host")]
+pub mod file_watch;
+#[cfg(all(feature = "node-host", unix))]
+pub mod herdr;
+#[cfg(feature = "node-host")]
+pub mod inference;
+#[cfg(feature = "node-host")]
+pub mod inference_gateway;
+#[cfg(feature = "node-host")]
+pub mod mesh_sync;
+#[cfg(feature = "node-host")]
+pub mod pages;
+#[cfg(feature = "node-host")]
+pub mod worksite;

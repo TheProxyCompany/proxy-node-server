@@ -120,10 +120,10 @@ impl Store for MemoryStore {
     }
 
     fn touch_token(&self, id: &str, used_at: u64) -> Result<(), OAuthError> {
-        if let Some(held) = self.tokens.lock().map_err(poisoned)?.get_mut(id) {
-            if held.is_live() {
-                held.last_used_at = Some(used_at);
-            }
+        if let Some(held) = self.tokens.lock().map_err(poisoned)?.get_mut(id)
+            && held.is_live()
+        {
+            held.last_used_at = Some(used_at);
         }
         Ok(())
     }

@@ -10,6 +10,8 @@
 //! ask in front of the person and reports their answer. The HTTP routes live in
 //! [`net`] under the `pull-http` feature.
 
+#[cfg(feature = "node-host")]
+pub mod ask_checks;
 use std::collections::HashMap;
 use std::sync::Mutex;
 

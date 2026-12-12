@@ -232,6 +232,9 @@ async fn handle_tools_call(
         }
     };
     call.caller = if matches!(caller, ToolCaller::Agent)
+        && state.surface.name() == "proxy"
+        && call.name == "proxy_make_move"
+        && participant_id.is_some()
         && state
             .surface
             .participant_may_call(participant_id.as_deref(), grant, "proxy_make_move")
@@ -266,17 +269,18 @@ async fn handle_tools_call(
         .surface
         .handle_tool_call(&call, agent_id, participant_id)
         .await;
-    if call.name == PARTY_JOIN_TOOL && result.is_error != Some(true) {
-        if let (Some(session_id), Some(joined_participant_id)) = (
+    if call.name == PARTY_JOIN_TOOL
+        && result.is_error != Some(true)
+        && let (Some(session_id), Some(joined_participant_id)) = (
             session_id.as_deref(),
             result
                 .structured_content
                 .as_ref()
                 .and_then(|payload| payload.get("participant_id"))
                 .and_then(Value::as_str),
-        ) {
-            store_session_participant(state, session_id, joined_participant_id).await;
-        }
+        )
+    {
+        store_session_participant(state, session_id, joined_participant_id).await;
     }
     tracing::info!(
         ?request_id,

@@ -307,6 +307,49 @@ pub struct ChallengeGrant {
     pub expires_at_ms: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalThreadAttachmentRef {
+    pub sha: String,
+    pub ext: String,
+    pub filename: Option<String>,
+    pub mime_type: Option<String>,
+    pub kind: String,
+}
+impl ExternalThreadAttachmentRef {
+    pub fn content_filename(&self) -> String {
+        format!("{}.{}", self.sha, self.ext)
+    }
+    pub fn content_ref(&self) -> String {
+        format!("proxy://content/{}", self.content_filename())
+    }
+}
+
+pub fn thread_source_message_sha256(
+    content: &str,
+    attachments: &[ExternalThreadAttachmentRef],
+) -> String {
+    if attachments.is_empty() {
+        return thread_source_content_sha256(content);
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"thread attachments v1\0");
+    hash.update((content.len() as u64).to_be_bytes());
+    hash.update(content.as_bytes());
+    for att in attachments {
+        for field in [
+            &att.sha,
+            &att.ext,
+            &att.kind,
+            att.filename.as_deref().unwrap_or(""),
+            att.mime_type.as_deref().unwrap_or(""),
+        ] {
+            hash.update((field.len() as u64).to_be_bytes());
+            hash.update(field.as_bytes());
+        }
+    }
+    encode_hex(&hash.finalize())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SendTextCommand {
     pub version: u8,
@@ -323,6 +366,8 @@ pub struct SendTextCommand {
     pub client_message_id: String,
     pub content_sha256: String,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<ExternalThreadAttachmentRef>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

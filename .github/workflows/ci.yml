@@ -2,51 +2,50 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
 
 env:
   CARGO_TERM_COLOR: always
+  RUSTUP_TOOLCHAIN: 1.97.1
   RUSTFLAGS: "-D warnings"
 
 jobs:
   fmt:
     name: rustfmt
     runs-on: [self-hosted, ci-cd]
-    env:
-      RUSTUP_TOOLCHAIN: 1.97.1
     steps:
       - uses: actions/checkout@v4
-      - run: |
-          export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
-          printf '%s\n' "$HOME/.cargo/bin" /opt/homebrew/bin >> "$GITHUB_PATH"
-          rustup toolchain install 1.97.1 --profile minimal --component rustfmt --no-self-update
+      - name: Select Rust toolchain
+        run: &select_toolchain |
+          export PATH="$HOME/.cargo/bin:/opt/homebrew/opt/rustup/bin:/usr/local/opt/rustup/bin:/opt/homebrew/bin:$PATH"
+          toolchain="$RUSTUP_TOOLCHAIN"
+          if [[ "$GITHUB_JOB" == msrv ]]; then
+            toolchain="$(sed -n 's/^rust-version = "\([^"]*\)"$/\1/p' Cargo.toml)"
+          fi
+          rustup toolchain install "$toolchain" --profile minimal --component rustfmt,clippy --no-self-update
+          bin="$(dirname "$(rustup which --toolchain "$toolchain" cargo)")"
+          echo "$bin" >> "$GITHUB_PATH"
+          echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
+          "$bin/rustc" -V
+          "$bin/cargo" -V
       - run: cargo fmt --all -- --check
 
   msrv:
-    name: msrv (1.88)
+    name: msrv
     runs-on: [self-hosted, ci-cd]
-    env:
-      RUSTUP_TOOLCHAIN: 1.97.1
     steps:
       - uses: actions/checkout@v4
-      - run: |
-          export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
-          printf '%s\n' "$HOME/.cargo/bin" /opt/homebrew/bin >> "$GITHUB_PATH"
-          rustup toolchain install 1.97.1 --profile minimal --no-self-update
+      - run: *select_toolchain
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --locked --all-features
 
   build-test:
     name: build + test
     runs-on: [self-hosted, ci-cd]
-    env:
-      RUSTUP_TOOLCHAIN: 1.97.1
     steps:
       - uses: actions/checkout@v4
-      - run: |
-          export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
-          printf '%s\n' "$HOME/.cargo/bin" /opt/homebrew/bin >> "$GITHUB_PATH"
-          rustup toolchain install 1.97.1 --profile minimal --component clippy --no-self-update
+      - run: *select_toolchain
       - uses: Swatinem/rust-cache@v2
       - name: Build (all features)
         run: cargo build --locked --all-features

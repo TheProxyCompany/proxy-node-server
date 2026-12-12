@@ -64,12 +64,12 @@ impl TunnelManager {
             return Ok(managed.to_string_lossy().to_string());
         }
 
-        if let Ok(output) = Command::new("which").arg("cloudflared").output().await {
-            if output.status.success() {
-                let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if !path.is_empty() {
-                    return Ok(path);
-                }
+        if let Ok(output) = Command::new("which").arg("cloudflared").output().await
+            && output.status.success()
+        {
+            let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !path.is_empty() {
+                return Ok(path);
             }
         }
 
@@ -123,17 +123,17 @@ impl TunnelManager {
                 chunk.map_err(|err| format!("cloudflared download stream error: {}", err))?;
             bytes.extend_from_slice(&chunk);
             downloaded += chunk.len() as u64;
-            if let Some(total) = total_size {
-                if total > 0 {
-                    let progress = (downloaded as f64 / total as f64).min(1.0);
-                    if progress - last_reported >= 0.01 || progress >= 1.0 {
-                        last_reported = progress;
-                        self.set_install_state(Some(InstallProgress {
-                            phase: "downloading".to_string(),
-                            progress,
-                        }))
-                        .await;
-                    }
+            if let Some(total) = total_size
+                && total > 0
+            {
+                let progress = (downloaded as f64 / total as f64).min(1.0);
+                if progress - last_reported >= 0.01 || progress >= 1.0 {
+                    last_reported = progress;
+                    self.set_install_state(Some(InstallProgress {
+                        phase: "downloading".to_string(),
+                        progress,
+                    }))
+                    .await;
                 }
             }
         }
