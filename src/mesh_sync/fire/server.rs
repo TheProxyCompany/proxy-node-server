@@ -167,10 +167,22 @@ where
     pub fn execute(&self, bytes: &[u8]) -> Result<serde_json::Value, FireReject> {
         let now_ms = unix_ms();
         let verified = verify_fire_request(&self.pool, &self.local, bytes, now_ms)?;
-        if !self.record_first_sighting(verified.envelope_id) {
+        let first_sighting = self.record_first_sighting(verified.envelope_id);
+        let db = self.pool.get().map_err(FireStage::Pool.reject())?;
+        let operation = verified.request.operation_id.as_deref().map(|id| {
+            super::completed::CompletedOperations::new(db.data_dir(), &verified.sender.to_hex(), id)
+        });
+        let ledger_error = |err: std::io::Error| {
+            FireStage::RecordFired.reject()(SqliteError::Other(format!("operation ledger: {err}")))
+        };
+        if let Some(operation) = &operation
+            && let Some(receipt) = operation.receipt_or_reserve(false).map_err(ledger_error)?
+        {
+            return Ok(receipt);
+        }
+        if !first_sighting {
             return Err(FireReject::Replayed);
         }
-        let db = self.pool.get().map_err(FireStage::Pool.reject())?;
         // Definition-drift gate: refuse to fire when this device's replicated
         // copy of the definition's files does not match the fingerprint the
         // sender took of its own copy.
@@ -194,9 +206,26 @@ where
             .load_fire_party_definition(&verified.request.party_id)
             .map_err(FireStage::Definition.reject())?
             .ok_or_else(|| FireReject::UnknownParty(verified.request.party_id.clone()))?;
+        if let Some(operation) = &operation
+            && let Some(receipt) = operation.receipt_or_reserve(true).map_err(ledger_error)?
+        {
+            return Ok(receipt);
+        }
         let outcome = (self.dispatch)(&db, &definition, &verified.request)
             .map_err(FireStage::Dispatch.reject())?;
         let conversation_id = outcome.conversation_id;
+        let local_hex = self.local.to_hex();
+        let receipt = serde_json::json!({
+            "conversation_id": conversation_id,
+            "appended": outcome.appended,
+            "title": db.conversation_title(&conversation_id),
+            "party_id": P::Db::party_definition_id(&definition),
+            "device_id": local_hex,
+            "requested_by": verified.sender.to_hex(),
+        });
+        if let Some(operation) = &operation {
+            operation.complete(&receipt).map_err(ledger_error)?;
+        }
         if !outcome.isolated_spawn {
             db.set_party_definition_fired(
                 P::Db::party_definition_id(&definition),
@@ -204,8 +233,6 @@ where
             )
             .map_err(FireStage::RecordFired.reject())?;
         }
-        let session_title = db.conversation_title(&conversation_id);
-        let local_hex = self.local.to_hex();
         db.record_firing_receipt(
             P::Db::party_definition_id(&definition),
             "update",
@@ -216,14 +243,7 @@ where
                 verified.sender.to_hex(),
             ),
         );
-        Ok(serde_json::json!({
-            "conversation_id": conversation_id,
-            "appended": outcome.appended,
-            "title": session_title,
-            "party_id": P::Db::party_definition_id(&definition),
-            "device_id": local_hex,
-            "requested_by": verified.sender.to_hex(),
-        }))
+        Ok(receipt)
     }
 }
 
@@ -364,6 +384,8 @@ pub async fn post_signed_envelope(
     // The connect timeout ends that wait as a connect failure (`Unreachable`),
     // before any byte of the request is sent.
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(30))
         .build()
@@ -382,14 +404,6 @@ pub async fn post_signed_envelope(
             }
         })?;
     let status = response.status();
-    // A relay in front of the peer answers for it when the peer is down.
-    // Only the statuses that say the peer was not connected to: a relay
-    // timeout (504, 524) may follow a request the peer did receive.
-    if matches!(status.as_u16(), 502 | 503 | 521..=523) {
-        return Err(FireSendError::Unreachable(format!(
-            "gateway answered {status} for the device"
-        )));
-    }
     let body: serde_json::Value = response
         .json()
         .await
