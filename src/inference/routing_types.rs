@@ -46,7 +46,11 @@ impl RouteAttempt {
 pub struct RouteFailure {
     pub provider: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
 }
@@ -56,15 +60,23 @@ impl RouteFailure {
     pub fn opened(attempt: &RouteAttempt) -> Self {
         Self {
             provider: attempt.provider.clone(),
+            kind: Some("stream_error".to_string()),
             status: None,
+            error_type: None,
             code: None,
         }
     }
 
     pub fn new(attempt: &RouteAttempt, error: &InferenceError) -> Self {
+        Self::from_error(attempt.provider.clone(), error)
+    }
+
+    pub fn from_error(provider: impl Into<String>, error: &InferenceError) -> Self {
         Self {
-            provider: attempt.provider.clone(),
+            provider: provider.into(),
+            kind: Some(error.error_kind().to_string()),
             status: error.status_code(),
+            error_type: error.api_error_type().map(str::to_string),
             code: error.api_error_code().map(str::to_string),
         }
     }

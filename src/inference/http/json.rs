@@ -29,6 +29,9 @@ pub fn name_routes(error: &mut Value, routes: &[RouteFailure]) {
     };
     error["provider"] = json!(last.provider);
     error["routes"] = json!(routes);
+    if let Some(error_type) = &last.error_type {
+        error["error_type"] = json!(error_type);
+    }
     if let Some(code) = &last.code {
         error["code"] = json!(code);
     }

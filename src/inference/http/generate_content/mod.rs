@@ -156,9 +156,7 @@ pub(super) async fn handle_model_action(
 
     let (wants_sse, query_key) = parse_gemini_query(uri.query(), &headers);
     let seat_token = extract_seat_token(&headers, query_key.as_deref());
-    let seat_participant = seat_token
-        .as_deref()
-        .and_then(crate::inference::seat_usage::participant_for_token);
+    let seat_req = crate::inference::http::SeatRequest::from_token(seat_token);
 
     let normalized_model = normalize_model_path_segment(raw_model);
     if normalized_model.is_empty() {
@@ -169,12 +167,13 @@ pub(super) async fn handle_model_action(
         );
     }
 
-    let model = match resolve_gemini_ready_model(state.as_ref(), normalized_model, seat_participant)
-        .await
-    {
-        Ok(model) => model,
-        Err(response) => return response,
-    };
+    let model =
+        match resolve_gemini_ready_model(state.as_ref(), normalized_model, seat_req.participant())
+            .await
+        {
+            Ok(model) => model,
+            Err(response) => return response,
+        };
 
     let inference_request = match build_inference_request(&model, &body) {
         Ok(req) => req,
@@ -185,7 +184,7 @@ pub(super) async fn handle_model_action(
 
     state
         .backend
-        .record_seat_wire_composition(seat_participant, &inference_request);
+        .record_seat_wire_composition(seat_req.participant(), &inference_request);
 
     let response_model_name = normalized_model
         .strip_prefix(crate::inference::proxy_credits::MODEL_PREFIX)
@@ -197,9 +196,8 @@ pub(super) async fn handle_model_action(
     if !is_stream {
         return match state.backend.complete(inference_request).await {
             Ok(response) => {
-                if let (Some(token), Some(usage)) = (seat_token.as_deref(), response.usage.as_ref())
-                {
-                    crate::inference::http::chat::record_seat_usage(token, usage);
+                if let Some(usage) = response.usage.as_ref() {
+                    seat_req.record_usage(usage);
                 }
                 Json(build_generate_content_response(
                     &response_model_name,
@@ -208,7 +206,7 @@ pub(super) async fn handle_model_action(
                 .into_response()
             }
             Err(error) => {
-                crate::inference::http::record_seat_error(seat_token.as_deref(), &error);
+                seat_req.record_error(&error);
                 map_gemini_backend_error(error)
             }
         };
@@ -229,7 +227,7 @@ pub(super) async fn handle_model_action(
     {
         Ok(open_state) => open_state,
         Err(error) => {
-            crate::inference::http::record_seat_error(seat_token.as_deref(), &error);
+            seat_req.record_error(&error);
             return map_gemini_backend_error(error);
         }
     };
@@ -240,23 +238,25 @@ pub(super) async fn handle_model_action(
                 Ok(pair) => pair,
                 Err(error) => {
                     let message = error.to_string();
-                    crate::inference::http::record_seat_error(seat_token.as_deref(), &error);
+                    seat_req.record_error(&error);
                     let (code, status) = gemini_code_and_status_for_backend(&error);
-                    let err_json = gemini_error_payload(code.as_u16(), status, &message);
+                    let mut err_json = gemini_error_payload(code.as_u16(), status, &message);
+                    annotate_gemini_routes(&mut err_json, error.routes());
                     yield Ok::<_, Infallible>(Event::default().data(err_json.to_string()));
                     return;
                 }
             };
-            let seat = SeatStream::new(seat_token.as_deref(), &source);
+            let seat = seat_req.into_stream(&source);
             let mut adapter = GeminiStreamAdapter::new(response_model_name);
             while let Some(next_item) = source.next().await {
                 match next_item {
                     Ok(event) => {
-                        record_event_seat_usage(seat_token.as_deref(), &seat, &event);
+                        record_event_seat_usage(&seat, &event);
                         if matches!(event, ResponseEvent::Done) {
                             break;
                         }
-                        for chunk in adapter.push(event) {
+                        for mut chunk in adapter.push(event) {
+                            annotate_gemini_routes(&mut chunk, seat.routes());
                             yield Ok::<_, Infallible>(Event::default().data(chunk.to_string()));
                         }
                     }
@@ -266,16 +266,18 @@ pub(super) async fn handle_model_action(
                         seat.record_error(&message);
                         adapter.mark_terminal();
                         let (code, status) = gemini_code_and_status_for_backend(&backend_err);
-                        let err_json = gemini_error_payload(code.as_u16(), status, &message);
+                        let mut err_json = gemini_error_payload(code.as_u16(), status, &message);
+                        annotate_gemini_routes(&mut err_json, seat.routes());
                         yield Ok::<_, Infallible>(Event::default().data(err_json.to_string()));
                         break;
                     }
                 }
             }
-            for chunk in adapter.finish() {
+            for mut chunk in adapter.finish() {
                 if let Some(msg) = chunk.pointer("/error/message").and_then(Value::as_str) {
                     seat.record_error(msg);
                 }
+                annotate_gemini_routes(&mut chunk, seat.routes());
                 yield Ok::<_, Infallible>(Event::default().data(chunk.to_string()));
             }
             disconnect_guard.disarm();
@@ -288,25 +290,27 @@ pub(super) async fn handle_model_action(
             Ok(pair) => pair,
             Err(error) => {
                 let message = error.to_string();
-                crate::inference::http::record_seat_error(seat_token.as_deref(), &error);
+                seat_req.record_error(&error);
                 let (code, status) = gemini_code_and_status_for_backend(&error);
-                let err_json = gemini_error_payload(code.as_u16(), status, &message);
+                let mut err_json = gemini_error_payload(code.as_u16(), status, &message);
+                annotate_gemini_routes(&mut err_json, error.routes());
                 yield Ok::<Bytes, Infallible>(Bytes::from(format!("[{err_json}]")));
                 return;
             }
         };
         yield Ok::<Bytes, Infallible>(Bytes::from_static(b"["));
         let mut first = true;
-        let seat = SeatStream::new(seat_token.as_deref(), &source);
+        let seat = seat_req.into_stream(&source);
         let mut adapter = GeminiStreamAdapter::new(response_model_name);
         while let Some(next_item) = source.next().await {
             match next_item {
                 Ok(event) => {
-                    record_event_seat_usage(seat_token.as_deref(), &seat, &event);
+                    record_event_seat_usage(&seat, &event);
                     if matches!(event, ResponseEvent::Done) {
                         break;
                     }
-                    for chunk in adapter.push(event) {
+                    for mut chunk in adapter.push(event) {
+                        annotate_gemini_routes(&mut chunk, seat.routes());
                         let serialized = if first {
                             first = false;
                             chunk.to_string()
@@ -322,7 +326,8 @@ pub(super) async fn handle_model_action(
                     seat.record_error(&message);
                     adapter.mark_terminal();
                     let (code, status) = gemini_code_and_status_for_backend(&backend_err);
-                    let err_json = gemini_error_payload(code.as_u16(), status, &message);
+                    let mut err_json = gemini_error_payload(code.as_u16(), status, &message);
+                    annotate_gemini_routes(&mut err_json, seat.routes());
                     let serialized = if first {
                         first = false;
                         err_json.to_string()
@@ -334,10 +339,11 @@ pub(super) async fn handle_model_action(
                 }
             }
         }
-        for chunk in adapter.finish() {
+        for mut chunk in adapter.finish() {
             if let Some(msg) = chunk.pointer("/error/message").and_then(Value::as_str) {
                 seat.record_error(msg);
             }
+            annotate_gemini_routes(&mut chunk, seat.routes());
             let serialized = if first {
                 first = false;
                 chunk.to_string()

@@ -81,19 +81,81 @@ pub fn map_backend_error(error: BackendError) -> axum::response::Response {
     (status, axum::Json(body)).into_response()
 }
 
+/// Seat attribution captured at HTTP request admission so late completions or errors
+/// from an abandoned turn cannot cross into a newer turn on the same seat.
+#[derive(Clone, Debug, Default)]
+pub struct SeatRequest {
+    token: Option<String>,
+    origin_turn: Option<String>,
+}
+
+impl SeatRequest {
+    pub fn from_headers(headers: &axum::http::HeaderMap) -> Self {
+        let token = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(str::to_string);
+        Self::from_token(token)
+    }
+
+    pub fn from_token(token: Option<String>) -> Self {
+        let origin_turn = token
+            .as_deref()
+            .and_then(crate::inference::seat_usage::participant_for_token)
+            .and_then(crate::inference::seat_usage::current_active_turn);
+        Self { token, origin_turn }
+    }
+
+    pub fn participant(&self) -> Option<&str> {
+        self.token
+            .as_deref()
+            .and_then(crate::inference::seat_usage::participant_for_token)
+    }
+
+    pub fn token(&self) -> Option<&str> {
+        self.token.as_deref()
+    }
+
+    pub fn origin_turn(&self) -> Option<&str> {
+        self.origin_turn.as_deref()
+    }
+
+    pub fn record_error(&self, error: &BackendError) {
+        if let Some(token) = &self.token {
+            crate::inference::seat_usage::record_route_error_with_turn(
+                token,
+                self.origin_turn.as_deref(),
+                &error.to_string(),
+                error.routes(),
+            );
+        }
+    }
+
+    pub fn record_usage(&self, usage: &crate::inference::responses_wire::ResponseUsage) {
+        if let Some(token) = &self.token {
+            chat::record_seat_usage_with_turn(token, self.origin_turn.as_deref(), usage);
+        }
+    }
+
+    pub fn into_stream(self, stream: &InferenceStream) -> SeatStream {
+        SeatStream {
+            seat: self,
+            routes: stream.metadata_handle().routes(),
+        }
+    }
+}
+
 /// A seat's open stream. A model call that breaks after its first byte is kept on the route
 /// the stream opened on, after the routes that failed before it.
 pub struct SeatStream {
-    token: Option<String>,
+    seat: SeatRequest,
     routes: Vec<RouteFailure>,
 }
 
 impl SeatStream {
     pub fn new(seat_token: Option<&str>, stream: &InferenceStream) -> Self {
-        Self {
-            token: seat_token.map(str::to_string),
-            routes: stream.metadata_handle().routes(),
-        }
+        SeatRequest::from_token(seat_token.map(str::to_string)).into_stream(stream)
     }
 
     pub fn routes(&self) -> &[RouteFailure] {
@@ -101,17 +163,24 @@ impl SeatStream {
     }
 
     pub fn record_error(&self, message: &str) {
-        if let Some(token) = &self.token {
-            crate::inference::seat_usage::record_route_error(token, message, &self.routes);
+        if let Some(token) = self.seat.token() {
+            crate::inference::seat_usage::record_route_error_with_turn(
+                token,
+                self.seat.origin_turn(),
+                message,
+                &self.routes,
+            );
         }
+    }
+
+    pub fn record_usage(&self, usage: &crate::inference::responses_wire::ResponseUsage) {
+        self.seat.record_usage(usage);
     }
 }
 
 /// Keep a failed model call for a seat whose harness does not pass the response body on.
 pub fn record_seat_error(seat_token: Option<&str>, error: &BackendError) {
-    if let Some(token) = seat_token {
-        crate::inference::seat_usage::record_route_error(token, &error.to_string(), error.routes());
-    }
+    SeatRequest::from_token(seat_token.map(str::to_string)).record_error(error);
 }
 
 pub fn pending_model_response(

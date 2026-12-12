@@ -271,6 +271,7 @@ impl InferenceStream {
                 }
                 Err(InferenceError::ApiError {
                     status: 504,
+                    error_type: None,
                     code: Some("preflight_timeout".to_string()),
                     message: "Upstream stream timed out before first byte".to_string(),
                 })
