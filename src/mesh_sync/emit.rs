@@ -74,7 +74,13 @@ fn newest_mutation(
     table: &str,
     key: &[(&str, &str)],
 ) -> Result<Option<Mutation>, SqliteError> {
-    let newest = oplog::newest_op_in_store(conn, STORE_ID, table, &row_pk_of(key), &EXCLUDE_NONE)?;
+    let row_pk = row_pk_of(key);
+    if table == "conversations"
+        && let Some(projected) = super::conversation_image::projected_mutation(conn, &row_pk)?
+    {
+        return Ok(Some(projected));
+    }
+    let newest = oplog::newest_op_in_store(conn, STORE_ID, table, &row_pk, &EXCLUDE_NONE)?;
     newest
         .map(|(_, payload)| {
             if payload.is_empty() {
@@ -141,7 +147,10 @@ pub fn emit(
         };
         let signed = SignedOp::seal(body, identity)
             .map_err(|e| SqliteError::Other(format!("seal proxydb op: {e}")))?;
-        oplog::append(conn, &signed, &record.table, &row_pk, ORIGIN_LOCAL)?;
+        if record.table == "conversations" {
+            super::conversation_image::record_local(conn, record, signed.order_key())?;
+        }
+        oplog::append_prepared(conn, &signed, &record.table, &row_pk, ORIGIN_LOCAL)?;
     }
     dependency_updates.sort();
     dependency_updates.dedup();

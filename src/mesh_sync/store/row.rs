@@ -54,18 +54,21 @@ impl<H: RowSyncHost> Store for NodeRowStore<H> {
     fn apply(&mut self, ctx: OpContext<'_>, op: ProxyDbOp) -> Result<(), SqliteError> {
         let prepared_close =
             super::close_gate::prepare_direct_apply_close(&self.db, &op, ctx.order_key)?;
-        let fk = FkSuspendGuard::for_mutation(self.db.sqlite_conn(), &op.mutation)?;
+        let fk = crate::mesh_sync::conversation_image::fk_guard(
+            self.db.sqlite_conn(),
+            &op,
+            ctx.order_key,
+        )?;
         let applied_op = self.db.with_immediate_transaction("mesh_apply", || {
             let conn = self.db.sqlite_conn();
-            let op = resolve_row(conn, op)?;
+            let mut op = resolve_row(conn, op)?;
             if incoming_cdn_suppressed(conn, &op)? {
                 return Ok(None);
             }
-            let stats_conversation = stats_refresh_conversation_id(conn, &op)?;
-            let applied = write_row_if_newer(&self.db, conn, &op, ctx.order_key)?;
+            let sequence_owner = sequence_owner_before_write(conn, &op)?;
+            let applied = write_row_if_newer(&self.db, conn, &mut op, ctx.order_key)?;
             if applied {
-                self.db
-                    .on_row_written_in_txn(&op, stats_conversation.as_deref())?;
+                notify_row_written(&self.db, &op, sequence_owner)?;
             }
             Ok(applied.then_some(op))
         })?;
@@ -83,7 +86,7 @@ impl<H: RowSyncHost> Store for NodeRowStore<H> {
     }
 }
 
-pub(super) fn stats_refresh_conversation_id(
+pub(super) fn sequence_owner_before_write(
     conn: &rusqlite::Connection,
     op: &ProxyDbOp,
 ) -> Result<Option<String>, SqliteError> {
@@ -106,23 +109,27 @@ pub(super) fn stats_refresh_conversation_id(
             .map_err(|error| {
                 SqliteError::Other(format!("sequence delete conversation lookup: {error}"))
             }),
-        ("conversations", Mutation::Upsert { .. }) => {
-            let id = op.row_pk();
-            let has_local_rows = conn
-                .query_row(
-                    "SELECT 1 FROM sequences WHERE conversation_id = ?1 LIMIT 1",
-                    params![&id],
-                    |_| Ok(()),
-                )
-                .optional()
-                .map_err(|error| {
-                    SqliteError::Other(format!("conversation stats presence lookup: {error}"))
-                })?
-                .is_some();
-            Ok(has_local_rows.then_some(id))
-        }
         _ => Ok(None),
     }
+}
+
+pub(super) fn notify_row_written(
+    host: &impl RowSyncHost,
+    op: &ProxyDbOp,
+    sequence_owner: Option<String>,
+) -> Result<(), SqliteError> {
+    let owner = if op.table == "conversations" && matches!(op.mutation, Mutation::Upsert { .. }) {
+        host.sqlite_conn()
+            .query_row(
+                "SELECT conversation_id FROM sequences WHERE conversation_id = ?1 LIMIT 1",
+                [op.row_pk()],
+                |row| row.get(0),
+            )
+            .optional()?
+    } else {
+        sequence_owner
+    };
+    host.on_row_written_in_txn(op, owner.as_deref())
 }
 
 pub(super) fn incoming_cdn_suppressed(
@@ -191,9 +198,13 @@ pub(super) fn needs_post_commit(op: &ProxyDbOp) -> bool {
 pub(super) fn write_row_if_newer(
     host: &impl RowSyncHost,
     conn: &rusqlite::Connection,
-    op: &ProxyDbOp,
+    op: &mut ProxyDbOp,
     order_key: OrderKey,
 ) -> Result<bool, SqliteError> {
+    if op.table == "conversations" {
+        return crate::mesh_sync::conversation_image::write(conn, op, order_key);
+    }
+    let op: &ProxyDbOp = op;
     if op.table == "app_config" && host.is_replicated_app_config_key(&op.row_pk()) {
         let valid_avatar_upsert = match &op.mutation {
             Mutation::Upsert { columns } => columns.iter().any(|col| {

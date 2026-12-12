@@ -29,6 +29,14 @@ O(batch) per pull, for stores with an internal per-row version guard). The
 reference daemon persists its log to an append-only `oplog.bin` and replays it
 at startup.
 
+The SQLite row store treats a conversation's Party configuration as authored
+by the firing device. A later direct-thread placeholder cannot replace that
+Party. Edits from Party images still follow the signed operation order, even
+when they arrive after the placeholder. The local `conversation_images` table
+keeps the newest Party image, direct image, lifetime boundary, and four
+configuration fields per row. Deletes separate lifetimes; a named format can
+replace an embedded format. These projections do not modify signed envelopes.
+
 The mesh is N-peer. `/devices` gossips every device a node vouches for, so a
 puller learns the verifying key of a device it never contacted directly (a
 third party whose ops a peer relays) — each key admitted only if it derives its

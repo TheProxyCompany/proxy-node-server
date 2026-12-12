@@ -11,7 +11,8 @@ use super::projection::{
     enqueue_pending_wakes, record_projection_covered, record_projection_pending,
 };
 use super::row::{
-    FkSuspendGuard, stats_refresh_conversation_id, thread_conversation_id, write_row_if_newer,
+    FkSuspendGuard, notify_row_written, sequence_owner_before_write, thread_conversation_id,
+    write_row_if_newer,
 };
 use super::{
     LIVE_APPLY_WORK_QUANTUM, LegacyPendingBatch, Mutation, NodeRowStore, ORIGIN_REMOTE, ProxyDbOp,
@@ -131,19 +132,26 @@ pub(super) fn apply_remote_op_in_txn(
         .unwrap_or_else(|| (signed_decoded.table.as_str(), signed_decoded.row_pk()));
     if !was_pending
         && !oplog::contains(conn, &op.id)?
-        && oplog::is_covered_by_pruned_head(
+        && crate::mesh_sync::conversation_image::covered(
             conn,
-            crate::mesh_sync::op::STORE_ID,
-            table,
-            &row_pk,
+            materialized.as_ref().unwrap_or(signed_decoded),
             order_key,
         )?
     {
         return Ok((false, false, None));
     }
-    let inserted = oplog::append(conn, op, table, &row_pk, ORIGIN_REMOTE)?;
+    let projection = materialized
+        .as_ref()
+        .filter(|row| row.table == "conversations")
+        .map(|row| crate::mesh_sync::conversation_image::prepare(conn, row, order_key))
+        .transpose()?;
+    let inserted = if projection.is_some() {
+        oplog::append_prepared(conn, op, table, &row_pk, ORIGIN_REMOTE)?
+    } else {
+        oplog::append(conn, op, table, &row_pk, ORIGIN_REMOTE)?
+    };
 
-    let Some(materialized) = materialized else {
+    let Some(mut materialized) = materialized else {
         if inserted {
             queue_pending_op(conn, &op.id, signed_decoded)?;
         }
@@ -152,7 +160,7 @@ pub(super) fn apply_remote_op_in_txn(
     if !inserted && !was_pending {
         return Ok((false, false, Some(materialized)));
     }
-    let stats_conversation = stats_refresh_conversation_id(conn, &materialized)?;
+    let sequence_owner = sequence_owner_before_write(conn, &materialized)?;
     let applied = if super::row::incoming_cdn_suppressed(conn, &materialized)? {
         super::classify::mark_unapplied(conn, &op.id)?;
         false
@@ -173,11 +181,14 @@ pub(super) fn apply_remote_op_in_txn(
             SqliteError::Other(format!("canonicalize pending oplog projection: {error}"))
         })?;
         oplog::upsert_head(conn, op, &materialized.table, &materialized.row_pk())?;
-        write_row_if_newer(db, conn, &materialized, order_key)?
+        match projection {
+            Some(projection) => projection.write(conn, &mut materialized)?,
+            None => write_row_if_newer(db, conn, &mut materialized, order_key)?,
+        }
     };
     delete_pending_op(conn, &op.id)?;
     if applied {
-        db.on_row_written_in_txn(&materialized, stats_conversation.as_deref())?;
+        notify_row_written(db, &materialized, sequence_owner)?;
     }
     record_projection_covered(conn, op, ORIGIN_REMOTE)?;
     Ok((inserted, applied, Some(materialized)))

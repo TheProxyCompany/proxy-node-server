@@ -258,6 +258,36 @@ fn reconcile_row_page(
                         && !skip_derived_row(conn, table, &live, head, local_device)?
                     {
                         let mut live = live;
+                        if table == "conversations"
+                            && let Some(bytes) = head
+                            && let super::Mutation::Upsert { columns } =
+                                super::ProxyDbOp::decode_bytes(bytes)
+                                    .map_err(|e| SqliteError::Other(e.to_string()))?
+                                    .mutation
+                            && let Some(merged) =
+                                super::conversation_image::preserve_party(&live, &columns)
+                        {
+                            let repaired = super::ProxyDbOp {
+                                table: table.into(),
+                                key: key_fields(key),
+                                mutation: super::Mutation::Upsert {
+                                    columns: merged.clone(),
+                                },
+                            };
+                            crate::sqlite::rows::write_row(
+                                conn,
+                                &repaired,
+                                super::store::DEVICE_LOCAL_TABLES,
+                            )?;
+                            if emit::material_image_matches(
+                                &columns,
+                                &merged,
+                                emit::volatile_columns(table),
+                            ) {
+                                return Ok(());
+                            }
+                            live = merged;
+                        }
                         emit::strip_device_local_columns(table, &mut live);
                         batch.upsert(table, key_fields(key), live);
                     }
