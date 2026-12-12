@@ -6,16 +6,13 @@ use rusqlite::{OptionalExtension, params};
 
 use super::{Mutation, NodeRowStore, ProxyDbOp, RowSyncHost, Scalar, SqliteError, store_id};
 
-pub const DEVICE_LOCAL_TABLES: &[&str] = &[
-    "worksites",
-    "worksite_pool",
-    "startable_roots",
-    "ask_nonces",
-    "move_proposers",
-    "seat_runtimes",
-    "seat_deliveries",
-    "resource_leases",
-];
+use crate::mesh_sync::reconcile_rows::{remote_op_allowed, remote_writable_tables};
+use crate::sqlite::rows::RowWrite;
+
+pub(super) fn admits(host: &impl RowSyncHost, op: &ProxyDbOp) -> Result<bool, SqliteError> {
+    Ok(remote_op_allowed(host, op)
+        && crate::sqlite::rows::matches_local_schema(host.sqlite_conn(), op)?)
+}
 
 pub fn thread_conversation_id(op: &ProxyDbOp) -> Option<String> {
     match op.table.as_str() {
@@ -52,6 +49,9 @@ impl<H: RowSyncHost> Store for NodeRowStore<H> {
     }
 
     fn apply(&mut self, ctx: OpContext<'_>, op: ProxyDbOp) -> Result<(), SqliteError> {
+        if !admits(&self.db, &op)? {
+            return Ok(());
+        }
         let prepared_close =
             super::close_gate::prepare_direct_apply_close(&self.db, &op, ctx.order_key)?;
         let fk = FkSuspendGuard::for_mutation(self.db.sqlite_conn(), &op.mutation)?;
@@ -62,7 +62,8 @@ impl<H: RowSyncHost> Store for NodeRowStore<H> {
                 return Ok(None);
             }
             let stats_conversation = stats_refresh_conversation_id(conn, &op)?;
-            let applied = write_row_if_newer(&self.db, conn, &op, ctx.order_key)?;
+            let applied =
+                write_row_if_newer(&self.db, conn, &op, ctx.order_key)? == RowWrite::Changed;
             if applied {
                 self.db
                     .on_row_written_in_txn(&op, stats_conversation.as_deref())?;
@@ -193,18 +194,9 @@ pub(super) fn write_row_if_newer(
     conn: &rusqlite::Connection,
     op: &ProxyDbOp,
     order_key: OrderKey,
-) -> Result<bool, SqliteError> {
-    if op.table == "app_config" && host.is_replicated_app_config_key(&op.row_pk()) {
-        let valid_avatar_upsert = match &op.mutation {
-            Mutation::Upsert { columns } => columns.iter().any(|col| {
-                col.name == "value"
-                    && matches!(&col.value, Scalar::Text(v) if v.trim().starts_with("proxy://content/"))
-            }),
-            Mutation::Delete => false,
-        };
-        if !valid_avatar_upsert {
-            return Ok(false);
-        }
+) -> Result<RowWrite, SqliteError> {
+    if !remote_op_allowed(host, op) {
+        return Ok(RowWrite::Refused);
     }
     let local_cols = crate::mesh_sync::emit::device_local_columns(&op.table);
     let sanitized;
@@ -216,7 +208,7 @@ pub(super) fn write_row_if_newer(
                 .iter()
                 .all(|col| op.key.iter().any(|key_field| key_field.col == col.name))
             {
-                return Ok(false);
+                return Ok(RowWrite::Refused);
             }
             sanitized = ProxyDbOp {
                 table: op.table.clone(),
@@ -230,14 +222,14 @@ pub(super) fn write_row_if_newer(
     } else {
         op
     };
-    let applied = crate::sqlite::rows::write_row_if_newer(
+    let applied = crate::sqlite::rows::project_row_if_newer(
         conn,
         crate::mesh_sync::op::STORE_ID,
         effective_op,
         order_key,
-        DEVICE_LOCAL_TABLES,
+        remote_writable_tables(),
     )?;
-    if applied
+    if applied == RowWrite::Changed
         && op.table == "party_files"
         && let Some((party_id, path)) = op.row_pk().split_once('\u{1f}')
     {
@@ -247,9 +239,30 @@ pub(super) fn write_row_if_newer(
     Ok(applied)
 }
 
-pub fn write_row_for_test(
-    conn: &rusqlite::Connection,
+pub(super) fn project_logged_row(
+    host: &impl RowSyncHost,
+    signed: &crate::SignedOp,
     op: &ProxyDbOp,
-) -> Result<bool, SqliteError> {
-    crate::sqlite::rows::write_row(conn, op, DEVICE_LOCAL_TABLES)
+    order_key: OrderKey,
+) -> Result<RowWrite, SqliteError> {
+    let conn = host.sqlite_conn();
+    let result = if incoming_cdn_suppressed(conn, op)? {
+        RowWrite::Refused
+    } else {
+        write_row_if_newer(host, conn, op, order_key)?
+    };
+    if result == RowWrite::Refused {
+        super::classify::mark_unapplied(conn, &signed.id)?;
+    } else {
+        conn.prepare_cached(
+            "UPDATE oplog_db.oplog SET table_name = ?1, row_pk = ?2, applied = 1 WHERE op_id = ?3",
+        )?
+        .execute(params![
+            &op.table,
+            op.row_pk(),
+            signed.id.as_bytes().as_slice()
+        ])?;
+        super::oplog::upsert_head(conn, signed, &op.table, &op.row_pk())?;
+    }
+    Ok(result)
 }

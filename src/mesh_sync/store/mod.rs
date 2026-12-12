@@ -31,7 +31,7 @@ pub use projection::{
     enqueue_pending_wakes, has_pending_background_work, has_pending_row_projection_work,
     record_projection_covered,
 };
-pub use row::{DEVICE_LOCAL_TABLES, thread_conversation_id, write_row_for_test};
+pub use row::thread_conversation_id;
 
 /// Host database callbacks separating pure SQLite row replication from host
 /// application caches, UI event buses, and party runtime lifecycle.
@@ -174,6 +174,7 @@ pub(crate) struct ReplayRetirement {
 }
 
 pub(crate) enum ReplayProjection {
+    Refused,
     Projected {
         applied: bool,
         suppressed: bool,

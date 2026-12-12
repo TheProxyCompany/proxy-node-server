@@ -3,7 +3,7 @@
 //! transaction (D3) and a remote apply lands in its own (D5). Pruning lives in
 //! [`super::retention`]; the tombstone invariant it must respect is documented
 //! on the LWW guard ([`newest_applied`]).
-//! The family lives in the attached `oplog.db` — placement inventory in
+//! The family lives in the attached `oplog.db`; placement inventory in
 //! `crate::database::schema::oplog_db`, tear analysis on `ProxyDb::emit_ops`.
 
 use crate::{DeviceId, Hlc, OpId, OrderKey, SignedOp};
@@ -35,6 +35,17 @@ pub fn append(
     row_pk: &str,
     origin: i64,
 ) -> Result<bool, GCError> {
+    append_with_projection(conn, op, table, row_pk, origin, true)
+}
+
+pub(crate) fn append_with_projection(
+    conn: &rusqlite::Connection,
+    op: &SignedOp,
+    table: &str,
+    row_pk: &str,
+    origin: i64,
+    applied: bool,
+) -> Result<bool, GCError> {
     let envelope = op
         .to_bytes()
         .map_err(|e| GCError::Other(format!("encode op envelope: {e}")))?;
@@ -42,7 +53,7 @@ pub fn append(
         .prepare_cached(
             "INSERT OR IGNORE INTO oplog_db.oplog
                 (op_id, hlc, device_id, store_id, payload, envelope, table_name, row_pk, origin, applied)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )
         .and_then(|mut stmt| {
             stmt.execute(params![
@@ -54,7 +65,7 @@ pub fn append(
                 envelope,
                 table,
                 row_pk,
-                origin,
+                origin, applied,
             ])
         })
         .map_err(|e| GCError::Other(format!("oplog append: {e}")))?;
@@ -65,10 +76,12 @@ pub fn append(
         )
         .and_then(|mut s| s.execute(params![op.id.as_bytes().as_slice()]))
         .map_err(|e| GCError::Other(format!("oplog arrival append: {e}")))?;
-        upsert_head(conn, op, table, row_pk)?;
+        if applied {
+            upsert_head(conn, op, table, row_pk)?;
+        }
         // Self-coverage (pull v3, channel A): our own emissions are contiguous
         // by construction, so claiming them keeps peers from re-serving our
-        // history back to us. A remote arrival must NOT advance coverage here —
+        // history back to us. A remote arrival must NOT advance coverage here;
         // arrival order is not per-origin prefix-safe, so only the channel-A
         // apply path, which walks one origin ascending, may claim a remote one.
         if origin == crate::row_op::ORIGIN_LOCAL {
@@ -346,7 +359,7 @@ pub fn rotate_relay_stream_epoch(conn: &rusqlite::Connection) -> Result<(), GCEr
 }
 
 /// The highest applied order key written to `(table, row_pk)`, excluding
-/// `exclude` — the current LWW winner for that row (D6), ignoring the op being
+/// `exclude`; the current LWW winner for that row (D6), ignoring the op being
 /// applied so the guard is order-independent whether or not that op is already
 /// logged. A single seek on `idx_oplog_lww`.
 pub fn newest_applied(
@@ -370,7 +383,7 @@ pub fn newest_applied_in_store(
 ) -> Result<Option<OrderKey>, GCError> {
     // The materialized head answers directly whenever it is not the excluded op:
     // excluding a non-winner cannot change the winner. Only when the head IS the
-    // excluded op (or the head row is absent) does the indexed per-row scan run —
+    // excluded op (or the head row is absent) does the indexed per-row scan run;
     // the pre-heads plan, one seek on idx_oplog_lww.
     let head = conn
         .prepare_cached(

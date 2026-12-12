@@ -36,6 +36,9 @@
 
 pub mod cursor;
 mod filters;
+mod policy;
+pub use policy::remote_write_allowed_kind;
+pub(crate) use policy::{remote_op_allowed, remote_writable_tables};
 
 #[allow(unused_imports)]
 use super::op::{ProxyDbOpExt as _, ScalarSqlExt as _};

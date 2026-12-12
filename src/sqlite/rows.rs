@@ -2,7 +2,6 @@
 //! `OpBatch` emission, full-row image reads, and keyset row reconciliation).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex as StdMutex, OnceLock};
 
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{OptionalExtension, params, params_from_iter};
@@ -70,19 +69,42 @@ impl Drop for FkSuspendGuard<'_> {
     }
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum RowWrite {
+    Changed,
+    Unchanged,
+    Refused,
+}
+
 pub fn write_row_if_newer(
     conn: &rusqlite::Connection,
     store_id: &str,
     op: &ProxyDbOp,
     order_key: OrderKey,
-    device_local_tables: &[&str],
+    replicated_tables: &[&str],
 ) -> Result<bool, SqliteError> {
+    Ok(
+        project_row_if_newer(conn, store_id, op, order_key, replicated_tables)?
+            == RowWrite::Changed,
+    )
+}
+
+pub(crate) fn project_row_if_newer(
+    conn: &rusqlite::Connection,
+    store_id: &str,
+    op: &ProxyDbOp,
+    order_key: OrderKey,
+    replicated_tables: &[&str],
+) -> Result<RowWrite, SqliteError> {
+    if !replicated_tables.contains(&op.table.as_str()) {
+        return Ok(RowWrite::Refused);
+    }
     let newest =
         oplog::newest_applied_in_store(conn, store_id, &op.table, &op.row_pk(), &order_key.op_id)?;
     if newest.is_some_and(|current| order_key <= current) {
-        return Ok(false);
+        return Ok(RowWrite::Unchanged);
     }
-    write_row(conn, op, device_local_tables)
+    project_row(conn, op, replicated_tables)
 }
 
 pub fn upsert_matches_current_row(
@@ -124,76 +146,95 @@ pub fn upsert_matches_current_row(
         .map_err(|e| SqliteError::Other(format!("mesh row compare {}: {e}", op.table)))
 }
 
-pub fn local_table_columns(
-    conn: &rusqlite::Connection,
-    table: &str,
-) -> Result<Option<HashSet<String>>, SqliteError> {
-    let mut stmt = conn
-        .prepare_cached(&format!("PRAGMA table_info({table})"))
-        .map_err(|e| SqliteError::Other(format!("mesh table probe {table}: {e}")))?;
-    let columns = stmt
-        .query_map([], |row| row.get::<_, String>(1))
-        .and_then(|rows| rows.collect::<Result<HashSet<_>, _>>())
-        .map_err(|e| SqliteError::Other(format!("mesh table probe {table}: {e}")))?;
-    Ok((!columns.is_empty()).then_some(columns))
+struct TableSchema {
+    columns: HashSet<String>,
+    primary_key: Vec<String>,
 }
 
-fn log_schema_drift_skip(table: &str, _detail: &str) {
-    static SEEN: OnceLock<StdMutex<HashSet<String>>> = OnceLock::new();
-    let seen = SEEN.get_or_init(|| StdMutex::new(HashSet::new()));
-    let _ = seen.lock().map(|mut seen| seen.insert(table.to_string()));
+fn local_table_schema(
+    conn: &rusqlite::Connection,
+    table: &str,
+) -> Result<TableSchema, SqliteError> {
+    let mut statement = conn.prepare_cached(&format!("PRAGMA main.table_info({table})"))?;
+    let mut rows = statement.query([])?;
+    let mut columns = HashSet::new();
+    let mut primary_key = Vec::new();
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        let rank: i64 = row.get(5)?;
+        if rank > 0 {
+            primary_key.push((rank, name.clone()));
+        }
+        columns.insert(name);
+    }
+    primary_key.sort_unstable_by_key(|(rank, _)| *rank);
+    Ok(TableSchema {
+        columns,
+        primary_key: primary_key.into_iter().map(|(_, name)| name).collect(),
+    })
+}
+
+impl TableSchema {
+    fn admits(&self, op: &ProxyDbOp) -> bool {
+        if self.primary_key.is_empty()
+            || self.primary_key.len() != op.key.len()
+            || !self.primary_key.iter().zip(&op.key).all(|(name, key)| {
+                *name == key.col && is_valid_ident(name) && key.val != Scalar::Null
+            })
+        {
+            return false;
+        }
+        let Mutation::Upsert { columns } = &op.mutation else {
+            return true;
+        };
+        let mut names = HashSet::with_capacity(columns.len());
+        columns
+            .iter()
+            .all(|column| is_valid_ident(&column.name) && names.insert(column.name.as_str()))
+            && op.key.iter().all(|key| {
+                columns
+                    .iter()
+                    .any(|column| column.name == key.col && column.value == key.val)
+            })
+    }
+}
+
+#[cfg(feature = "node-host")]
+pub(crate) fn matches_local_schema(
+    conn: &rusqlite::Connection,
+    op: &ProxyDbOp,
+) -> Result<bool, SqliteError> {
+    Ok(is_valid_ident(&op.table) && local_table_schema(conn, &op.table)?.admits(op))
 }
 
 pub fn write_row(
     conn: &rusqlite::Connection,
     op: &ProxyDbOp,
-    device_local_tables: &[&str],
+    replicated_tables: &[&str],
 ) -> Result<bool, SqliteError> {
-    if !is_valid_ident(&op.table) {
-        return Err(SqliteError::Other(format!(
-            "invalid table name: {}",
-            op.table
-        )));
+    Ok(project_row(conn, op, replicated_tables)? == RowWrite::Changed)
+}
+
+fn project_row(
+    conn: &rusqlite::Connection,
+    op: &ProxyDbOp,
+    replicated_tables: &[&str],
+) -> Result<RowWrite, SqliteError> {
+    if !replicated_tables.contains(&op.table.as_str()) || !is_valid_ident(&op.table) {
+        return Ok(RowWrite::Refused);
     }
-    if device_local_tables.contains(&op.table.as_str()) {
-        return Ok(false);
+    let schema = local_table_schema(conn, &op.table)?;
+    if !schema.admits(op) {
+        return Ok(RowWrite::Refused);
     }
-    let Some(local_columns) = local_table_columns(conn, &op.table)? else {
-        log_schema_drift_skip(&op.table, "table missing locally");
-        return Ok(false);
-    };
     match &op.mutation {
         Mutation::Upsert { columns } => {
-            for column in columns {
-                if !is_valid_ident(&column.name) {
-                    return Err(SqliteError::Other(format!(
-                        "invalid column: {}",
-                        column.name
-                    )));
-                }
-            }
-            for field in &op.key {
-                if !is_valid_ident(&field.col) {
-                    return Err(SqliteError::Other(format!(
-                        "invalid key column: {}",
-                        field.col
-                    )));
-                }
-            }
-            if op.key.iter().any(|f| !local_columns.contains(&f.col)) {
-                log_schema_drift_skip(&op.table, "key column missing locally");
-                return Ok(false);
-            }
             let columns = columns
                 .iter()
-                .filter(|c| local_columns.contains(&c.name))
+                .filter(|c| schema.columns.contains(&c.name))
                 .collect::<Vec<_>>();
-            if columns.is_empty() {
-                log_schema_drift_skip(&op.table, "no op column exists locally");
-                return Ok(false);
-            }
             if upsert_matches_current_row(conn, op, &columns)? {
-                return Ok(false);
+                return Ok(RowWrite::Unchanged);
             }
             let names = columns
                 .iter()
@@ -237,28 +278,16 @@ pub fn write_row(
                 .prepare_cached(&sql)
                 .and_then(|mut stmt| stmt.execute(params_from_iter(values)))
             {
-                Ok(_) => Ok(true),
+                Ok(_) => Ok(RowWrite::Changed),
                 Err(rusqlite::Error::SqliteFailure(error, _))
                     if error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
                 {
-                    Ok(false)
+                    Ok(RowWrite::Refused)
                 }
                 Err(e) => Err(SqliteError::Other(format!("mesh upsert {}: {e}", op.table))),
             }
         }
         Mutation::Delete => {
-            for field in &op.key {
-                if !is_valid_ident(&field.col) {
-                    return Err(SqliteError::Other(format!(
-                        "invalid key column: {}",
-                        field.col
-                    )));
-                }
-            }
-            if op.key.iter().any(|f| !local_columns.contains(&f.col)) {
-                log_schema_drift_skip(&op.table, "key column missing locally");
-                return Ok(false);
-            }
             let clause = op
                 .key
                 .iter()
@@ -276,11 +305,11 @@ pub fn write_row(
                 .prepare_cached(&sql)
                 .and_then(|mut stmt| stmt.execute(params_from_iter(values)))
             {
-                Ok(_) => Ok(true),
+                Ok(_) => Ok(RowWrite::Changed),
                 Err(rusqlite::Error::SqliteFailure(error, _))
                     if error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY =>
                 {
-                    Ok(false)
+                    Ok(RowWrite::Refused)
                 }
                 Err(e) => Err(SqliteError::Other(format!("mesh delete {}: {e}", op.table))),
             }
