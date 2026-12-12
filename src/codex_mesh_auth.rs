@@ -266,14 +266,18 @@ fn query_macos_keychain_generic_password(
     service: &str,
     include_secret: bool,
 ) -> MacosKeychainQuery {
-    use std::process::{Command, Stdio};
+    use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
 
     const SECURITY_EXIT_ITEM_NOT_FOUND: i32 = 44;
     const KEYCHAIN_TIMEOUT: Duration = Duration::from_secs(2);
+    const KEYCHAIN_CHILD_BUDGET: Duration = Duration::from_millis(1_850);
     const MAX_STDOUT_BYTES: usize = 64 * 1024;
     const MAX_STDERR_BYTES: usize = 1024;
 
+    let started = Instant::now();
+    let hard_deadline = started + KEYCHAIN_TIMEOUT;
+    let child_deadline = started + KEYCHAIN_CHILD_BUDGET;
     let mut command = Command::new("/usr/bin/security");
     command.args(["find-generic-password", "-s", service]);
     if include_secret {
@@ -288,7 +292,6 @@ fn query_macos_keychain_generic_password(
         })
         .stderr(Stdio::piped());
 
-    let deadline = Instant::now() + KEYCHAIN_TIMEOUT;
     let Ok(mut child) = command.spawn() else {
         return MacosKeychainQuery::Unknown;
     };
@@ -301,33 +304,29 @@ fn query_macos_keychain_generic_password(
         .take()
         .map(|pipe| drain_pipe_capped(pipe, MAX_STDERR_BYTES));
 
-    let status_opt = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(
-                    Duration::from_millis(10)
-                        .min(deadline.saturating_duration_since(Instant::now())),
-                );
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
+    let poll_until = |child: &mut Child, deadline: Instant, interval: Duration| {
+        while Instant::now() < deadline {
+            match child.try_wait() {
+                Ok(Some(status)) => return Some(status),
+                Err(_) => break,
+                Ok(None) => std::thread::sleep(
+                    interval.min(deadline.saturating_duration_since(Instant::now())),
+                ),
             }
         }
+        None
     };
-    let Some(status) = status_opt else {
+    let Some(status) = poll_until(&mut child, child_deadline, Duration::from_millis(10)) else {
+        let _ = child.kill();
+        if poll_until(&mut child, hard_deadline, Duration::from_millis(5)).is_none() {
+            std::thread::spawn(move || child.wait());
+        }
         return MacosKeychainQuery::Unknown;
     };
     let receive = |pipe: std::sync::mpsc::Receiver<Option<Vec<u8>>>| {
-        pipe.recv_timeout(
-            deadline
-                .saturating_duration_since(Instant::now())
-                .max(Duration::from_millis(50)),
-        )
-        .ok()
-        .flatten()
+        pipe.recv_timeout(hard_deadline.saturating_duration_since(Instant::now()))
+            .ok()
+            .flatten()
     };
     let stdout = match stdout_handle.map(receive) {
         Some(Some(bytes)) => bytes,
