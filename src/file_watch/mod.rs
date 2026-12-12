@@ -24,6 +24,8 @@ use tokio::sync::Notify;
 pub enum IdentityDocumentKind {
     Constitution,
     Soul,
+    Persona,
+    Moves,
     Principles,
     Memory,
     User,
@@ -33,6 +35,8 @@ impl IdentityDocumentKind {
     pub fn from_watched_filename(name: &str) -> Option<Self> {
         match name.to_ascii_lowercase().as_str() {
             "constitution.md" => Some(Self::Constitution),
+            "persona.md" => Some(Self::Persona),
+            "moves.md" => Some(Self::Moves),
             "soul.md" => Some(Self::Soul),
             "principles.md" => Some(Self::Principles),
             "memory.md" => Some(Self::Memory),
@@ -44,6 +48,8 @@ impl IdentityDocumentKind {
     pub fn filename(self) -> &'static str {
         match self {
             Self::Constitution => "constitution.md",
+            Self::Persona => "persona.md",
+            Self::Moves => "moves.md",
             Self::Soul => "soul.md",
             Self::Principles => "principles.md",
             Self::Memory => "memory.md",
@@ -133,13 +139,17 @@ pub enum SyncTarget {
 }
 
 pub(crate) fn relative_avatar(folder: &Path) -> Option<PathBuf> {
-    let raw = std::fs::read_to_string(folder.join("agent.toml")).ok()?;
-    let val: toml::Value = toml::from_str(&raw).ok()?;
-    let avatar = val.get("avatar").and_then(|v| v.as_str()).or_else(|| {
-        val.get("agent")
-            .and_then(|a| a.get("avatar"))
-            .and_then(|v| v.as_str())
-    })?;
+    let avatar = if let Some(manifest) = ["agent.yaml", "agent.yml"]
+        .iter()
+        .map(|name| folder.join(name))
+        .find(|path| path.is_file())
+    {
+        let manifest: serde_yaml::Value =
+            serde_yaml::from_slice(&read_agent_file(&manifest).ok()?).ok()?;
+        manifest.get("avatar")?.as_str()?.to_owned()
+    } else {
+        toml_avatar(folder)?
+    };
     let relative = PathBuf::from(avatar);
     if relative
         .components()
@@ -152,6 +162,19 @@ pub(crate) fn relative_avatar(folder: &Path) -> Option<PathBuf> {
         .ok()?
         .starts_with(folder.canonicalize().ok()?)
         .then_some(path)
+}
+
+fn toml_avatar(folder: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(folder.join("agent.toml")).ok()?;
+    let val: toml::Value = toml::from_str(&raw).ok()?;
+    val.get("avatar")
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            val.get("agent")
+                .and_then(|a| a.get("avatar"))
+                .and_then(|v| v.as_str())
+        })
+        .map(str::to_owned)
 }
 
 /// Map an event path to its reimport target. Paths outside the three synced
@@ -204,7 +227,12 @@ pub(crate) fn classify(data_root: &Path, path: &Path) -> Option<SyncTarget> {
                 return Some(SyncTarget::Loadout(rel.to_path_buf()));
             }
             match parts.next() {
-                None | Some("agent.yaml" | "agent.yml" | "jobs" | "habits" | "loadouts") => {
+                Some("habits") => match parts.next() {
+                    Some("habit-status.json") => None,
+                    Some(name) if name.starts_with('.') => None,
+                    _ => Some(SyncTarget::Agents),
+                },
+                None | Some("agent.yaml" | "agent.yml" | "jobs" | "loadouts") => {
                     Some(SyncTarget::Agents)
                 }
                 Some(file) => {
@@ -226,185 +254,8 @@ pub(crate) fn classify(data_root: &Path, path: &Path) -> Option<SyncTarget> {
     }
 }
 
-/// Events that can never change a content hash: reads, and metadata-only
-/// modifications (chmod/chown). Mesh materialization re-asserts file modes on
-/// every 60s discovery tick; without this filter each tick would force a full
-/// content re-read of every materialized party folder.
-pub(crate) fn ignorable(kind: &EventKind) -> bool {
-    matches!(
-        kind,
-        EventKind::Access(_) | EventKind::Modify(ModifyKind::Metadata(_))
-    )
-}
-
-/// Content hash of a target's definition files, or NotReady when a party
-/// folder has no usable `party.yaml` yet (mid-write, or deleted).
-pub(crate) enum TargetHash {
-    Ready(u64),
-    NotReady,
-    /// The target's folder does not exist at all. Only page targets report
-    /// this: for them a folder that stays gone means "unpublish".
-    Missing,
-}
-
-/// Content hash of one party folder: file names plus bytes of every file.
-pub(crate) fn party_hash(folder: &Path) -> TargetHash {
-    let manifest_path = folder.join("party.yaml");
-    let Ok(manifest) = fs::read(&manifest_path) else {
-        return TargetHash::Missing;
-    };
-    if manifest.iter().all(u8::is_ascii_whitespace) {
-        return TargetHash::NotReady;
-    }
-    let mut files = Vec::new();
-    collect_files(folder, &mut files);
-    TargetHash::Ready(hash_files(folder, &files))
-}
-
-/// Content hash of one widget folder. Widgets have no `party.yaml` -- any
-/// file (typically `data.json`) makes the folder ready; an empty or missing
-/// folder (mid-write, or deleted) is not.
-pub(crate) fn agent_identity_hash(folder: &Path, kind: IdentityDocumentKind) -> TargetHash {
-    match Ok::<Option<PathBuf>, std::io::Error>(resolve_identity_document_path(folder, kind)) {
-        Ok(Some(resolved)) => match fs::read(&resolved) {
-            Ok(bytes) => {
-                let mut hash = DefaultHasher::new();
-                true.hash(&mut hash);
-                resolved.file_name().hash(&mut hash);
-                bytes.hash(&mut hash);
-                TargetHash::Ready(hash.finish())
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let mut hash = DefaultHasher::new();
-                false.hash(&mut hash);
-                TargetHash::Ready(hash.finish())
-            }
-            Err(_) => TargetHash::NotReady,
-        },
-        Ok(None) => {
-            let mut hash = DefaultHasher::new();
-            false.hash(&mut hash);
-            TargetHash::Ready(hash.finish())
-        }
-        Err(_) => TargetHash::NotReady,
-    }
-}
-
-pub(crate) fn widget_hash(folder: &Path) -> TargetHash {
-    let mut files = Vec::new();
-    collect_files(folder, &mut files);
-    if files.is_empty() {
-        return TargetHash::NotReady;
-    }
-    TargetHash::Ready(hash_files(folder, &files))
-}
-
-pub(crate) fn target_hash(data_root: &Path, target: &SyncTarget) -> TargetHash {
-    match target {
-        SyncTarget::Party(id) => party_hash(&data_root.join("parties").join(id)),
-        SyncTarget::Loadout(relative) => {
-            let path = data_root.join(relative);
-            match fs::read(&path) {
-                Ok(bytes) => {
-                    let mut hash = DefaultHasher::new();
-                    bytes.hash(&mut hash);
-                    TargetHash::Ready(hash.finish())
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => TargetHash::Missing,
-                Err(_) => TargetHash::NotReady,
-            }
-        }
-        SyncTarget::AgentIdentity { agent_id, kind } => {
-            agent_identity_hash(&data_root.join("agents").join(agent_id), *kind)
-        }
-        SyncTarget::Agents => {
-            let dir = data_root.join("agents");
-            let mut files = Vec::new();
-            if let Ok(entries) = fs::read_dir(&dir) {
-                for folder in entries.filter_map(|entry| entry.ok().map(|entry| entry.path())) {
-                    files.extend(relative_avatar(&folder));
-                    for name in ["agent.yaml", "agent.yml"] {
-                        files.push(folder.join(name));
-                    }
-                    for (subdir, extension) in
-                        [("habits", "json"), ("jobs", "json"), ("loadouts", "md")]
-                    {
-                        if let Ok(entries) = fs::read_dir(folder.join(subdir)) {
-                            files.extend(
-                                entries
-                                    .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-                                    .filter(|path| {
-                                        path.extension().is_some_and(|ext| ext == extension)
-                                    }),
-                            );
-                        }
-                    }
-                }
-                files.retain(|path| path.is_file());
-                files.sort();
-            }
-            TargetHash::Ready(hash_files(&dir, &files))
-        }
-        SyncTarget::Widget(id) => widget_hash(&data_root.join("widgets").join(id)),
-        SyncTarget::Skillsets => {
-            let dir = data_root.join("skillsets");
-            let mut files = Vec::new();
-            if let Ok(entries) = fs::read_dir(&dir) {
-                files.extend(
-                    entries
-                        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-                        .filter(|path| {
-                            path.is_file()
-                                && !path
-                                    .file_name()
-                                    .and_then(|n| n.to_str())
-                                    .is_some_and(|n| n.starts_with('.'))
-                                && path
-                                    .extension()
-                                    .and_then(|ext| ext.to_str())
-                                    .is_some_and(|ext| matches!(ext, "yaml" | "yml"))
-                        }),
-                );
-                files.sort();
-            }
-            TargetHash::Ready(hash_files(&dir, &files))
-        }
-        SyncTarget::Page(slug) => {
-            match crate::pages::folder::fingerprint(&data_root.join("pages").join(slug)) {
-                crate::pages::folder::Fingerprint::Ready(hash) => TargetHash::Ready(hash),
-                crate::pages::folder::Fingerprint::Incomplete => TargetHash::NotReady,
-                crate::pages::folder::Fingerprint::Missing => TargetHash::Missing,
-            }
-        }
-    }
-}
-
-pub(crate) fn hash_files(base: &Path, files: &[PathBuf]) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    for path in files {
-        path.strip_prefix(base).unwrap_or(path).hash(&mut hasher);
-        fs::read(path).unwrap_or_default().hash(&mut hasher);
-    }
-    hasher.finish()
-}
-
-/// Every file under `dir`, recursively, in stable sorted order.
-pub(crate) fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let mut paths: Vec<PathBuf> = entries
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .collect();
-    paths.sort();
-    for path in paths {
-        if path.is_dir() {
-            collect_files(&path, out);
-        } else {
-            out.push(path);
-        }
-    }
-}
+mod fingerprint;
+use fingerprint::*;
 
 // MARK: synced-hash registry
 

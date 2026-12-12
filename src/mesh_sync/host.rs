@@ -249,6 +249,8 @@ pub trait MeshGraphApplier<P: MeshPoolHost>: Clone + Send + Sync + 'static {
     ) -> Result<bool, SqliteError>;
 
     fn after_party_files_pass(&self, _db: &P::Db, _data_root: &Path) {}
+    fn after_party_files_materialize(&self, _db: &P::Db, _data_root: &Path) {}
+    fn on_agent_avatar_blob_hydrated(&self, _agent_id: &str) {}
     fn on_avatar_blobs_hydrated(&self) {}
     fn on_conversation_blob_hydrated(&self, _conversation_id: &str) {}
     fn kick_party_wake(&self, _data_root: &Path, _pool: &Arc<P>, _mesh: &Arc<MeshContext>) {}
