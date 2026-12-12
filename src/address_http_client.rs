@@ -27,6 +27,7 @@ fn pct_encode(input: &str) -> String {
 
 fn http() -> Result<reqwest::Client, ClientError> {
     reqwest::Client::builder()
+        .use_rustls_tls()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(60))
         .build()
@@ -181,6 +182,7 @@ pub async fn ask_signed(
         ask_id,
         verifier,
         state,
+        scope: final_scope,
     })
 }
 

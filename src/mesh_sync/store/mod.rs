@@ -15,6 +15,7 @@ mod projection_wakes;
 mod replay;
 mod replay_jobs;
 mod row;
+pub mod sharing;
 
 use std::time::Duration;
 
@@ -37,6 +38,12 @@ pub use row::{DEVICE_LOCAL_TABLES, thread_conversation_id, write_row_for_test};
 /// application caches, UI event buses, and party runtime lifecycle.
 pub trait RowSyncHost {
     type CloseGuard;
+
+    fn admit_sharing_decision(
+        &self,
+        op: &crate::SignedOp,
+        row: &ProxyDbOp,
+    ) -> Result<(), SqliteError>;
 
     fn sqlite_conn(&self) -> &rusqlite::Connection;
 

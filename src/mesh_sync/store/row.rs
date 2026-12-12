@@ -7,6 +7,7 @@ use rusqlite::{OptionalExtension, params};
 use super::{Mutation, NodeRowStore, ProxyDbOp, RowSyncHost, Scalar, SqliteError, store_id};
 
 pub const DEVICE_LOCAL_TABLES: &[&str] = &[
+    "lifemap_receive_cursors",
     "worksites",
     "worksite_pool",
     "startable_roots",
@@ -52,6 +53,11 @@ impl<H: RowSyncHost> Store for NodeRowStore<H> {
     }
 
     fn apply(&mut self, ctx: OpContext<'_>, op: ProxyDbOp) -> Result<(), SqliteError> {
+        if super::sharing::protected(&op.table) {
+            return Err(SqliteError::InvalidArgument(
+                "Sharing decisions require the signed envelope".into(),
+            ));
+        }
         let prepared_close =
             super::close_gate::prepare_direct_apply_close(&self.db, &op, ctx.order_key)?;
         let fk = FkSuspendGuard::for_mutation(self.db.sqlite_conn(), &op.mutation)?;
