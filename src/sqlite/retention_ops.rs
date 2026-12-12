@@ -340,6 +340,15 @@ pub(crate) fn delete_ops_ids(
     if !protect_head {
         trim_upsert_head_payloads(conn, &placeholders, ids)?;
     }
+    #[cfg(feature = "node-host")]
+    if oplog_table_exists(conn, "conversation_checkpoints")? {
+        let mut query = conn.prepare(&format!("SELECT DISTINCT row_pk FROM oplog_db.oplog WHERE op_id IN ({placeholders}) AND store_id='proxydb' AND table_name='conversations' AND applied=1"))?;
+        for id in query.query_map(params_from_iter(ids), |row| row.get::<_, String>(0))? {
+            let id = id?;
+            crate::mesh_sync::conversation_image::seed(conn, &id)?;
+            conn.prepare_cached("INSERT OR REPLACE INTO oplog_db.conversation_checkpoints SELECT row_id,registers FROM oplog_db.conversation_images WHERE row_id=?")?.execute([id])?;
+        }
+    }
     if oplog_table_exists(conn, "oplog_arrivals")? {
         conn.execute(
             &format!(

@@ -213,6 +213,10 @@ pub fn ensure_oplog_db_schema(conn: &Connection) -> Result<(), SqliteError> {
             row_id TEXT PRIMARY KEY, registers BLOB NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS {s}.conversation_checkpoints (
+            row_id TEXT PRIMARY KEY, registers BLOB NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS {s}.sync_cursors (
             peer_device_id BLOB PRIMARY KEY,
             cursor         BLOB NOT NULL

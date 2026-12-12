@@ -168,10 +168,39 @@ fn initial_images(
     conn: &Connection,
     id: &str,
     head: Option<(OrderKey, Vec<u8>)>,
+    exclude: &crate::OpId,
 ) -> Result<Images, SqliteError> {
-    let mut state = Images::default();
-    if let Some(columns) = rows::read_row_image(conn, "conversations", "id", id)? {
+    let checkpoint = conn
+        .prepare_cached("SELECT registers FROM oplog_db.conversation_checkpoints WHERE row_id=?")?
+        .query_row([id], |row| row.get::<_, Vec<u8>>(0))
+        .optional()?;
+    let mut state: Images = checkpoint
+        .as_deref()
+        .map(postcard::from_bytes)
+        .transpose()
+        .map_err(codec)?
+        .unwrap_or_default();
+    if checkpoint.is_none()
+        && let Some(columns) = rows::read_row_image(conn, "conversations", "id", id)?
+    {
         state.include(OrderKey::MIN, &Mutation::Upsert { columns });
+    }
+    let mut history = conn.prepare_cached("SELECT envelope, origin FROM oplog_db.oplog WHERE store_id='proxydb' AND table_name='conversations' AND row_pk=? AND applied=1 AND op_id!=?")?;
+    let mut entries = history.query(params![id, exclude.as_bytes().as_slice()])?;
+    while let Some(entry) = entries.next()? {
+        let signed = crate::SignedOp::from_bytes(&entry.get::<_, Vec<u8>>(0)?)?;
+        let decoded = ProxyDbOp::decode(&signed.body.payload)?;
+        let resolved = if entry.get::<_, i64>(1)? == super::ORIGIN_REMOTE
+            && matches!(decoded.mutation, Mutation::Upsert { .. })
+        {
+            crate::sqlite::external_row_ids::canonicalize_remote_op(conn, &decoded)?
+        } else {
+            None
+        };
+        state.include(
+            signed.order_key(),
+            &resolved.as_ref().unwrap_or(&decoded).mutation,
+        );
     }
     if let Some((stamp, payload)) = head {
         state.include(stamp, &ProxyDbOp::decode(&payload)?.mutation);
@@ -179,7 +208,7 @@ fn initial_images(
     Ok(state)
 }
 
-pub(super) fn seed(conn: &Connection, id: &str) -> Result<(), SqliteError> {
+pub(crate) fn seed(conn: &Connection, id: &str) -> Result<(), SqliteError> {
     let old = conn
         .prepare_cached(
             "SELECT hlc,device_id,op_id,payload FROM oplog_db.oplog_heads
@@ -191,7 +220,11 @@ pub(super) fn seed(conn: &Connection, id: &str) -> Result<(), SqliteError> {
         })
         .optional()?;
     if old.is_some() {
-        save(conn, id, &initial_images(conn, id, old)?)?;
+        save(
+            conn,
+            id,
+            &initial_images(conn, id, old, &super::EXCLUDE_NONE)?,
+        )?;
     }
     Ok(())
 }
@@ -221,6 +254,7 @@ fn current(conn: &Connection, op: &ProxyDbOp, order: OrderKey) -> Result<Images,
             conn,
             id,
             oplog::newest_op_in_store(conn, STORE_ID, "conversations", id, &order.op_id)?,
+            &order.op_id,
         ),
     }
 }
@@ -242,7 +276,7 @@ pub(super) fn prepare(
         .ok_or_else(|| SqliteError::Other("Empty conversation projection".into()))?;
     Ok(Prepared {
         state,
-        mutation: image,
+        mutation: complete_image(conn, &op.row_pk(), image)?,
     })
 }
 
@@ -328,7 +362,59 @@ pub(super) fn projected_mutation(
     conn: &Connection,
     id: &str,
 ) -> Result<Option<Mutation>, SqliteError> {
-    Ok(load(conn, id)?.and_then(|state| state.materialized()))
+    let state = match load(conn, id)? {
+        Some(state) => state,
+        None => {
+            let head = oplog::newest_op_in_store(
+                conn,
+                STORE_ID,
+                "conversations",
+                id,
+                &super::EXCLUDE_NONE,
+            )?;
+            if head.is_none() {
+                return Ok(None);
+            }
+            initial_images(conn, id, head, &super::EXCLUDE_NONE)?
+        }
+    };
+    state
+        .materialized()
+        .map(|image| complete_image(conn, id, image))
+        .transpose()
+}
+
+fn complete_image(
+    conn: &Connection,
+    id: &str,
+    mut image: Mutation,
+) -> Result<Mutation, SqliteError> {
+    use rows::ScalarSqlExt;
+    if let Mutation::Upsert { columns } = &mut image {
+        let mut schema = conn.prepare_cached("PRAGMA main.table_info(conversations)")?;
+        let mut fields = schema.query([])?;
+        while let Some(field) = fields.next()? {
+            let name: String = field.get(1)?;
+            if columns.iter().any(|column| column.name == name) {
+                continue;
+            }
+            if name == "id" {
+                columns.push(Column {
+                    name,
+                    value: Scalar::Text(id.into()),
+                });
+                continue;
+            }
+            let value = match field.get::<_, Option<String>>(4)? {
+                Some(default) => conn.query_row(&format!("SELECT {default}"), [], |row| {
+                    Ok(Scalar::from_sql(row.get_ref(0)?))
+                })?,
+                None => Scalar::Null,
+            };
+            columns.push(Column { name, value });
+        }
+    }
+    Ok(image)
 }
 
 pub(super) fn projected_head(

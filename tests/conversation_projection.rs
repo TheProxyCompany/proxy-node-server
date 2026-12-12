@@ -211,6 +211,9 @@ fn signed_party_edits_survive_reordering_partial_images_and_stubs() {
     }
 }
 
+#[path = "conversation_projection/rebuild.rs"]
+mod rebuild;
+
 #[test]
 fn a_tombstone_separates_party_and_direct_lifetimes() {
     let identity = DeviceIdentity::generate();
