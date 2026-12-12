@@ -57,25 +57,27 @@ pub fn parse_sse_event(
             Err(err) => return vec![Err(err)],
         },
         "response.failed" => {
+            let error = crate::inference::stream_observer::extract_error_object_detail(&json).map(
+                |(error_type, message)| StreamErrorDetail {
+                    error_type,
+                    message,
+                },
+            );
             match parse_response_snapshot(&json) {
                 Ok(response) => {
                     capture_usage_extras(metadata, &json);
                     events.push(Ok(ResponseEvent::ResponseFailed(ResponseFailedEvent {
                         sequence_number: next_sequence(sequence_number),
                         response,
+                        error: error.clone(),
                     })));
                 }
                 Err(err) => return vec![Err(err)],
             }
-            if let Some((error_type, message)) =
-                crate::inference::stream_observer::extract_error_object_detail(&json)
-            {
+            if let Some(error) = error {
                 events.push(Ok(ResponseEvent::Error(StreamErrorEvent {
                     sequence_number: next_sequence(sequence_number),
-                    error: StreamErrorDetail {
-                        error_type,
-                        message,
-                    },
+                    error,
                 })));
             }
         }

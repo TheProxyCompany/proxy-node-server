@@ -13,7 +13,9 @@ use tokio::sync::mpsc;
 
 pub use crate::inference::responses_wire::TurnUsageExtras;
 pub use crate::inference::stream_observer::StreamCompletionOutcome;
-use crate::inference::stream_observer::{StreamCompletionTracker, extract_wire_error_detail};
+use crate::inference::stream_observer::{
+    MISSING_TERMINAL, StreamCompletionTracker, failure_detail,
+};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct InferenceStreamTurnMetadata {
@@ -231,8 +233,8 @@ impl InferenceStream {
                         buffered.push_back(frame);
                     }
                     Some(ResponseEvent::ResponseFailed(e)) => {
-                        failed_detail = Some(
-                            extract_wire_error_detail(frame.wire.as_ref()).unwrap_or_else(|| {
+                        failed_detail =
+                            Some(failure_detail(e, frame.wire.as_ref()).unwrap_or_else(|| {
                                 (
                                     "response_failed".to_string(),
                                     format!(
@@ -240,8 +242,7 @@ impl InferenceStream {
                                         e.response.id
                                     ),
                                 )
-                            }),
-                        );
+                            }));
                     }
                     Some(ResponseEvent::Error(err)) => {
                         return Err(InferenceError::from_stream_error(
@@ -316,8 +317,8 @@ impl InferenceStream {
             let Some(event) = frame.event else {
                 continue;
             };
-            if matches!(event, ResponseEvent::ResponseFailed(_)) {
-                failed_wire_error = extract_wire_error_detail(frame.wire.as_ref());
+            if let ResponseEvent::ResponseFailed(failed) = &event {
+                failed_wire_error = failure_detail(failed, frame.wire.as_ref());
             }
             if matches!(
                 event,
@@ -362,9 +363,7 @@ impl InferenceStream {
                     err.error.message,
                 ));
             }
-            return Err(InferenceError::StreamParse(
-                "Stream ended without terminal response snapshot".to_string(),
-            ));
+            return Err(InferenceError::StreamParse(MISSING_TERMINAL.into()));
         };
 
         let error = if matches!(terminal_status, Some(OutputStatus::Failed)) {

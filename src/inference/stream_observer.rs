@@ -3,17 +3,16 @@
 
 use crate::inference::InferenceError;
 use crate::inference::error::specific_error_code;
-use crate::inference::responses_wire::ResponseEvent;
+use crate::inference::responses_wire::{ResponseEvent, ResponseFailedEvent};
 use crate::inference::stream::ResponseFrame;
 use serde_json::Value;
 
 /// Terminal outcome observed at the consumer boundary of an `InferenceStream`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StreamCompletionOutcome {
-    /// Consumer observed a clean terminal frame (`ResponseCompleted`, `Done`,
-    /// or clean EOF without error).
+    /// Consumer read the completed response snapshot.
     Completed,
-    /// Consumer observed an error frame or stream error.
+    /// Response failed, was incomplete, or ended without a terminal snapshot.
     Failed(String),
     /// Stream was dropped before the consumer read any terminal frame.
     Disconnected,
@@ -26,7 +25,6 @@ pub(crate) type CompletionObserver = Box<dyn FnOnce(StreamCompletionOutcome) + S
 #[derive(Default)]
 pub(crate) struct StreamCompletionTracker {
     observer: Option<CompletionObserver>,
-    pending_failure: Option<String>,
 }
 
 impl StreamCompletionTracker {
@@ -38,13 +36,20 @@ impl StreamCompletionTracker {
         if self.observer.is_none() {
             return;
         }
-        match item {
+        let outcome = match item {
             Some(Ok(frame)) => match frame.event.as_ref() {
-                Some(ResponseEvent::ResponseCompleted(_)) => {
-                    self.settle(StreamCompletionOutcome::Completed);
+                Some(ResponseEvent::ResponseCompleted(_)) => StreamCompletionOutcome::Completed,
+                Some(ResponseEvent::ResponseIncomplete(incomplete)) => {
+                    let detail = incomplete
+                        .response
+                        .incomplete_details
+                        .as_ref()
+                        .map(|details| format!("incomplete: {}", details.reason))
+                        .unwrap_or_else(|| "incomplete".to_string());
+                    StreamCompletionOutcome::Failed(detail)
                 }
                 Some(ResponseEvent::ResponseFailed(failed)) => {
-                    let detail = extract_wire_error_detail(frame.wire.as_ref())
+                    let detail = failure_detail(failed, frame.wire.as_ref())
                         .map(|(code, msg)| {
                             if msg.is_empty() {
                                 code
@@ -55,7 +60,7 @@ impl StreamCompletionTracker {
                         .unwrap_or_else(|| {
                             format!("Upstream response {} failed", failed.response.id)
                         });
-                    self.pending_failure = Some(detail);
+                    StreamCompletionOutcome::Failed(detail)
                 }
                 Some(ResponseEvent::Error(err)) => {
                     let detail = if err.error.message.trim().is_empty() {
@@ -63,38 +68,21 @@ impl StreamCompletionTracker {
                     } else {
                         format!("{}: {}", err.error.error_type, err.error.message)
                     };
-                    self.pending_failure = None;
-                    self.settle(StreamCompletionOutcome::Failed(detail));
+                    StreamCompletionOutcome::Failed(detail)
                 }
                 Some(ResponseEvent::Done) => {
-                    if let Some(reason) = self.pending_failure.take() {
-                        self.settle(StreamCompletionOutcome::Failed(reason));
-                    } else {
-                        self.settle(StreamCompletionOutcome::Completed);
-                    }
+                    StreamCompletionOutcome::Failed(MISSING_TERMINAL.into())
                 }
-                _ => {}
+                _ => return,
             },
-            Some(Err(err)) => {
-                self.pending_failure = None;
-                self.settle(StreamCompletionOutcome::Failed(err.to_string()));
-            }
-            None => {
-                if let Some(reason) = self.pending_failure.take() {
-                    self.settle(StreamCompletionOutcome::Failed(reason));
-                } else {
-                    self.settle(StreamCompletionOutcome::Completed);
-                }
-            }
-        }
+            Some(Err(err)) => StreamCompletionOutcome::Failed(err.to_string()),
+            None => StreamCompletionOutcome::Failed(MISSING_TERMINAL.into()),
+        };
+        self.settle(outcome);
     }
 
     pub(crate) fn settle_on_drop(&mut self) {
-        if let Some(reason) = self.pending_failure.take() {
-            self.settle(StreamCompletionOutcome::Failed(reason));
-        } else {
-            self.settle(StreamCompletionOutcome::Disconnected);
-        }
+        self.settle(StreamCompletionOutcome::Disconnected);
     }
 
     fn settle(&mut self, outcome: StreamCompletionOutcome) {
@@ -104,11 +92,15 @@ impl StreamCompletionTracker {
     }
 }
 
-/// Extract a structured `(code_or_type, message)` pair from a raw SSE frame's
-/// JSON payload, checking both nested `/response/error` and top-level `/error`.
-pub(crate) fn extract_wire_error_detail(
+pub(crate) const MISSING_TERMINAL: &str = "Stream ended without terminal response snapshot";
+
+pub(crate) fn failure_detail(
+    failed: &ResponseFailedEvent,
     wire: Option<&(String, String)>,
 ) -> Option<(String, String)> {
+    if let Some(error) = &failed.error {
+        return Some((error.error_type.clone(), error.message.clone()));
+    }
     let (_, raw) = wire?;
     let json: Value = serde_json::from_str(raw).ok()?;
     extract_error_object_detail(&json)
