@@ -123,6 +123,8 @@ pub async fn list_models(
 ) -> Result<Vec<String>, InferenceError> {
     let api_key = credentials
         .get(credential_provider)
+        .map(|key| key.trim().to_string())
+        .filter(|key| !key.is_empty())
         .ok_or_else(|| InferenceError::NoCredentials(credential_provider.to_string()))?;
 
     list_models_at(http, API_BASE, &api_key, credential_provider).await
