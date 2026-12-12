@@ -332,7 +332,7 @@ where
     }
     forward_codex_responses_with_reader(
         upstream_url,
-        || read_local_codex_oauth_token(codex_home),
+        || auth::read_owned_token(codex_home),
         coordinator,
         inbound_headers,
         raw_body,
@@ -363,7 +363,7 @@ where
     }
     forward_codex_responses_with_reader(
         upstream_url,
-        read_synthetic_token,
+        || std::future::ready(Ok(read_synthetic_token())),
         coordinator,
         inbound_headers,
         raw_body,
@@ -372,7 +372,7 @@ where
     .await
 }
 
-async fn forward_codex_responses_with_reader<R, F>(
+async fn forward_codex_responses_with_reader<R, T, F>(
     upstream_url: &str,
     read_token: R,
     coordinator: &CodexRefreshCoordinator,
@@ -381,10 +381,12 @@ async fn forward_codex_responses_with_reader<R, F>(
     refresh_fn: F,
 ) -> Result<CodexRawStream, String>
 where
-    R: Fn() -> Option<CodexOAuthToken>,
+    R: Fn() -> T,
+    T: Future<Output = Result<Option<CodexOAuthToken>, String>>,
     F: Fn() -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>,
 {
     let mut token = read_token()
+        .await?
         .ok_or_else(|| "No local Codex OAuth login available on this device".to_string())?;
     if token.is_expired_with_skew(TOKEN_REFRESH_SKEW_SECS) {
         token = coordinator

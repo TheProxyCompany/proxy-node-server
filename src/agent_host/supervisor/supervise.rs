@@ -14,8 +14,8 @@ pub(super) async fn supervise(
     finished: oneshot::Sender<()>,
 ) {
     let mut failures = 0u32;
+    let mut spawned_group = child.id();
     loop {
-        let spawned_group = child.id();
         *agent.stdin.lock().await = child.stdin.take();
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
@@ -76,19 +76,21 @@ pub(super) async fn supervise(
             }
         };
         if *stop.borrow() == Some(ShutdownMode::CancelInstance) {
-            kill_process_group_id(spawned_group).await;
+            kill_process_group_id(spawned_group.take()).await;
         }
-        if tokio::time::timeout(Duration::from_secs(2), async {
-            let _ = tokio::join!(&mut output, &mut errors);
-        })
-        .await
-        .is_err()
-        {
+        let drained = tokio::select! {
+            biased;
+            _ = async { tokio::join!(&mut output, &mut errors) } => true,
+            Ok(_) = stop.wait_for(|mode| *mode == Some(ShutdownMode::CancelInstance)), if spawned_group.is_some() => false,
+            _ = tokio::time::sleep(Duration::from_secs(2)) => false,
+        };
+        if !drained {
             output.abort();
             errors.abort();
         }
-        if stop
-            .borrow()
+        *agent.stdin.lock().await = None;
+        let stopping = *stop.borrow();
+        if stopping
             .is_some_and(|mode| !mode.confirmed(agent.shutdown_confirmed.load(Ordering::SeqCst)))
         {
             let _ = publish(
@@ -96,19 +98,19 @@ pub(super) async fn supervise(
                 json!({"type":"host_error","error":"runtime stopped without confirming shell cleanup; work outcome is unknown"}),
             );
         }
-        *agent.stdin.lock().await = None;
         agent.pid.store(0, Ordering::SeqCst);
         let _ = publish(
             &agent,
-            json!({"type":"host_process_exit","code":status.as_ref().ok().and_then(|s|s.code()),"stopping":stop.borrow().is_some()}),
+            json!({"type":"host_process_exit","code":status.as_ref().ok().and_then(|s|s.code()),"stopping":stopping.is_some()}),
         );
-        if stop.borrow().is_some()
+        if stopping.is_some()
             || status.as_ref().is_ok_and(|s| s.success())
             || agent.log.lock().unwrap().stop_reason.as_deref() == Some("completed")
         {
             break;
         }
         failures += 1;
+        kill_process_group_id(spawned_group.take()).await;
         if failures >= 5 {
             let _ = publish(
                 &agent,
@@ -129,6 +131,7 @@ pub(super) async fn supervise(
                     break;
                 }
                 agent.mark_starting(child.id().unwrap_or(0));
+                spawned_group = child.id();
             }
             Err(_) => {
                 let _ = publish(
@@ -142,11 +145,21 @@ pub(super) async fn supervise(
     if agent.generation.load(Ordering::SeqCst) == generation {
         agent.pid.store(0, Ordering::SeqCst);
     }
-    let _ = finished.send(());
-    let mut process = agent.process.lock().await;
-    if agent.generation.load(Ordering::SeqCst) == generation {
-        process.stop = None;
+    tokio::select! {
+        _ = stop.wait_for(Option::is_some) => {},
+        mut process = agent.process.lock() => {
+            if agent.generation.load(Ordering::SeqCst) == generation {
+                process.stop = None;
+            }
+        }
     }
+    let final_mode = *stop.borrow();
+    if final_mode == Some(ShutdownMode::CancelInstance)
+        || (final_mode.is_none() && agent.creator.is_some())
+    {
+        kill_process_group_id(spawned_group).await;
+    }
+    let _ = finished.send(());
 }
 
 impl super::AgentHost {

@@ -370,6 +370,15 @@ pub struct CodexRefreshCoordinator {
     lock: AsyncMutex<()>,
 }
 
+pub(super) async fn read_owned_token(
+    home: Option<&Path>,
+) -> Result<Option<CodexOAuthToken>, String> {
+    let home = home.map(Path::to_owned);
+    tokio::task::spawn_blocking(move || read_local_codex_oauth_token(home.as_deref()))
+        .await
+        .map_err(|error| format!("Codex credential reader failed: {error}"))
+}
+
 impl CodexRefreshCoordinator {
     pub fn new() -> Self {
         Self::default()
@@ -385,25 +394,26 @@ impl CodexRefreshCoordinator {
         F: FnOnce() -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>,
     {
         self.refresh_once_with_reader(
-            || read_local_codex_oauth_token(codex_home),
+            || read_owned_token(codex_home),
             failed_access_token,
             refresh_fn,
         )
         .await
     }
 
-    pub async fn refresh_once_with_reader<R, F>(
+    pub(super) async fn refresh_once_with_reader<R, T, F>(
         &self,
         read_token: R,
         failed_access_token: Option<&str>,
         refresh_fn: F,
     ) -> Result<CodexOAuthToken, String>
     where
-        R: Fn() -> Option<CodexOAuthToken>,
+        R: Fn() -> T,
+        T: Future<Output = Result<Option<CodexOAuthToken>, String>>,
         F: FnOnce() -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>,
     {
         let _guard = self.lock.lock().await;
-        if let Some(current) = read_token() {
+        if let Some(current) = read_token().await? {
             let rotated =
                 failed_access_token.is_some_and(|f| !f.is_empty() && current.access_token != f);
             if (rotated || failed_access_token.is_none())
@@ -415,6 +425,8 @@ impl CodexRefreshCoordinator {
         refresh_fn().await?;
         #[cfg(target_os = "macos")]
         presence::invalidate();
-        read_token().ok_or_else(|| "Codex OAuth credentials unavailable after refresh".to_string())
+        read_token()
+            .await?
+            .ok_or_else(|| "Codex OAuth credentials unavailable after refresh".to_string())
     }
 }
