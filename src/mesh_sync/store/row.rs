@@ -230,13 +230,7 @@ pub(super) fn write_row_if_newer(
     } else {
         op
     };
-    let applied = crate::sqlite::rows::write_row_if_newer(
-        conn,
-        crate::mesh_sync::op::STORE_ID,
-        effective_op,
-        order_key,
-        DEVICE_LOCAL_TABLES,
-    )?;
+    let applied = host.write_sanitized_row_if_newer_in_txn(conn, effective_op, order_key)?;
     if applied
         && op.table == "party_files"
         && let Some((party_id, path)) = op.row_pk().split_once('\u{1f}')

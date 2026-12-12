@@ -62,6 +62,21 @@ pub trait RowSyncHost {
 
     fn is_replicated_app_config_key(&self, key: &str) -> bool;
 
+    fn write_sanitized_row_if_newer_in_txn(
+        &self,
+        conn: &rusqlite::Connection,
+        op: &ProxyDbOp,
+        order_key: crate::OrderKey,
+    ) -> Result<bool, SqliteError> {
+        crate::sqlite::rows::write_row_if_newer(
+            conn,
+            super::op::STORE_ID,
+            op,
+            order_key,
+            DEVICE_LOCAL_TABLES,
+        )
+    }
+
     fn on_party_file_written_in_txn(
         &self,
         conn: &rusqlite::Connection,
