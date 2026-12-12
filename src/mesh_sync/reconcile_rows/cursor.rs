@@ -10,7 +10,7 @@ use crate::sqlite::rows::{ROW_RECONCILE_REPAIR_VERSION, RowReconcileCursor};
 const RESTORE_GATE_TIMEOUT: chrono::Duration = chrono::Duration::minutes(10);
 
 /// A pairing awaiting feed confirmation: wait for its drain, but grant no authority.
-pub const TRUST_SUSPENDED: i64 = 2;
+pub use crate::sqlite::TRUST_SUSPENDED;
 
 /// Whether this device has completed the current row-store repair. A restore
 /// marker always wins over the completion marker; old snapshots can contain a
