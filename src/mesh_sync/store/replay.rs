@@ -8,9 +8,7 @@ use super::classify::{delete_pending_op, queue_pending_op};
 use super::projection::{
     byte_bounded_id_page, enqueue_pending_wakes, maintenance_deadline_for_page,
 };
-use super::row::{
-    FkSuspendGuard, stats_refresh_conversation_id, thread_conversation_id, write_row_if_newer,
-};
+use super::row::{FkSuspendGuard, thread_conversation_id, write_row_if_newer};
 use super::{
     ByteBoundedIdPage, Mutation, NodeRowStore, ORIGIN_REMOTE, PendingWakeBatch, ProxyDbOp,
     REPLAY_CLAIM_TTL, REPLAY_COMPLETION_CLAIM_TTL, REPLAY_MAX_COMMIT_RESERVE,
@@ -202,10 +200,19 @@ impl<H: RowSyncHost> NodeRowStore<H> {
                 None
             };
             let fk = if kind == Some(ReplayMutationKind::Upsert) {
-                Some(FkSuspendGuard::for_mutation(
+                FkSuspendGuard::for_mutation(
                     self.db.sqlite_conn(),
                     &Mutation::Upsert { columns: vec![] },
-                )?)
+                )?
+            } else if starts_with_close {
+                let (_, Ok((signed, row))) = &run[0] else {
+                    unreachable!("starts_with_close checked Ok");
+                };
+                crate::mesh_sync::conversation_image::fk_guard(
+                    self.db.sqlite_conn(),
+                    row,
+                    signed.order_key(),
+                )?
             } else {
                 None
             };

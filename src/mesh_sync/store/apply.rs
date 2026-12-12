@@ -50,17 +50,11 @@ impl<H: RowSyncHost> NodeRowStore<H> {
                 let canonical = external_row_ids::canonicalize_remote_op(conn, &decoded)?
                     .map(|item| crate::mesh_sync::natural_keys::resolve(conn, item))
                     .transpose()?;
-                let (target_table, target_pk) = canonical
-                    .as_ref()
-                    .map(|item| (item.table.as_str(), item.row_pk()))
-                    .unwrap_or_else(|| (decoded.table.as_str(), row_pk.clone()));
                 if !pending_op_exists(conn, &op.id)?
                     && !oplog::contains(conn, &op.id)?
-                    && oplog::is_covered_by_pruned_head(
+                    && crate::mesh_sync::conversation_image::covered(
                         conn,
-                        crate::mesh_sync::op::STORE_ID,
-                        target_table,
-                        &target_pk,
+                        canonical.as_ref().unwrap_or(&decoded),
                         op.order_key(),
                     )?
                 {
@@ -111,7 +105,11 @@ impl<H: RowSyncHost> NodeRowStore<H> {
             super::close_gate::RemoteCloseDecision::Proceed(prepared) => prepared,
             super::close_gate::RemoteCloseDecision::StagedPending(inserted) => return Ok(inserted),
         };
-        let fk = FkSuspendGuard::for_mutation(self.db.sqlite_conn(), &signed_decoded.mutation)?;
+        let fk = crate::mesh_sync::conversation_image::fk_guard(
+            self.db.sqlite_conn(),
+            &signed_decoded,
+            order_key,
+        )?;
         let apply = || {
             let result = apply_remote_op_in_txn(&self.db, op, &signed_decoded, order_key, false)?;
             if let Some(materialized) = result.2.as_ref() {

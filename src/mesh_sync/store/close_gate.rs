@@ -7,6 +7,7 @@
 //! transaction while holding `PreparedClose` (`ClosingConversationGuard`).
 //! Stale ops never stop a reopened session; unconfirmed exits stay pending.
 
+use crate::mesh_sync::conversation_image::would_close;
 #[allow(unused_imports)]
 use crate::mesh_sync::op::ProxyDbOpExt as _;
 use crate::{OrderKey, SignedOp};
@@ -40,21 +41,6 @@ pub(super) fn is_potential_conversation_close(op: &ProxyDbOp) -> bool {
     }
 }
 
-fn is_newer_than_applied(
-    conn: &rusqlite::Connection,
-    materialized: &ProxyDbOp,
-    order_key: OrderKey,
-) -> Result<bool, SqliteError> {
-    let newest = oplog::newest_applied_in_store(
-        conn,
-        crate::mesh_sync::op::STORE_ID,
-        &materialized.table,
-        &materialized.row_pk(),
-        &order_key.op_id,
-    )?;
-    Ok(!newest.is_some_and(|current| order_key <= current))
-}
-
 pub(super) fn prepare_direct_apply_close<H: RowSyncHost>(
     db: &H,
     op: &ProxyDbOp,
@@ -68,7 +54,7 @@ pub(super) fn prepare_direct_apply_close<H: RowSyncHost>(
         let resolved = super::row::resolve_row(conn, op.clone())?;
         if !is_potential_conversation_close(&resolved)
             || super::row::incoming_cdn_suppressed(conn, &resolved)?
-            || !is_newer_than_applied(conn, &resolved, order_key)?
+            || !would_close(conn, &resolved, order_key)?
         {
             return Ok(None);
         }
@@ -111,17 +97,11 @@ pub(super) fn prepare_remote_apply_close<H: RowSyncHost>(
         }
         if !pending_op_exists(conn, &op.id)?
             && !oplog::contains(conn, &op.id)?
-            && oplog::is_covered_by_pruned_head(
-                conn,
-                crate::mesh_sync::op::STORE_ID,
-                &materialized.table,
-                &materialized.row_pk(),
-                order_key,
-            )?
+            && crate::mesh_sync::conversation_image::covered(conn, &materialized, order_key)?
         {
             return Ok(RemoteCloseDecision::Proceed(None));
         }
-        if !is_newer_than_applied(conn, &materialized, order_key)? {
+        if !would_close(conn, &materialized, order_key)? {
             return Ok(RemoteCloseDecision::Proceed(None));
         }
         materialized.row_pk()
@@ -143,7 +123,7 @@ pub(super) fn prepare_remote_apply_close<H: RowSyncHost>(
                         external_row_ids::canonicalize_remote_op(conn, signed_decoded)?
                     {
                         let materialized = super::row::resolve_row(conn, canonical)?;
-                        if !is_newer_than_applied(conn, &materialized, order_key)? {
+                        if !would_close(conn, &materialized, order_key)? {
                             return Ok(RemoteCloseDecision::Proceed(None));
                         }
                     }
@@ -200,7 +180,7 @@ pub(super) fn prepare_replay_close<H: RowSyncHost>(
         let materialized = super::row::resolve_row(conn, canonical)?;
         if !is_potential_conversation_close(&materialized)
             || super::row::incoming_cdn_suppressed(conn, &materialized)?
-            || !is_newer_than_applied(conn, &materialized, order_key)?
+            || !would_close(conn, &materialized, order_key)?
         {
             return Ok(ReplayCloseDecision::Proceed(None));
         }
@@ -221,7 +201,7 @@ pub(super) fn prepare_replay_close<H: RowSyncHost>(
                     }
                     if let Some(canonical) = external_row_ids::canonicalize_remote_op(conn, row)? {
                         let materialized = super::row::resolve_row(conn, canonical)?;
-                        if !is_newer_than_applied(conn, &materialized, order_key)? {
+                        if !would_close(conn, &materialized, order_key)? {
                             return Ok(ReplayCloseDecision::Proceed(None));
                         }
                     }

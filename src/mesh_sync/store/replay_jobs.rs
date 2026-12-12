@@ -5,7 +5,8 @@ use super::projection::{
 };
 use super::replay::*;
 use super::row::{
-    FkSuspendGuard, stats_refresh_conversation_id, thread_conversation_id, write_row_if_newer,
+    FkSuspendGuard, notify_row_written, sequence_owner_before_write, thread_conversation_id,
+    write_row_if_newer,
 };
 use super::{
     ByteBoundedIdPage, Mutation, NodeRowStore, ORIGIN_REMOTE, PendingWakeBatch, ProxyDbOp,
@@ -354,11 +355,11 @@ pub(super) fn replay_projection_in_txn(
     let materialized = external_row_ids::canonicalize_remote_op(conn, signed_decoded)?
         .map(|decoded| super::row::resolve_row(conn, decoded))
         .transpose()?;
-    let Some(materialized) = materialized else {
+    let Some(mut materialized) = materialized else {
         queue_pending_op(conn, &signed.id, signed_decoded)?;
         return Ok(ReplayProjection::Waiting);
     };
-    let stats_conversation = stats_refresh_conversation_id(conn, &materialized)?;
+    let sequence_owner = sequence_owner_before_write(conn, &materialized)?;
     let suppressed = super::row::incoming_cdn_suppressed(conn, &materialized)?;
     let applied = if suppressed {
         super::classify::mark_unapplied(conn, &signed.id)?;
@@ -378,7 +379,7 @@ pub(super) fn replay_projection_in_txn(
         })
         .map_err(|error| SqliteError::Other(format!("restore replay oplog projection: {error}")))?;
         oplog::upsert_head(conn, signed, &materialized.table, &materialized.row_pk())?;
-        write_row_if_newer(db, conn, &materialized, order_key)?
+        write_row_if_newer(db, conn, &mut materialized, order_key)?
     };
     delete_pending_op(conn, &signed.id)?;
     let mut identities = vec![
@@ -389,7 +390,7 @@ pub(super) fn replay_projection_in_txn(
     identities.dedup();
     enqueue_pending_wakes(conn, &identities)?;
     if applied {
-        db.on_row_written_in_txn(&materialized, stats_conversation.as_deref())?;
+        notify_row_written(db, &materialized, sequence_owner)?;
     }
     Ok(ReplayProjection::Projected {
         applied,
