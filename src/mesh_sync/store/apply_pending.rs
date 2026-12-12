@@ -10,9 +10,7 @@ use super::classify::{
 use super::projection::{
     enqueue_pending_wakes, record_projection_covered, record_projection_pending,
 };
-use super::row::{
-    FkSuspendGuard, stats_refresh_conversation_id, thread_conversation_id, write_row_if_newer,
-};
+use super::row::{FkSuspendGuard, stats_refresh_conversation_id, thread_conversation_id};
 use super::{
     LIVE_APPLY_WORK_QUANTUM, LegacyPendingBatch, Mutation, NodeRowStore, ORIGIN_REMOTE, ProxyDbOp,
     RowSyncHost, SLOW_REMOTE_REPLAY_ATTEMPT_FLOOR, SLOW_REMOTE_STAGE_BUDGET, SqliteError,
@@ -116,6 +114,13 @@ pub(super) fn apply_remote_op_in_txn(
         return Ok((false, false, None));
     }
     let was_pending = pending_op_exists(conn, &op.id)?;
+    if !super::row::admits(db, signed_decoded)? {
+        if was_pending {
+            super::classify::mark_unapplied(conn, &op.id)?;
+            delete_pending_op(conn, &op.id)?;
+        }
+        return Ok((false, false, None));
+    }
     if was_pending {
         // Keep classification and re-admission in this same transaction. If
         // canonicalization or the business-row write fails, the dependency
@@ -141,7 +146,7 @@ pub(super) fn apply_remote_op_in_txn(
     {
         return Ok((false, false, None));
     }
-    let inserted = oplog::append(conn, op, table, &row_pk, ORIGIN_REMOTE)?;
+    let inserted = oplog::append_pending(conn, op, table, &row_pk, ORIGIN_REMOTE)?;
 
     let Some(materialized) = materialized else {
         if inserted {
@@ -153,28 +158,8 @@ pub(super) fn apply_remote_op_in_txn(
         return Ok((false, false, Some(materialized)));
     }
     let stats_conversation = stats_refresh_conversation_id(conn, &materialized)?;
-    let applied = if super::row::incoming_cdn_suppressed(conn, &materialized)? {
-        super::classify::mark_unapplied(conn, &op.id)?;
-        false
-    } else {
-        conn.prepare_cached(
-            "UPDATE oplog_db.oplog
-         SET table_name = ?1, row_pk = ?2, applied = 1
-         WHERE op_id = ?3",
-        )
-        .and_then(|mut stmt| {
-            stmt.execute(params![
-                &materialized.table,
-                materialized.row_pk(),
-                op.id.as_bytes().as_slice()
-            ])
-        })
-        .map_err(|error| {
-            SqliteError::Other(format!("canonicalize pending oplog projection: {error}"))
-        })?;
-        oplog::upsert_head(conn, op, &materialized.table, &materialized.row_pk())?;
-        write_row_if_newer(db, conn, &materialized, order_key)?
-    };
+    let applied = super::row::project_logged_row(db, op, &materialized, order_key)?
+        == crate::sqlite::rows::RowWrite::Changed;
     delete_pending_op(conn, &op.id)?;
     if applied {
         db.on_row_written_in_txn(&materialized, stats_conversation.as_deref())?;

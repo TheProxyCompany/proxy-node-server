@@ -4,9 +4,7 @@ use super::projection::{
     byte_bounded_id_page, enqueue_pending_wakes, maintenance_deadline_for_page,
 };
 use super::replay::*;
-use super::row::{
-    FkSuspendGuard, stats_refresh_conversation_id, thread_conversation_id, write_row_if_newer,
-};
+use super::row::{FkSuspendGuard, stats_refresh_conversation_id, thread_conversation_id};
 use super::{
     ByteBoundedIdPage, Mutation, NodeRowStore, ORIGIN_REMOTE, PendingWakeBatch, ProxyDbOp,
     REPLAY_CLAIM_TTL, REPLAY_COMPLETION_CLAIM_TTL, REPLAY_MAX_COMMIT_RESERVE,
@@ -260,6 +258,29 @@ pub(super) fn retire_replayed_jobs(
     Ok(())
 }
 
+pub(super) fn drop_refused_replay_job(
+    conn: &rusqlite::Connection,
+    job: &ReplayJob,
+    claimed_until: i64,
+) -> Result<(), SqliteError> {
+    conn.prepare_cached(
+        "DELETE FROM external_row_replay_queue
+         WHERE replay_id = ?1 AND op_id = ?2 AND envelope = ?3
+           AND state = 'pending' AND retry_at = ?4 AND attempts = ?5",
+    )
+    .and_then(|mut stmt| {
+        stmt.execute(params![
+            job.id,
+            &job.op_id,
+            &job.envelope,
+            claimed_until,
+            job.attempts
+        ])
+    })
+    .map_err(|error| SqliteError::Other(format!("drop refused external-row replay: {error}")))?;
+    Ok(())
+}
+
 pub(super) fn defer_replay_job(
     conn: &rusqlite::Connection,
     job: &ReplayJob,
@@ -339,9 +360,18 @@ pub(super) fn replay_projection_in_txn(
                 "queued replay does not match its durable oplog envelope".to_string(),
             ));
         }
+        _ if !super::row::admits(db, signed_decoded)? => {
+            if durable_envelope.is_some() {
+                super::classify::mark_unapplied(conn, &signed.id)?;
+            }
+            conn.prepare_cached("DELETE FROM oplog_db.proxydb_projection_queue WHERE op_id = ?1")?
+                .execute([signed.id.as_bytes().as_slice()])?;
+            delete_pending_op(conn, &signed.id)?;
+            return Ok(ReplayProjection::Refused);
+        }
         Some(_) => {}
         None => {
-            oplog::append(
+            oplog::append_pending(
                 conn,
                 signed,
                 &signed_decoded.table,
@@ -359,27 +389,9 @@ pub(super) fn replay_projection_in_txn(
         return Ok(ReplayProjection::Waiting);
     };
     let stats_conversation = stats_refresh_conversation_id(conn, &materialized)?;
-    let suppressed = super::row::incoming_cdn_suppressed(conn, &materialized)?;
-    let applied = if suppressed {
-        super::classify::mark_unapplied(conn, &signed.id)?;
-        false
-    } else {
-        conn.prepare_cached(
-            "UPDATE oplog_db.oplog
-         SET table_name = ?1, row_pk = ?2, applied = 1
-         WHERE op_id = ?3",
-        )
-        .and_then(|mut stmt| {
-            stmt.execute(params![
-                &materialized.table,
-                materialized.row_pk(),
-                signed.id.as_bytes().as_slice()
-            ])
-        })
-        .map_err(|error| SqliteError::Other(format!("restore replay oplog projection: {error}")))?;
-        oplog::upsert_head(conn, signed, &materialized.table, &materialized.row_pk())?;
-        write_row_if_newer(db, conn, &materialized, order_key)?
-    };
+    let result = super::row::project_logged_row(db, signed, &materialized, order_key)?;
+    let suppressed = result == crate::sqlite::rows::RowWrite::Refused;
+    let applied = result == crate::sqlite::rows::RowWrite::Changed;
     delete_pending_op(conn, &signed.id)?;
     let mut identities = vec![
         (signed_decoded.table.clone(), signed_decoded.row_pk()),

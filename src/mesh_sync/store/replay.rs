@@ -8,9 +8,7 @@ use super::classify::{delete_pending_op, queue_pending_op};
 use super::projection::{
     byte_bounded_id_page, enqueue_pending_wakes, maintenance_deadline_for_page,
 };
-use super::row::{
-    FkSuspendGuard, stats_refresh_conversation_id, thread_conversation_id, write_row_if_newer,
-};
+use super::row::{FkSuspendGuard, stats_refresh_conversation_id, thread_conversation_id};
 use super::{
     ByteBoundedIdPage, Mutation, NodeRowStore, ORIGIN_REMOTE, PendingWakeBatch, ProxyDbOp,
     REPLAY_CLAIM_TTL, REPLAY_COMPLETION_CLAIM_TTL, REPLAY_MAX_COMMIT_RESERVE,
@@ -298,6 +296,13 @@ impl<H: RowSyncHost> NodeRowStore<H> {
                                         post_commit.push(materialized);
                                     }
                                 }
+                                run_scanned += 1;
+                            }
+                            Ok(ReplayProjection::Refused) => {
+                                drop_refused_replay_job(self.db.sqlite_conn(), job, claimed_until)?;
+                                self.db
+                                    .sqlite_conn()
+                                    .execute_batch("RELEASE mesh_replay_row")?;
                                 run_scanned += 1;
                             }
                             Ok(ReplayProjection::Waiting) => {

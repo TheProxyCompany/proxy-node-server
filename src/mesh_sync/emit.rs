@@ -113,6 +113,13 @@ pub fn emit(
 ) -> Result<(), SqliteError> {
     let mut dependency_updates = Vec::new();
     for record in &batch.records {
+        if !super::reconcile_rows::remote_write_allowed_kind(
+            &record.table,
+            matches!(record.mutation, Mutation::Delete),
+        ) {
+            tracing::error!(table = %record.table, "Local mutation is not eligible for mesh replication");
+            continue;
+        }
         let payload = record
             .encode_bytes()
             .map_err(|e| SqliteError::Other(format!("encode proxydb op: {e}")))?;

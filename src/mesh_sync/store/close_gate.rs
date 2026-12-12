@@ -87,7 +87,8 @@ pub(super) fn prepare_remote_apply_close<H: RowSyncHost>(
     order_key: OrderKey,
     transaction_deadline: std::time::Instant,
 ) -> Result<RemoteCloseDecision<H::CloseGuard>, SqliteError> {
-    if !is_potential_conversation_close(signed_decoded) {
+    if !is_potential_conversation_close(signed_decoded) || !super::row::admits(db, signed_decoded)?
+    {
         return Ok(RemoteCloseDecision::Proceed(None));
     }
     let target_id = {
@@ -147,7 +148,7 @@ pub(super) fn prepare_remote_apply_close<H: RowSyncHost>(
                             return Ok(RemoteCloseDecision::Proceed(None));
                         }
                     }
-                    let inserted = oplog::append(
+                    let inserted = oplog::append_pending(
                         conn,
                         op,
                         &signed_decoded.table,
@@ -185,7 +186,7 @@ pub(super) fn prepare_replay_close<H: RowSyncHost>(
     row: &ProxyDbOp,
     deadline: std::time::Instant,
 ) -> Result<ReplayCloseDecision<H::CloseGuard>, SqliteError> {
-    if !is_potential_conversation_close(row) {
+    if !is_potential_conversation_close(row) || !super::row::admits(db, row)? {
         return Ok(ReplayCloseDecision::Proceed(None));
     }
     let order_key = signed.order_key();
@@ -226,7 +227,7 @@ pub(super) fn prepare_replay_close<H: RowSyncHost>(
                         }
                     }
                     if !oplog::contains(conn, &signed.id)? {
-                        oplog::append(conn, signed, &row.table, &row.row_pk(), job.origin)?;
+                        oplog::append_pending(conn, signed, &row.table, &row.row_pk(), job.origin)?;
                     }
                     queue_pending_op(conn, &signed.id, row)?;
                     let deferred = super::replay::defer_replay_job(

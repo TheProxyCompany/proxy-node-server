@@ -29,6 +29,9 @@ impl<H: RowSyncHost> NodeRowStore<H> {
             return Ok(false);
         }
         let decoded = ProxyDbOp::decode(&op.body.payload)?;
+        if !super::row::admits(&self.db, &decoded)? {
+            return Ok(false);
+        }
         let envelope_bytes = op
             .to_bytes()
             .map_err(|error| SqliteError::Other(format!("encode slow remote envelope: {error}")))?
@@ -66,7 +69,8 @@ impl<H: RowSyncHost> NodeRowStore<H> {
                 {
                     return Ok(false);
                 }
-                let inserted = oplog::append(conn, op, &decoded.table, &row_pk, ORIGIN_REMOTE)?;
+                let inserted =
+                    oplog::append_pending(conn, op, &decoded.table, &row_pk, ORIGIN_REMOTE)?;
                 queue_pending_op(conn, &op.id, &decoded)?;
                 record_projection_pending(
                     conn,

@@ -25,6 +25,27 @@ pub fn append(
     row_pk: &str,
     origin: i64,
 ) -> Result<bool, SqliteError> {
+    append_envelope(conn, op, table, row_pk, origin, true)
+}
+
+pub(crate) fn append_pending(
+    conn: &rusqlite::Connection,
+    op: &SignedOp,
+    table: &str,
+    row_pk: &str,
+    origin: i64,
+) -> Result<bool, SqliteError> {
+    append_envelope(conn, op, table, row_pk, origin, false)
+}
+
+fn append_envelope(
+    conn: &rusqlite::Connection,
+    op: &SignedOp,
+    table: &str,
+    row_pk: &str,
+    origin: i64,
+    applied: bool,
+) -> Result<bool, SqliteError> {
     conn.prepare_cached(
         "DELETE FROM oplog_db.oplog_arrivals
          WHERE op_id = ?1
@@ -32,5 +53,5 @@ pub fn append(
     )
     .and_then(|mut stmt| stmt.execute(rusqlite::params![op.id.as_bytes().as_slice()]))
     .map_err(|error| SqliteError::Other(format!("prune orphaned oplog arrival: {error}")))?;
-    crate::sqlite::oplog::append(conn, op, table, row_pk, origin)
+    crate::sqlite::oplog::append_with_projection(conn, op, table, row_pk, origin, applied)
 }
