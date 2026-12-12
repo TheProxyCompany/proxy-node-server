@@ -14,7 +14,7 @@ use crate::identity::DeviceId;
 use crate::op::OrderKey;
 use crate::row_op::{Column, KeyField, Mutation, ProxyDbOp, Scalar, is_valid_ident, row_pk_of};
 
-pub const ROW_RECONCILE_REPAIR_VERSION: u32 = 1;
+pub const ROW_RECONCILE_REPAIR_VERSION: u32 = 2;
 pub const CHUNK_ROWS: usize = 128;
 
 pub trait ScalarSqlExt {
