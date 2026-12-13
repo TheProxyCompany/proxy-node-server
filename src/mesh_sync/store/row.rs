@@ -215,6 +215,14 @@ pub(super) fn write_row_if_newer(
         return Ok(false);
     }
     let scope = super::subagent_archive::archived_scope(conn, op)?;
+    if !super::close_gate::is_newer_than_applied(conn, op, order_key)? {
+        return match (scope, &op.mutation) {
+            (Some(scope), Mutation::Upsert { columns }) => {
+                scope.apply_older(conn, &op.row_pk(), columns)
+            }
+            _ => Ok(false),
+        };
+    }
     let sanitized;
     let effective_op = if !local_cols.is_empty() || scope.is_some() {
         if let Mutation::Upsert { columns } = &op.mutation {
@@ -241,13 +249,7 @@ pub(super) fn write_row_if_newer(
     } else {
         op
     };
-    let applied = crate::sqlite::rows::write_row_if_newer(
-        conn,
-        crate::mesh_sync::op::STORE_ID,
-        effective_op,
-        order_key,
-        DEVICE_LOCAL_TABLES,
-    )?;
+    let applied = crate::sqlite::rows::write_row(conn, effective_op, DEVICE_LOCAL_TABLES)?;
     if applied
         && op.table == "party_files"
         && let Some((party_id, path)) = op.row_pk().split_once('\u{1f}')

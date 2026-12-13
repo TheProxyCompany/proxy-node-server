@@ -63,6 +63,7 @@ impl<H: RowSyncHost> NodeRowStore<H> {
                         &target_pk,
                         op.order_key(),
                     )?
+                    && !super::subagent_archive::advances_archive(conn, canonical.as_ref())?
                 {
                     return Ok(false);
                 }

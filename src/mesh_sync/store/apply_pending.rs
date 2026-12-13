@@ -138,6 +138,7 @@ pub(super) fn apply_remote_op_in_txn(
             &row_pk,
             order_key,
         )?
+        && !super::subagent_archive::advances_archive(conn, materialized.as_ref())?
     {
         return Ok((false, false, None));
     }

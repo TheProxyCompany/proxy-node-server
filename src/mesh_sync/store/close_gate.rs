@@ -40,7 +40,7 @@ pub(super) fn is_potential_conversation_close(op: &ProxyDbOp) -> bool {
     }
 }
 
-fn is_newer_than_applied(
+pub(super) fn is_newer_than_applied(
     conn: &rusqlite::Connection,
     materialized: &ProxyDbOp,
     order_key: OrderKey,
@@ -53,6 +53,19 @@ fn is_newer_than_applied(
         &order_key.op_id,
     )?;
     Ok(!newest.is_some_and(|current| order_key <= current))
+}
+
+fn close_wins(
+    conn: &rusqlite::Connection,
+    op: &ProxyDbOp,
+    order: OrderKey,
+) -> Result<bool, SqliteError> {
+    if let Mutation::Upsert { columns } = &op.mutation
+        && let Some(scope) = super::subagent_archive::archived_scope(conn, op)?
+    {
+        return Ok(scope.should_close(columns));
+    }
+    is_newer_than_applied(conn, op, order)
 }
 
 pub(super) fn prepare_direct_apply_close<H: RowSyncHost>(
@@ -69,7 +82,7 @@ pub(super) fn prepare_direct_apply_close<H: RowSyncHost>(
         if !is_potential_conversation_close(&resolved)
             || super::subagent_archive::single_child(conn, &resolved)?
             || super::row::incoming_cdn_suppressed(conn, &resolved)?
-            || !is_newer_than_applied(conn, &resolved, order_key)?
+            || !close_wins(conn, &resolved, order_key)?
         {
             return Ok(None);
         }
@@ -120,10 +133,11 @@ pub(super) fn prepare_remote_apply_close<H: RowSyncHost>(
                 &materialized.row_pk(),
                 order_key,
             )?
+            && !super::subagent_archive::advances_archive(conn, Some(&materialized))?
         {
             return Ok(RemoteCloseDecision::Proceed(None));
         }
-        if !is_newer_than_applied(conn, &materialized, order_key)? {
+        if !close_wins(conn, &materialized, order_key)? {
             return Ok(RemoteCloseDecision::Proceed(None));
         }
         materialized.row_pk()
@@ -145,7 +159,7 @@ pub(super) fn prepare_remote_apply_close<H: RowSyncHost>(
                         external_row_ids::canonicalize_remote_op(conn, signed_decoded)?
                     {
                         let materialized = super::row::resolve_row(conn, canonical)?;
-                        if !is_newer_than_applied(conn, &materialized, order_key)? {
+                        if !close_wins(conn, &materialized, order_key)? {
                             return Ok(RemoteCloseDecision::Proceed(None));
                         }
                     }
@@ -203,7 +217,7 @@ pub(super) fn prepare_replay_close<H: RowSyncHost>(
         if !is_potential_conversation_close(&materialized)
             || super::subagent_archive::single_child(conn, &materialized)?
             || super::row::incoming_cdn_suppressed(conn, &materialized)?
-            || !is_newer_than_applied(conn, &materialized, order_key)?
+            || !close_wins(conn, &materialized, order_key)?
         {
             return Ok(ReplayCloseDecision::Proceed(None));
         }
@@ -224,7 +238,7 @@ pub(super) fn prepare_replay_close<H: RowSyncHost>(
                     }
                     if let Some(canonical) = external_row_ids::canonicalize_remote_op(conn, row)? {
                         let materialized = super::row::resolve_row(conn, canonical)?;
-                        if !is_newer_than_applied(conn, &materialized, order_key)? {
+                        if !close_wins(conn, &materialized, order_key)? {
                             return Ok(ReplayCloseDecision::Proceed(None));
                         }
                     }

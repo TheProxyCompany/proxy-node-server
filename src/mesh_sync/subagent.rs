@@ -30,36 +30,67 @@ pub fn ancestors_open(
 }
 
 pub fn habit_firing(child: &str) -> bool {
-    child.starts_with("habit:")
-        || (child.starts_with("habit-")
-            && child.rsplit_once('-').is_some_and(|(_, suffix)| {
-                suffix.len() == 12 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
-            }))
+    let slug = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+    };
+    if child
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return false;
+    }
+    if let Some(parts) = child.strip_prefix("habit:") {
+        let mut parts = parts.splitn(3, ':');
+        return parts.next().is_some_and(slug)
+            && parts.next().is_some_and(|digits| {
+                !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+            })
+            && parts.next().is_none_or(|suffix| !suffix.is_empty());
+    }
+    child
+        .strip_prefix("habit-")
+        .and_then(|s| s.rsplit_once('-'))
+        .is_some_and(|(name, hash)| {
+            slug(name) && hash.len() == 12 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+}
+
+fn native_habit(id: &str) -> Option<&str> {
+    let key = id.strip_prefix("proxy-harness-child-")?;
+    key.match_indices("-habit")
+        .map(|(offset, _)| &key[offset + 1..])
+        .find(|child| habit_firing(child))
 }
 
 impl Subagent {
-    pub fn durable_child_id(
+    fn durable_child_id(
         self,
         id: &str,
         title: Option<&str>,
         source: Option<&str>,
         existing: Option<&str>,
     ) -> String {
-        if let Some(child) = existing.filter(|child| !child.trim().is_empty()) {
+        let valid = |child: &&str| {
+            !child.trim().is_empty() && (self != Self::HabitFiring || habit_firing(child))
+        };
+        if let Some(child) = existing.filter(valid) {
             return child.to_owned();
         }
         if let Some(child) = source
             .and_then(|source| source.rsplit_once('/'))
             .map(|(_, child)| child)
-            .filter(|child| !child.trim().is_empty())
+            .filter(valid)
         {
             return child.to_owned();
         }
         match self {
             Self::HabitFiring => title
                 .and_then(|title| title.strip_prefix("Subagent (")?.strip_suffix(')'))
-                .filter(|child| child.starts_with("habit:") && child.len() > 5)
-                .unwrap_or("habit:legacy")
+                .filter(|child| habit_firing(child))
+                .or_else(|| native_habit(id))
+                .unwrap_or("habit:legacy:0")
                 .to_owned(),
             Self::Spawned if id.starts_with("habit-") || id.starts_with("habit:") => {
                 format!("child:{id}")
@@ -89,7 +120,6 @@ impl Subagent {
 
     pub fn identify(
         id: &str,
-        title: Option<&str>,
         source: Option<&str>,
         child: Option<&str>,
         finished_child: bool,
@@ -99,8 +129,7 @@ impl Subagent {
         }
         let native = id.strip_prefix("proxy-harness-child-");
         let source_child = source.and_then(|value| value.rsplit_once('/').map(|(_, id)| id));
-        if native.is_some_and(|key| key.contains("-habit:") || key.contains("-habit-"))
-            || title.is_some_and(|value| value.starts_with("Subagent (habit:"))
+        if native_habit(id).is_some()
             || source_child.is_some_and(habit_firing)
             || child.is_some_and(habit_firing)
         {
@@ -118,22 +147,43 @@ impl Subagent {
     }
 
     pub fn from_row(
+        conn: &rusqlite::Connection,
         id: &str,
-        kind: Option<&str>,
-        provider: Option<&str>,
+        origin: (Option<&str>, Option<&str>),
+        parent: Option<&str>,
         title: Option<&str>,
         source: Option<&str>,
         metadata: &serde_json::Value,
-    ) -> Option<Self> {
-        if kind != Some("direct") || !matches!(provider, Some("proxy" | "proxy-harness")) {
-            return None;
+    ) -> rusqlite::Result<Option<(Self, String)>> {
+        if !matches!(origin, (Some("direct"), Some("proxy" | "proxy-harness")))
+            || id.starts_with("proxy.direct.")
+            || id.starts_with("proxy.habit.")
+        {
+            return Ok(None);
         }
-        Self::identify(
+        let child = metadata["proxy-harness"]["childId"].as_str();
+        let classified = Self::identify(
             id,
-            title,
             source,
-            metadata["proxy-harness"]["childId"].as_str(),
+            child,
             metadata["archive_scope"] == "finished_child",
-        )
+        );
+        if child.is_none() && uuid::Uuid::parse_str(id).is_ok() {
+            if parent.is_some_and(|value| !value.trim().is_empty())
+                && let Some(firing) = title
+                    .and_then(|s| s.strip_prefix("Subagent (")?.strip_suffix(')'))
+                    .filter(|key| habit_firing(key))
+            {
+                return Ok(Some((Self::HabitFiring, firing.to_owned())));
+            }
+            let mut query = conn.prepare_cached("SELECT legacy_id FROM external_row_id_aliases WHERE table_name='conversations' AND canonical_id=?1 AND legacy_id GLOB 'proxy-harness-child-*' ORDER BY legacy_id")?;
+            let mut aliases = query.query([id])?;
+            while let Some(alias) = aliases.next()? {
+                if let Some(firing) = native_habit(alias.get_ref(0)?.as_str()?) {
+                    return Ok(Some((Self::HabitFiring, firing.to_owned())));
+                }
+            }
+        }
+        Ok(classified.map(|kind| (kind, kind.durable_child_id(id, title, source, child))))
     }
 }

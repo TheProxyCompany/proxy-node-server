@@ -40,21 +40,22 @@ pub(super) fn single_child(conn: &Connection, op: &ProxyDbOp) -> Result<bool, Sq
         return Ok(false);
     }
     if Subagent::from_row(
+        conn,
         &op.row_pk(),
-        text("kind"),
-        text("source_provider"),
+        (text("kind"), text("source_provider")),
+        text("parent_id"),
         text("title"),
         text("source_id"),
         &meta,
-    )
+    )?
     .is_some()
     {
         return Ok(true);
     }
-    Ok(
-        (text("kind").is_none() || text("source_provider").is_none())
-            && local_subagent(conn, &op.row_pk())?.is_some_and(|row| row.child_id.is_some()),
-    )
+    Ok((text("kind").is_none()
+        || text("source_provider").is_none()
+        || !columns.iter().any(|column| column.name == "parent_id"))
+        && local_subagent(conn, &op.row_pk())?.is_some_and(|row| row.child_id.is_some()))
 }
 
 fn local_subagent(conn: &Connection, id: &str) -> Result<Option<ArchiveScope>, SqliteError> {
@@ -72,16 +73,15 @@ fn local_subagent(conn: &Connection, id: &str) -> Result<Option<ArchiveScope>, S
             let title = text("title");
             let source = text("source_id");
             let child_id = Subagent::from_row(
+                conn,
                 id,
-                text("kind"),
-                text("source_provider"),
+                (text("kind"), text("source_provider")),
+                text("parent_id"),
                 title,
                 source,
                 &meta,
-            )
-            .map(|kind| {
-                kind.durable_child_id(id, title, source, meta["proxy-harness"]["childId"].as_str())
-            });
+            )?
+            .map(|(_, child)| child);
             Ok(ArchiveScope {
                 child_id,
                 archived: row.get("archived")?,
@@ -103,6 +103,17 @@ pub(super) fn archived_scope(
     Ok(None)
 }
 
+pub(super) fn advances_archive(
+    conn: &Connection,
+    op: Option<&ProxyDbOp>,
+) -> Result<bool, SqliteError> {
+    let Some(op) = op else { return Ok(false) };
+    let Mutation::Upsert { columns } = &op.mutation else {
+        return Ok(false);
+    };
+    Ok(archived_scope(conn, op)?.is_some_and(|local| local.incoming(columns).0 > local.state()))
+}
+
 impl ArchiveScope {
     fn finished_child(&self) -> bool {
         self.child_id.is_some()
@@ -110,39 +121,102 @@ impl ArchiveScope {
             && self.metadata["archive_scope"] == "finished_child"
     }
 
-    pub(super) fn preserve(self, columns: &mut Vec<Column>) {
-        let mut explicit_archive = false;
-        if let Some(column) = columns.iter_mut().find(|column| column.name == "archived") {
-            explicit_archive = column.value == Scalar::Int(1);
-            if self.archived {
-                column.value = Scalar::Int(1);
-            }
-        }
-        let source = columns.iter_mut().find(|column| column.name == "metadata");
-        let explicit_local = self.archived && !self.finished_child();
-        let finished = self.finished_child() && !(explicit_archive && source.is_some());
-        let Some(child) = self.child_id else { return };
-        if source.is_none() && self.metadata["proxy-harness"]["childId"] == child {
-            return;
-        }
-        let mut meta = match source.as_deref().map(|col| &col.value) {
+    fn state(&self) -> (u64, u8) {
+        (
+            self.metadata["archive_generation"].as_u64().unwrap_or(0),
+            if !self.archived {
+                0
+            } else if self.finished_child() {
+                1
+            } else {
+                2
+            },
+        )
+    }
+
+    fn incoming(&self, columns: &[Column]) -> ((u64, u8), Value) {
+        let source = columns.iter().find(|column| column.name == "metadata");
+        let meta = match source.map(|column| &column.value) {
             Some(Scalar::Text(raw)) => serde_json::from_str(raw).unwrap_or_default(),
-            Some(_) => Value::Null,
-            None => self.metadata.clone(),
+            _ => Value::Null,
         };
-        let strip_scope = explicit_local && meta["archive_scope"] == "finished_child";
+        let archived = columns.iter().find(|column| column.name == "archived");
+        let rank = match archived.map(|column| &column.value) {
+            Some(Scalar::Int(1))
+                if meta["archive_scope"] == "finished_child"
+                    || (source.is_none() && self.finished_child()) =>
+            {
+                1
+            }
+            Some(Scalar::Int(1)) => 2,
+            _ => 0,
+        };
+        let generation = if archived.is_some() {
+            meta["archive_generation"].as_u64().unwrap_or(0)
+        } else {
+            0
+        };
+        ((generation, rank), meta)
+    }
+
+    pub(super) fn should_close(&self, columns: &[Column]) -> bool {
+        let (incoming, _) = self.incoming(columns);
+        incoming.1 == 2 && incoming > self.state()
+    }
+
+    fn metadata(&self, mut meta: Value, state: (u64, u8)) -> Value {
         if !meta.is_object() {
             meta = serde_json::json!({});
         }
-        if finished {
+        if state.0 != 0 {
+            meta["archive_generation"] = state.0.into();
+        } else {
+            meta.as_object_mut().unwrap().remove("archive_generation");
+        }
+        if state.1 == 1 {
             meta["archive_scope"] = "finished_child".into();
-        } else if let Some(obj) = meta.as_object_mut().filter(|_| strip_scope) {
-            obj.remove("archive_scope");
+        } else {
+            meta.as_object_mut().unwrap().remove("archive_scope");
         }
         if !meta["proxy-harness"].is_object() {
             meta["proxy-harness"] = serde_json::json!({});
         }
-        meta["proxy-harness"]["childId"] = child.into();
+        meta["proxy-harness"]["childId"] = self.child_id.clone().into();
+        meta
+    }
+
+    pub(super) fn apply_older(
+        &self,
+        conn: &Connection,
+        id: &str,
+        columns: &[Column],
+    ) -> Result<bool, SqliteError> {
+        let (incoming, _) = self.incoming(columns);
+        if incoming <= self.state() {
+            return Ok(false);
+        }
+        let meta = self.metadata(self.metadata.clone(), incoming);
+        Ok(conn.execute(
+            "UPDATE conversations SET archived=?1,metadata=?2 WHERE id=?3",
+            rusqlite::params![incoming.1 != 0, meta.to_string(), id],
+        )? != 0)
+    }
+
+    pub(super) fn preserve(self, columns: &mut Vec<Column>) {
+        let (incoming, meta) = self.incoming(columns);
+        let state = self.state().max(incoming);
+        if let Some(column) = columns.iter_mut().find(|column| column.name == "archived") {
+            column.value = Scalar::Int(i64::from(state.1 != 0));
+        }
+        let source = columns.iter_mut().find(|column| column.name == "metadata");
+        let meta = self.metadata(
+            if source.is_none() {
+                self.metadata.clone()
+            } else {
+                meta
+            },
+            state,
+        );
         let value = Scalar::Text(meta.to_string());
         match source {
             Some(column) => column.value = value,
