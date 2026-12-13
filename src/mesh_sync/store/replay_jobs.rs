@@ -340,7 +340,6 @@ pub(super) fn replay_projection_in_txn(
     db: &impl RowSyncHost,
     signed: &SignedOp,
     signed_decoded: &ProxyDbOp,
-    order_key: OrderKey,
     origin: i64,
 ) -> Result<ReplayProjection, SqliteError> {
     let conn = db.sqlite_conn();
@@ -372,33 +371,25 @@ pub(super) fn replay_projection_in_txn(
         _ => {}
     }
 
-    let materialized = external_row_ids::canonicalize_remote_op(conn, signed_decoded)?
-        .map(|decoded| super::row::resolve_row(conn, decoded))
-        .transpose()?;
-    let Some(materialized) = materialized else {
-        if durable_envelope.is_none() {
-            oplog::append_pending(
-                conn,
-                signed,
-                &signed_decoded.table,
-                &signed_decoded.row_pk(),
-                origin,
-            )?;
-        }
-        queue_pending_op(conn, &signed.id, signed_decoded)?;
-        return Ok(ReplayProjection::Waiting);
-    };
-    let stats_conversation = stats_refresh_conversation_id(conn, &materialized)?;
-    let result = super::row::project_and_log_row(
+    let candidate = super::row::project_candidate(
         db,
         signed,
-        &materialized,
-        order_key,
+        signed_decoded,
         origin,
         durable_envelope.is_some(),
+        false,
     )?;
+    let (materialized, result, stats_conversation) = match candidate {
+        super::row::Candidate::Waiting => {
+            queue_pending_op(conn, signed, signed_decoded, origin, None)?;
+            return Ok(ReplayProjection::Waiting);
+        }
+        super::row::Candidate::Covered => return Ok(ReplayProjection::Refused),
+        super::row::Candidate::Evaluated(row, result, conversation) => (row, result, conversation),
+    };
     let suppressed = result == crate::sqlite::rows::RowWrite::Refused;
     if suppressed && durable_envelope.is_none() {
+        delete_pending_op(conn, &signed.id)?;
         return Ok(ReplayProjection::Refused);
     }
     let applied = result == crate::sqlite::rows::RowWrite::Changed;

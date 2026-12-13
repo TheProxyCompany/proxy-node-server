@@ -283,7 +283,11 @@ pub fn ensure_oplog_db_schema(conn: &Connection) -> Result<(), SqliteError> {
         );
 
         CREATE TABLE IF NOT EXISTS {s}.external_row_pending_ops (
-            op_id      BLOB PRIMARY KEY REFERENCES oplog(op_id) ON DELETE CASCADE,
+            op_id      BLOB PRIMARY KEY,
+            envelope   BLOB,
+            origin     INTEGER NOT NULL DEFAULT 0,
+            verified_digest BLOB,
+            replay_floor INTEGER,
             queued_at  TEXT NOT NULL
         );
 
@@ -316,11 +320,14 @@ pub fn ensure_oplog_db_schema(conn: &Connection) -> Result<(), SqliteError> {
     .map_err(|error| SqliteError::Other(format!("Failed to init oplog.db schema: {error}")))?;
 
     ensure_external_row_pending_dependency_schema(conn)?;
+    pending_schema::upgrade(conn)?;
+    conn.execute_batch("CREATE INDEX IF NOT EXISTS oplog_db.idx_pending_row_handoff ON external_row_pending_ops(op_id) WHERE replay_floor IS NOT NULL")?;
     validate_proxydb_projection_queue_schema(conn)?;
     ensure_oplog_query_indexes_if_empty(conn)?;
     ensure_mesh_unverified_indexes(conn)
 }
 
+mod pending_schema;
 mod schema_validation;
 use schema_validation::{
     ensure_external_row_pending_dependency_schema, validate_proxydb_projection_queue_schema,

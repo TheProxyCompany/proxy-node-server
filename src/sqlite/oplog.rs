@@ -35,17 +35,6 @@ pub fn append(
     row_pk: &str,
     origin: i64,
 ) -> Result<bool, GCError> {
-    append_with_projection(conn, op, table, row_pk, origin, true)
-}
-
-pub(crate) fn append_with_projection(
-    conn: &rusqlite::Connection,
-    op: &SignedOp,
-    table: &str,
-    row_pk: &str,
-    origin: i64,
-    applied: bool,
-) -> Result<bool, GCError> {
     let envelope = op
         .to_bytes()
         .map_err(|e| GCError::Other(format!("encode op envelope: {e}")))?;
@@ -53,7 +42,7 @@ pub(crate) fn append_with_projection(
         .prepare_cached(
             "INSERT OR IGNORE INTO oplog_db.oplog
                 (op_id, hlc, device_id, store_id, payload, envelope, table_name, row_pk, origin, applied)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1)",
         )
         .and_then(|mut stmt| {
             stmt.execute(params![
@@ -65,7 +54,7 @@ pub(crate) fn append_with_projection(
                 envelope,
                 table,
                 row_pk,
-                origin, applied,
+                origin,
             ])
         })
         .map_err(|e| GCError::Other(format!("oplog append: {e}")))?;
@@ -76,9 +65,7 @@ pub(crate) fn append_with_projection(
         )
         .and_then(|mut s| s.execute(params![op.id.as_bytes().as_slice()]))
         .map_err(|e| GCError::Other(format!("oplog arrival append: {e}")))?;
-        if applied {
-            upsert_head(conn, op, table, row_pk)?;
-        }
+        upsert_head(conn, op, table, row_pk)?;
         // Self-coverage (pull v3, channel A): our own emissions are contiguous
         // by construction, so claiming them keeps peers from re-serving our
         // history back to us. A remote arrival must NOT advance coverage here;

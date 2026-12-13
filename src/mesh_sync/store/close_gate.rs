@@ -12,10 +12,9 @@ use crate::mesh_sync::op::ProxyDbOpExt as _;
 use crate::{OrderKey, SignedOp};
 
 use super::classify::{pending_op_exists, queue_pending_op, remote_op_is_complete};
-use super::projection::record_projection_pending;
 use super::{
     Mutation, ORIGIN_REMOTE, ProxyDbOp, ReplayJob, RowSyncHost, SLOW_REMOTE_REPLAY_ATTEMPT_FLOOR,
-    Scalar, SqliteError, external_row_ids, oplog, remaining_maintenance_time,
+    Scalar, SqliteError, oplog, remaining_maintenance_time,
 };
 
 pub(super) enum RemoteCloseDecision<G> {
@@ -93,11 +92,9 @@ pub(super) fn prepare_remote_apply_close<H: RowSyncHost>(
     }
     let target_id = {
         let conn = db.sqlite_conn();
-        let Some(canonical) = external_row_ids::canonicalize_remote_op(conn, signed_decoded)?
-        else {
+        let Some(materialized) = super::row::preview_row(conn, signed_decoded)? else {
             return Ok(RemoteCloseDecision::Proceed(None));
         };
-        let materialized = super::row::resolve_row(conn, canonical)?;
         if !is_potential_conversation_close(&materialized)
             || super::row::incoming_cdn_suppressed(conn, &materialized)?
         {
@@ -140,27 +137,17 @@ pub(super) fn prepare_remote_apply_close<H: RowSyncHost>(
                     if remote_op_is_complete(conn, &op.id)? {
                         return Ok(RemoteCloseDecision::StagedPending(false));
                     }
-                    if let Some(canonical) =
-                        external_row_ids::canonicalize_remote_op(conn, signed_decoded)?
+                    if let Some(materialized) = super::row::preview_row(conn, signed_decoded)?
+                        && !is_newer_than_applied(conn, &materialized, order_key)?
                     {
-                        let materialized = super::row::resolve_row(conn, canonical)?;
-                        if !is_newer_than_applied(conn, &materialized, order_key)? {
-                            return Ok(RemoteCloseDecision::Proceed(None));
-                        }
+                        return Ok(RemoteCloseDecision::Proceed(None));
                     }
-                    let inserted = oplog::append_pending(
+                    let inserted = queue_pending_op(
                         conn,
                         op,
-                        &signed_decoded.table,
-                        &signed_decoded.row_pk(),
+                        signed_decoded,
                         ORIGIN_REMOTE,
-                    )?;
-                    queue_pending_op(conn, &op.id, signed_decoded)?;
-                    record_projection_pending(
-                        conn,
-                        op,
-                        ORIGIN_REMOTE,
-                        SLOW_REMOTE_REPLAY_ATTEMPT_FLOOR,
+                        Some(SLOW_REMOTE_REPLAY_ATTEMPT_FLOOR),
                     )?;
                     Ok(RemoteCloseDecision::StagedPending(inserted))
                 },
@@ -195,10 +182,9 @@ pub(super) fn prepare_replay_close<H: RowSyncHost>(
         if !super::replay::replay_job_claim_is_current(conn, job, claimed_until)? {
             return Ok(ReplayCloseDecision::Proceed(None));
         }
-        let Some(canonical) = external_row_ids::canonicalize_remote_op(conn, row)? else {
+        let Some(materialized) = super::row::preview_row(conn, row)? else {
             return Ok(ReplayCloseDecision::Proceed(None));
         };
-        let materialized = super::row::resolve_row(conn, canonical)?;
         if !is_potential_conversation_close(&materialized)
             || super::row::incoming_cdn_suppressed(conn, &materialized)?
             || !is_newer_than_applied(conn, &materialized, order_key)?
@@ -220,16 +206,12 @@ pub(super) fn prepare_replay_close<H: RowSyncHost>(
                     if !super::replay::replay_job_claim_is_current(conn, job, claimed_until)? {
                         return Ok(ReplayCloseDecision::Deferred(false));
                     }
-                    if let Some(canonical) = external_row_ids::canonicalize_remote_op(conn, row)? {
-                        let materialized = super::row::resolve_row(conn, canonical)?;
-                        if !is_newer_than_applied(conn, &materialized, order_key)? {
-                            return Ok(ReplayCloseDecision::Proceed(None));
-                        }
+                    if let Some(materialized) = super::row::preview_row(conn, row)?
+                        && !is_newer_than_applied(conn, &materialized, order_key)?
+                    {
+                        return Ok(ReplayCloseDecision::Proceed(None));
                     }
-                    if !oplog::contains(conn, &signed.id)? {
-                        oplog::append_pending(conn, signed, &row.table, &row.row_pk(), job.origin)?;
-                    }
-                    queue_pending_op(conn, &signed.id, row)?;
+                    queue_pending_op(conn, signed, row, job.origin, None)?;
                     let deferred = super::replay::defer_replay_job(
                         conn,
                         job,

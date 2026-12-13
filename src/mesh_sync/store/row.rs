@@ -68,18 +68,24 @@ impl<H: RowSyncHost> Store for NodeRowStore<H> {
         let fk = FkSuspendGuard::for_mutation(self.db.sqlite_conn(), &op.mutation)?;
         let applied_op = self.db.with_immediate_transaction("mesh_apply", || {
             let conn = self.db.sqlite_conn();
-            let op = resolve_row(conn, op)?;
-            if incoming_cdn_suppressed(conn, &op)? {
-                return Ok(None);
-            }
-            let stats_conversation = stats_refresh_conversation_id(conn, &op)?;
-            let applied =
-                write_row_if_newer(&self.db, conn, &op, ctx.order_key)? == RowWrite::Changed;
-            if applied {
-                self.db
-                    .on_row_written_in_txn(&op, stats_conversation.as_deref())?;
-            }
-            Ok(applied.then_some(op))
+            crate::sqlite::rows::with_row_savepoint(
+                conn,
+                || {
+                    let op = resolve_row(conn, op)?;
+                    if incoming_cdn_suppressed(conn, &op)? {
+                        return Ok(None);
+                    }
+                    let stats_conversation = stats_refresh_conversation_id(conn, &op)?;
+                    let applied = write_row_if_newer(&self.db, conn, &op, ctx.order_key)?
+                        == RowWrite::Changed;
+                    if applied {
+                        self.db
+                            .on_row_written_in_txn(&op, stats_conversation.as_deref())?;
+                    }
+                    Ok(applied.then_some(op))
+                },
+                Option::is_some,
+            )
         })?;
         drop(fk);
         if let Some(op) = applied_op {
@@ -187,6 +193,22 @@ pub(super) fn resolve_row(
     crate::mesh_sync::natural_keys::resolve(conn, op)
 }
 
+pub(super) fn canonical_row(
+    conn: &rusqlite::Connection,
+    row: &ProxyDbOp,
+) -> Result<Option<ProxyDbOp>, SqliteError> {
+    super::external_row_ids::canonicalize_remote_op(conn, row)?
+        .map(|op| resolve_row(conn, op))
+        .transpose()
+}
+
+pub(super) fn preview_row(
+    conn: &rusqlite::Connection,
+    row: &ProxyDbOp,
+) -> Result<Option<ProxyDbOp>, SqliteError> {
+    crate::sqlite::rows::with_row_savepoint(conn, || canonical_row(conn, row), |_| false)
+}
+
 pub(super) fn needs_post_commit(op: &ProxyDbOp) -> bool {
     matches!(
         op.table.as_str(),
@@ -246,7 +268,65 @@ pub(super) fn write_row_if_newer(
     Ok(applied)
 }
 
-pub(super) fn project_and_log_row(
+pub(super) enum Candidate {
+    Covered,
+    Waiting,
+    Evaluated(ProxyDbOp, RowWrite, Option<String>),
+}
+
+pub(super) fn project_candidate(
+    host: &impl RowSyncHost,
+    signed: &crate::SignedOp,
+    decoded: &ProxyDbOp,
+    origin: i64,
+    already_logged: bool,
+    check_pruned: bool,
+) -> Result<Candidate, SqliteError> {
+    let conn = host.sqlite_conn();
+    let candidate = crate::sqlite::rows::with_row_savepoint(
+        conn,
+        || {
+            let materialized = canonical_row(conn, decoded)?;
+            if check_pruned {
+                let row = materialized.as_ref().unwrap_or(decoded);
+                if super::oplog::is_covered_by_pruned_head(
+                    conn,
+                    crate::mesh_sync::op::STORE_ID,
+                    &row.table,
+                    &row.row_pk(),
+                    signed.order_key(),
+                )? {
+                    return Ok(Candidate::Covered);
+                }
+            }
+            let Some(row) = materialized else {
+                return Ok(Candidate::Waiting);
+            };
+            let conversation = stats_refresh_conversation_id(conn, &row)?;
+            let result = project_and_log_row(
+                host,
+                signed,
+                &row,
+                signed.order_key(),
+                origin,
+                already_logged,
+            )?;
+            Ok(Candidate::Evaluated(row, result, conversation))
+        },
+        |candidate| {
+            matches!(
+                candidate,
+                Candidate::Evaluated(_, RowWrite::Changed | RowWrite::Unchanged, _)
+            )
+        },
+    )?;
+    if already_logged && matches!(candidate, Candidate::Evaluated(_, RowWrite::Refused, _)) {
+        super::classify::mark_unapplied(conn, &signed.id)?;
+    }
+    Ok(candidate)
+}
+
+fn project_and_log_row(
     host: &impl RowSyncHost,
     signed: &crate::SignedOp,
     op: &ProxyDbOp,
@@ -263,10 +343,15 @@ pub(super) fn project_and_log_row(
     if !already_logged {
         if result != RowWrite::Refused {
             super::oplog::append(conn, signed, &op.table, &op.row_pk(), origin)?;
+            conn.prepare_cached(
+                "INSERT OR IGNORE INTO oplog_db.mesh_verified_ops (op_id, envelope_sha256)
+                SELECT p.op_id, p.verified_digest FROM oplog_db.external_row_pending_ops p
+                JOIN oplog_db.oplog o ON o.op_id = p.op_id AND o.envelope = p.envelope
+                WHERE p.op_id = ?1 AND p.verified_digest IS NOT NULL",
+            )?
+            .execute([signed.id.as_bytes().as_slice()])?;
         }
-    } else if result == RowWrite::Refused {
-        super::classify::mark_unapplied(conn, &signed.id)?;
-    } else {
+    } else if result != RowWrite::Refused {
         conn.prepare_cached(
             "UPDATE oplog_db.oplog SET table_name = ?1, row_pk = ?2, applied = 1 WHERE op_id = ?3",
         )?

@@ -249,13 +249,7 @@ impl<H: RowSyncHost> NodeRowStore<H> {
                         self.db
                             .sqlite_conn()
                             .execute_batch("SAVEPOINT mesh_replay_row")?;
-                        match replay_projection_in_txn(
-                            &self.db,
-                            signed,
-                            row,
-                            signed.order_key(),
-                            job.origin,
-                        ) {
+                        match replay_projection_in_txn(&self.db, signed, row, job.origin) {
                             Ok(ReplayProjection::Projected {
                                 applied,
                                 suppressed,

@@ -71,7 +71,7 @@ impl RowSyncHost for Database {
         unreachable!()
     }
     fn notify_thread_updated(&self, _: &str) {
-        unreachable!()
+        assert!(self.0.is_autocommit());
     }
     fn get_app_config(&self, _: &str) -> Result<Option<String>, SqliteError> {
         unreachable!()
@@ -121,17 +121,28 @@ fn seal(identity: &DeviceIdentity, clock: u64, op: &ProxyDbOp) -> SignedOp {
     .unwrap()
 }
 
+fn metadata(id: &str, state: &str) -> ProxyDbOp {
+    row(
+        "worksite_metadata",
+        &[("worksite_id", id)],
+        &[("state", state)],
+    )
+}
+
 fn store(directory: &std::path::Path) -> NodeRowStore<Database> {
     let connection = Connection::open(directory.join("rows.db")).unwrap();
     oplog_db::attach_oplog_db(&connection, &directory.join("oplog.db")).unwrap();
     oplog_db::ensure_oplog_db_schema(&connection).unwrap();
     connection.execute_batch("PRAGMA journal_mode=WAL;
-        CREATE TABLE worksite_metadata (worksite_id TEXT PRIMARY KEY, state TEXT NOT NULL);
-        CREATE TABLE app_config (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-        CREATE TABLE devices (id TEXT PRIMARY KEY);
-        CREATE TABLE worksites (id TEXT PRIMARY KEY);
-        CREATE TABLE notifications (table_name TEXT);
-        CREATE TABLE external_row_replay_queue (op_id BLOB UNIQUE, envelope BLOB, origin INTEGER, attempts INTEGER, state TEXT, retry_at INTEGER, last_error TEXT, queued_at TEXT, updated_at TEXT);").unwrap();
+        CREATE TABLE IF NOT EXISTS worksite_metadata (worksite_id TEXT PRIMARY KEY, state TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS app_config (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS worksites (id TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS notifications (table_name TEXT);
+        CREATE TABLE IF NOT EXISTS external_row_replay_queue (replay_id INTEGER PRIMARY KEY, op_id BLOB UNIQUE, envelope BLOB, origin INTEGER, attempts INTEGER, state TEXT, retry_at INTEGER, last_error TEXT, queued_at TEXT, updated_at TEXT);
+        CREATE INDEX IF NOT EXISTS idx_external_row_replay_pending ON external_row_replay_queue(retry_at,replay_id) WHERE state='pending';
+        CREATE INDEX IF NOT EXISTS idx_external_row_replay_state ON external_row_replay_queue(state,replay_id);
+        CREATE TABLE IF NOT EXISTS external_row_pending_wakes(wake_id INTEGER PRIMARY KEY, table_name TEXT,row_id TEXT,after_op_id BLOB,queued_at TEXT, UNIQUE(table_name,row_id));").unwrap();
     NodeRowStore::try_new(Database(connection)).unwrap()
 }
 
@@ -168,30 +179,23 @@ fn local_emission_logs_only_portable_avatar_values() {
 fn projection_conflicts_do_not_enter_the_relay_log() {
     let directory = tempfile::tempdir().unwrap();
     let mut store = store(directory.path());
-    store
-        .inner()
-        .sqlite_conn()
-        .execute(
-            "CREATE UNIQUE INDEX worksite_state ON worksite_metadata(state)",
-            [],
-        )
-        .unwrap();
+    let index = "CREATE UNIQUE INDEX worksite_state ON worksite_metadata(state)";
+    store.inner().sqlite_conn().execute_batch(index).unwrap();
     let identity = DeviceIdentity::generate();
     for (clock, id, state, expected) in [
         (1, "one", "ready", true),
         (2, "two", "ready", false),
         (3, "two", "done", true),
+        (1, "two", "ready", false),
     ] {
-        let op = seal(
-            &identity,
-            clock,
-            &row(
-                "worksite_metadata",
-                &[("worksite_id", id)],
-                &[("state", state)],
-            ),
-        );
+        let op = seal(&identity, clock, &metadata(id, state));
         assert_eq!(store.apply_remote(&op).unwrap(), expected);
+        if !expected {
+            assert!(store.stage_slow_remote_projection(&op).unwrap());
+            store
+                .drain_pending_wake_batch(4, Duration::from_secs(2))
+                .unwrap();
+        }
         let counts: (i64, i64) = store
             .inner()
             .sqlite_conn()
@@ -216,11 +220,7 @@ fn mixed_batch_persists_only_replicated_rows_and_retains_the_latest_identical_im
         .map(|index| {
             let id = index.to_string();
             let op = match index % 4 {
-                0 => row(
-                    "worksite_metadata",
-                    &[("worksite_id", &id)],
-                    &[("state", "ready")],
-                ),
+                0 => metadata(&id, "ready"),
                 1 => row(
                     ["devices", "worksites", "DEVICES"][(index as usize / 4) % 3],
                     &[("id", &id)],
@@ -275,11 +275,7 @@ fn mixed_batch_persists_only_replicated_rows_and_retains_the_latest_identical_im
         ).unwrap()
     };
     let previous = head(&store);
-    let selected = row(
-        "worksite_metadata",
-        &[("worksite_id", "4")],
-        &[("state", "closed")],
-    );
+    let selected = metadata("4", "closed");
     let mut partial = selected.clone();
     if let Mutation::Upsert { columns } = &mut partial.mutation {
         columns.remove(0);

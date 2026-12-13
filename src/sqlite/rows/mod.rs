@@ -74,6 +74,20 @@ pub(crate) enum RowWrite {
     Refused,
 }
 
+pub(crate) fn with_row_savepoint<T>(
+    conn: &rusqlite::Connection,
+    run: impl FnOnce() -> Result<T, SqliteError>,
+    keep: impl FnOnce(&T) -> bool,
+) -> Result<T, SqliteError> {
+    conn.execute_batch("SAVEPOINT row_candidate")?;
+    let result = run();
+    if !result.as_ref().is_ok_and(keep) {
+        conn.execute_batch("ROLLBACK TO row_candidate")?;
+    }
+    conn.execute_batch("RELEASE row_candidate")?;
+    result
+}
+
 pub fn write_row_if_newer(
     conn: &rusqlite::Connection,
     store_id: &str,
@@ -100,6 +114,13 @@ pub(crate) fn project_row_if_newer(
     let newest =
         oplog::newest_applied_in_store(conn, store_id, &op.table, &op.row_pk(), &order_key.op_id)?;
     if newest.is_some_and(|current| order_key <= current) {
+        if matches!(op.mutation, Mutation::Upsert { .. }) {
+            if with_row_savepoint(conn, || project_row(conn, op, replicated_tables), |_| false)?
+                == RowWrite::Refused
+            {
+                return Ok(RowWrite::Refused);
+            }
+        }
         return Ok(RowWrite::Unchanged);
     }
     project_row(conn, op, replicated_tables)
@@ -147,6 +168,7 @@ pub fn upsert_matches_current_row(
 struct TableSchema {
     columns: HashSet<String>,
     primary_key: Vec<String>,
+    required_columns: Vec<String>,
 }
 
 fn local_table_schema(
@@ -157,9 +179,13 @@ fn local_table_schema(
     let mut rows = statement.query([])?;
     let mut columns = HashSet::new();
     let mut primary_key = Vec::new();
+    let mut required_columns = Vec::new();
     while let Some(row) = rows.next()? {
         let name: String = row.get(1)?;
         let rank: i64 = row.get(5)?;
+        if row.get::<_, bool>(3)? && row.get_ref(4)? == ValueRef::Null {
+            required_columns.push(name.clone());
+        }
         if rank > 0 {
             primary_key.push((rank, name.clone()));
         }
@@ -168,6 +194,7 @@ fn local_table_schema(
     primary_key.sort_unstable_by_key(|(rank, _)| *rank);
     Ok(TableSchema {
         columns,
+        required_columns,
         primary_key: primary_key.into_iter().map(|(_, name)| name).collect(),
     })
 }
@@ -189,6 +216,10 @@ impl TableSchema {
         columns
             .iter()
             .all(|column| is_valid_ident(&column.name) && names.insert(column.name.as_str()))
+            && self
+                .required_columns
+                .iter()
+                .all(|name| names.contains(name.as_str()))
             && op.key.iter().all(|key| {
                 columns
                     .iter()

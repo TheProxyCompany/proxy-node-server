@@ -7,9 +7,7 @@ use super::classify::{
     classify_remote_ops, delete_pending_op, pending_op_exists, queue_pending_op,
     record_pending_dependencies, remote_op_is_complete,
 };
-use super::projection::{
-    enqueue_pending_wakes, record_projection_covered, record_projection_pending,
-};
+use super::projection::{enqueue_pending_wakes, record_projection_covered};
 use super::row::{FkSuspendGuard, stats_refresh_conversation_id, thread_conversation_id};
 use super::{
     LIVE_APPLY_WORK_QUANTUM, LegacyPendingBatch, Mutation, NodeRowStore, ORIGIN_REMOTE, ProxyDbOp,
@@ -32,16 +30,16 @@ pub(super) fn pending_ops_after(
 ) -> Result<PendingPage, SqliteError> {
     remaining_maintenance_time(deadline)?;
     let sql = if after_op_id.is_some() {
-        "SELECT pending.op_id, oplog.envelope
+        "SELECT pending.op_id, COALESCE(pending.envelope, oplog.envelope)
          FROM oplog_db.external_row_pending_ops AS pending
-         JOIN oplog_db.oplog AS oplog ON oplog.op_id = pending.op_id
+         LEFT JOIN oplog_db.oplog AS oplog ON oplog.op_id = pending.op_id
          WHERE pending.op_id > ?1
          ORDER BY pending.op_id
          LIMIT ?2"
     } else {
-        "SELECT pending.op_id, oplog.envelope
+        "SELECT pending.op_id, COALESCE(pending.envelope, oplog.envelope)
          FROM oplog_db.external_row_pending_ops AS pending
-         JOIN oplog_db.oplog AS oplog ON oplog.op_id = pending.op_id
+         LEFT JOIN oplog_db.oplog AS oplog ON oplog.op_id = pending.op_id
          ORDER BY pending.op_id
          LIMIT ?2"
     };
@@ -106,7 +104,6 @@ pub(super) fn apply_remote_op_in_txn(
     db: &impl RowSyncHost,
     op: &SignedOp,
     signed_decoded: &ProxyDbOp,
-    order_key: OrderKey,
     preclassified_novel: bool,
 ) -> Result<(bool, bool, Option<ProxyDbOp>), SqliteError> {
     let conn = db.sqlite_conn();
@@ -127,45 +124,26 @@ pub(super) fn apply_remote_op_in_txn(
         // rows roll back with it and the next startup sweep can retry safely.
         record_pending_dependencies(conn, &op.id, signed_decoded)?;
     }
-    let materialized = external_row_ids::canonicalize_remote_op(conn, signed_decoded)?
-        .map(|decoded| super::row::resolve_row(conn, decoded))
-        .transpose()?;
-    let (table, row_pk) = materialized
-        .as_ref()
-        .map(|decoded| (decoded.table.as_str(), decoded.row_pk()))
-        .unwrap_or_else(|| (signed_decoded.table.as_str(), signed_decoded.row_pk()));
     let already_logged = oplog::contains(conn, &op.id)?;
-    if !was_pending
-        && !already_logged
-        && oplog::is_covered_by_pruned_head(
-            conn,
-            crate::mesh_sync::op::STORE_ID,
-            table,
-            &row_pk,
-            order_key,
-        )?
-    {
-        return Ok((false, false, None));
-    }
-    let Some(materialized) = materialized else {
-        let inserted = oplog::append_pending(conn, op, table, &row_pk, ORIGIN_REMOTE)?;
-        if inserted {
-            queue_pending_op(conn, &op.id, signed_decoded)?;
-        }
-        return Ok((inserted, false, None));
-    };
     if already_logged && !was_pending {
-        return Ok((false, false, Some(materialized)));
+        return Ok((false, false, super::row::preview_row(conn, signed_decoded)?));
     }
-    let stats_conversation = stats_refresh_conversation_id(conn, &materialized)?;
-    let result = super::row::project_and_log_row(
+    let candidate = super::row::project_candidate(
         db,
         op,
-        &materialized,
-        order_key,
+        signed_decoded,
         ORIGIN_REMOTE,
         already_logged,
+        !was_pending && !already_logged,
     )?;
+    let (materialized, result, stats_conversation) = match candidate {
+        super::row::Candidate::Covered => return Ok((false, false, None)),
+        super::row::Candidate::Waiting => {
+            let inserted = queue_pending_op(conn, op, signed_decoded, ORIGIN_REMOTE, None)?;
+            return Ok((inserted, false, None));
+        }
+        super::row::Candidate::Evaluated(row, result, conversation) => (row, result, conversation),
+    };
     delete_pending_op(conn, &op.id)?;
     if result == crate::sqlite::rows::RowWrite::Refused {
         return Ok((false, false, None));
@@ -175,5 +153,5 @@ pub(super) fn apply_remote_op_in_txn(
         db.on_row_written_in_txn(&materialized, stats_conversation.as_deref())?;
     }
     record_projection_covered(conn, op, ORIGIN_REMOTE)?;
-    Ok((!already_logged, applied, Some(materialized)))
+    Ok((!already_logged && !was_pending, applied, Some(materialized)))
 }
