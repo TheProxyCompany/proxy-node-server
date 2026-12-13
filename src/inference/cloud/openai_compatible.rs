@@ -170,7 +170,7 @@ fn validate_key_details(body: &Value, provider: &str) -> Result<(), InferenceErr
         .effective_budget
         .as_ref()
         .filter(|budget| budget.remaining_usd.is_some_and(exhausted));
-    let (reason, reset, lifetime_usage) = match effective {
+    let (reason, reset, key_details) = match effective {
         Some(budget) if budget.scope.as_deref() != Some("key_limit") => {
             let reason = match budget.scope.as_deref() {
                 Some("workspace") => "workspace budget exhausted",
@@ -186,13 +186,18 @@ fn validate_key_details(body: &Value, provider: &str) -> Result<(), InferenceErr
             effective
                 .and_then(|budget| budget.reset_interval.as_deref())
                 .or(key.limit_reset.as_deref()),
-            key.usage.zip(key.limit),
+            Some(&key),
         ),
         _ => return Ok(()),
     };
-    let balance = match (reset.map(str::trim), lifetime_usage) {
+    let balance = match (reset.map(str::trim), key_details) {
         (Some(reset), _) if !reset.is_empty() => format!("$0.00 remaining; resets {reset}"),
-        (None, Some((usage, limit))) => format!("${usage:.2} of ${limit:.2} used"),
+        (_, Some(key)) => match key.usage.zip(key.limit) {
+            Some((usage, limit)) => {
+                format!("$0.00 remaining; ${usage:.2} of ${limit:.2} used; does not reset")
+            }
+            None => "$0.00 remaining; does not reset".into(),
+        },
         _ => "$0.00 remaining".into(),
     };
     Err(InferenceError::InsufficientQuota {
@@ -222,19 +227,29 @@ pub(super) fn api_url(
     };
     let mut url = parse_endpoint(base_url.unwrap_or(default))?;
     let raw = url.path().trim_end_matches('/');
-    let prefix = if openrouter {
+    let endpoint = if openrouter {
         let stripped = ENDPOINTS.iter().find_map(|suffix| raw.strip_suffix(suffix));
-        match stripped.unwrap_or(raw) {
-            "" if raw.is_empty() || is_openrouter_route(Some(url.as_str()), None) => "/api/v1",
-            "/api" | "/v1beta" | "/api/v1beta" => "/api/v1",
-            prefix => prefix,
+        let prefix = stripped.unwrap_or(raw);
+        if let Some(gateway) = prefix
+            .strip_suffix("/api/v1beta")
+            .or_else(|| prefix.strip_suffix("/v1beta"))
+        {
+            format!("{gateway}/api/v1/{path}")
+        } else if prefix.ends_with("/api") {
+            format!("{prefix}/v1/{path}")
+        } else if prefix.is_empty()
+            && (raw.is_empty() || url.domain().is_some_and(is_openrouter_host))
+        {
+            format!("/api/v1/{path}")
+        } else {
+            format!("{prefix}/{path}")
         }
     } else if raw.is_empty() {
-        "/v1"
+        format!("/v1/{path}")
     } else {
-        raw
+        format!("{raw}/{path}")
     };
-    url.set_path(&format!("{prefix}/{path}"));
+    url.set_path(&endpoint);
     url.set_fragment(None);
     Ok(url)
 }
