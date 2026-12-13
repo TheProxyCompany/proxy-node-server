@@ -7,15 +7,11 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::{
-    CODEX_MESH_SPEC, CODEX_PROVIDERS, mesh_load_conversations, mesh_resolve_source,
-    mesh_scan_manifests,
-};
+use super::{CODEX_MESH_SPEC, CODEX_PROVIDERS, mesh_load_conversations, mesh_resolve_source};
 use crate::chat_import::{
     CODEX_ADAPTER_ID, ChatImportAdapter, ChatImportAdapterDescriptor, ChatImportSourceKind,
-    ConversationManifest, ImportedConversation, ImportedTurn, collect_files_bounded,
-    extract_value_text, fallback_title, file_mtime_secs, normalize_role, parse_timestamp_secs,
-    preview_from_turns, stable_hash_hex, user_home_dir,
+    ImportedConversation, ImportedTurn, collect_files_bounded, extract_value_text, normalize_role,
+    parse_timestamp_secs, stable_hash_hex, user_home_dir,
 };
 
 pub struct CodexAdapter;
@@ -81,21 +77,6 @@ impl ChatImportAdapter for CodexAdapter {
         parse_codex_path(path, None)
     }
 
-    fn scan_manifests(
-        &self,
-        custom_path: Option<&Path>,
-        data_root: Option<&Path>,
-    ) -> Result<Vec<ConversationManifest>, String> {
-        mesh_scan_manifests(
-            custom_path,
-            self.default_local_path(data_root),
-            data_root,
-            CODEX_PROVIDERS,
-            &CODEX_MESH_SPEC,
-            scan_codex_path,
-        )
-    }
-
     fn load_conversations(
         &self,
         custom_path: Option<&Path>,
@@ -112,23 +93,6 @@ impl ChatImportAdapter for CodexAdapter {
             parse_codex_path,
         )
     }
-}
-
-fn scan_codex_path(path: &Path) -> Result<Vec<ConversationManifest>, String> {
-    if path.is_dir() {
-        let files = list_codex_files(path)?;
-        let mut seen_ids = HashSet::new();
-        let mut out = Vec::new();
-        for f in files {
-            if let Ok(Some(m)) = scan_codex_manifest(&f)
-                && seen_ids.insert(m.source_id.clone())
-            {
-                out.push(m);
-            }
-        }
-        return Ok(out);
-    }
-    Ok(scan_codex_manifest(path)?.into_iter().collect())
 }
 
 fn parse_codex_path(
@@ -180,113 +144,12 @@ fn is_relevant_codex_line(line: &str) -> bool {
         || (line.contains("\"response_item\"") && line.contains("\"message\""))
 }
 
-fn scan_codex_manifest(path: &Path) -> Result<Option<ConversationManifest>, String> {
-    let fallback_ts = file_mtime_secs(path);
-    let file = File::open(path).map_err(|e| format!("opening {}: {e}", path.display()))?;
-    let mut reader = BufReader::new(file);
-    let mut line = String::new();
-    let (mut session_id, mut first_ts, mut last_ts) = (None, None, fallback_ts);
-    let (mut msg_count, mut user_count, mut asst_count) = (0_usize, 0_usize, 0_usize);
-    let mut seen_ids = HashSet::new();
-    let mut last_sig: Option<(String, usize)> = None;
-    let mut sample_turns: Vec<ImportedTurn> = Vec::new();
-
-    loop {
-        line.clear();
-        if reader
-            .read_line(&mut line)
-            .map_err(|e| format!("reading {}: {e}", path.display()))?
-            == 0
-        {
-            break;
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() || !is_relevant_codex_line(trimmed) {
-            continue;
-        }
-        let Ok(record) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        let ts = parse_timestamp_secs(record.get("timestamp")).unwrap_or(fallback_ts);
-        let rec_type = record
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let payload = record.get("payload").unwrap_or(&record);
-
-        if rec_type == "session_meta" {
-            session_id = session_id.or_else(|| {
-                payload
-                    .get("session_id")
-                    .or_else(|| payload.get("id"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            });
-            first_ts.get_or_insert(ts);
-            continue;
-        }
-        let Some((item_id, role, content)) = extract_codex_turn(rec_type, payload) else {
-            continue;
-        };
-        if is_codex_boilerplate(&content) || item_id.is_some_and(|id| !seen_ids.insert(id)) {
-            continue;
-        }
-        let content_len = content.trim().len();
-        if last_sig
-            .as_ref()
-            .is_some_and(|(r, len)| r == &role && *len == content_len)
-        {
-            continue;
-        }
-        last_sig = Some((role.clone(), content_len));
-        first_ts.get_or_insert(ts);
-        last_ts = last_ts.max(ts);
-        msg_count += 1;
-        if role == "user" {
-            user_count += 1;
-        } else if role == "assistant" {
-            asst_count += 1;
-        }
-        if sample_turns.len() < 2 {
-            sample_turns.push(ImportedTurn {
-                role,
-                content,
-                timestamp: ts,
-            });
-        }
-    }
-    if msg_count == 0 {
-        return Ok(None);
-    }
-    let sid = session_id
-        .or_else(|| {
-            path.file_stem()
-                .and_then(|s| s.to_str())
-                .map(str::to_string)
-        })
-        .unwrap_or_else(|| stable_hash_hex(&path.to_string_lossy()));
-    let created_at = first_ts.unwrap_or(fallback_ts);
-    Ok(Some(ConversationManifest {
-        source_id: format!("codex:{sid}"),
-        adapter_id: CODEX_ADAPTER_ID.to_string(),
-        title: fallback_title(None, &sample_turns, "Codex Session"),
-        scope: "owner".to_string(),
-        message_count: msg_count,
-        user_message_count: user_count,
-        assistant_message_count: asst_count,
-        created_at,
-        updated_at: last_ts.max(created_at),
-        preview: preview_from_turns(&sample_turns),
-        participants: vec!["user".to_string(), "Codex".to_string()],
-    }))
-}
-
 fn parse_codex_jsonl(path: &Path) -> Result<Vec<ImportedConversation>, String> {
-    let fallback_ts = file_mtime_secs(path);
+    let mut timestamps = super::TurnTimestamps::default();
     let file = File::open(path).map_err(|e| format!("opening {}: {e}", path.display()))?;
     let mut reader = BufReader::new(file);
     let mut line = String::new();
-    let (mut session_id, mut first_ts, mut last_ts) = (None, None, fallback_ts);
+    let (mut session_id, mut first_ts) = (None, None);
     let (mut turns, mut seen_ids) = (Vec::<ImportedTurn>::new(), HashSet::new());
 
     loop {
@@ -305,7 +168,7 @@ fn parse_codex_jsonl(path: &Path) -> Result<Vec<ImportedConversation>, String> {
         let Ok(record) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
-        let ts = parse_timestamp_secs(record.get("timestamp")).unwrap_or(fallback_ts);
+        let parsed_ts = parse_timestamp_secs(record.get("timestamp"));
         let rec_type = record
             .get("type")
             .and_then(Value::as_str)
@@ -320,7 +183,10 @@ fn parse_codex_jsonl(path: &Path) -> Result<Vec<ImportedConversation>, String> {
                     .and_then(Value::as_str)
                     .map(str::to_string)
             });
-            first_ts.get_or_insert(ts);
+            if let Some(ts) = parsed_ts {
+                first_ts.get_or_insert(ts);
+                timestamps.inherit(Some(ts));
+            }
             continue;
         }
         let Some((item_id, role, content)) = extract_codex_turn(rec_type, payload) else {
@@ -338,12 +204,11 @@ fn parse_codex_jsonl(path: &Path) -> Result<Vec<ImportedConversation>, String> {
         {
             continue;
         }
-        first_ts.get_or_insert(ts);
-        last_ts = last_ts.max(ts);
+        first_ts = first_ts.or(parsed_ts);
         turns.push(ImportedTurn {
             role,
             content,
-            timestamp: ts,
+            timestamp: timestamps.inherit(parsed_ts),
         });
     }
     if turns.is_empty() {
@@ -356,6 +221,7 @@ fn parse_codex_jsonl(path: &Path) -> Result<Vec<ImportedConversation>, String> {
                 .map(str::to_string)
         })
         .unwrap_or_else(|| stable_hash_hex(&path.to_string_lossy()));
+    timestamps.fill_if_undated(&mut turns, path);
 
     Ok(vec![ImportedConversation::from_turns(
         format!("codex:{sid}"),
@@ -363,8 +229,8 @@ fn parse_codex_jsonl(path: &Path) -> Result<Vec<ImportedConversation>, String> {
         None,
         "Codex Session",
         "owner".to_string(),
-        first_ts.unwrap_or(fallback_ts),
-        last_ts,
+        first_ts.unwrap_or(0),
+        0,
         vec!["user".to_string(), "Codex".to_string()],
         turns,
     )])

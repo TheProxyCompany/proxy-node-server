@@ -10,13 +10,11 @@ use serde_json::Value;
 use super::claude_export::extract_claude_msg_text;
 use super::{
     CLAUDE_CODE_MESH_SPEC, CLAUDE_CODE_PROVIDERS, mesh_load_conversations, mesh_resolve_source,
-    mesh_scan_manifests,
 };
 use crate::chat_import::{
     CLAUDE_CODE_ADAPTER_ID, ChatImportAdapter, ChatImportAdapterDescriptor, ChatImportSourceKind,
-    ConversationManifest, ImportedConversation, ImportedTurn, collect_files_bounded,
-    fallback_title, file_mtime_secs, normalize_role, parse_timestamp_secs, preview_from_turns,
-    stable_hash_hex, user_home_dir,
+    ImportedConversation, ImportedTurn, collect_files_bounded, normalize_role,
+    parse_timestamp_secs, stable_hash_hex, user_home_dir,
 };
 
 pub struct ClaudeCodeAdapter;
@@ -87,21 +85,6 @@ impl ChatImportAdapter for ClaudeCodeAdapter {
         parse_claude_code_path(path, None)
     }
 
-    fn scan_manifests(
-        &self,
-        custom_path: Option<&Path>,
-        data_root: Option<&Path>,
-    ) -> Result<Vec<ConversationManifest>, String> {
-        mesh_scan_manifests(
-            custom_path,
-            self.default_local_path(data_root),
-            data_root,
-            CLAUDE_CODE_PROVIDERS,
-            &CLAUDE_CODE_MESH_SPEC,
-            scan_claude_code_path,
-        )
-    }
-
     fn load_conversations(
         &self,
         custom_path: Option<&Path>,
@@ -118,23 +101,6 @@ impl ChatImportAdapter for ClaudeCodeAdapter {
             parse_claude_code_path,
         )
     }
-}
-
-fn scan_claude_code_path(path: &Path) -> Result<Vec<ConversationManifest>, String> {
-    if path.is_dir() {
-        let files = list_jsonl_files(path)?;
-        let mut seen_ids = HashSet::new();
-        let mut out = Vec::new();
-        for f in files {
-            if let Ok(Some(m)) = scan_claude_code_manifest(&f)
-                && seen_ids.insert(m.source_id.clone())
-            {
-                out.push(m);
-            }
-        }
-        return Ok(out);
-    }
-    Ok(scan_claude_code_manifest(path)?.into_iter().collect())
 }
 
 fn parse_claude_code_path(
@@ -208,105 +174,12 @@ fn is_relevant_claude_line(line: &str) -> bool {
     line.contains("\"user\"") || line.contains("\"assistant\"") || line.contains("\"summary\"")
 }
 
-fn scan_claude_code_manifest(path: &Path) -> Result<Option<ConversationManifest>, String> {
-    let fallback_ts = file_mtime_secs(path);
-    let file = File::open(path).map_err(|e| format!("opening {}: {e}", path.display()))?;
-    let mut reader = BufReader::new(file);
-    let mut line = String::new();
-    let (mut session_id, mut summary_title, mut first_ts, mut last_ts) =
-        (None, None, None, fallback_ts);
-    let (mut msg_count, mut user_count, mut asst_count) = (0_usize, 0_usize, 0_usize);
-    let mut sample_turns: Vec<ImportedTurn> = Vec::new();
-
-    loop {
-        line.clear();
-        if reader
-            .read_line(&mut line)
-            .map_err(|e| format!("reading {}: {e}", path.display()))?
-            == 0
-        {
-            break;
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() || !is_relevant_claude_line(trimmed) {
-            continue;
-        }
-        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        if session_id.is_none() {
-            session_id = val
-                .get("sessionId")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-        }
-        let kind = val.get("type").and_then(Value::as_str).unwrap_or_default();
-        if kind == "summary" && summary_title.is_none() {
-            summary_title = val
-                .get("summary")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-        } else if kind == "user" || kind == "assistant" {
-            let content = extract_claude_msg_text(val.get("message").unwrap_or(&val));
-            if !content.trim().is_empty() {
-                let ts = parse_timestamp_secs(val.get("timestamp")).unwrap_or(fallback_ts);
-                first_ts.get_or_insert(ts);
-                last_ts = last_ts.max(ts);
-                let role = normalize_role(kind);
-                msg_count += 1;
-                if role == "user" {
-                    user_count += 1;
-                } else if role == "assistant" {
-                    asst_count += 1;
-                }
-                if sample_turns.len() < 2 {
-                    sample_turns.push(ImportedTurn {
-                        role,
-                        content,
-                        timestamp: ts,
-                    });
-                }
-            }
-        }
-    }
-    if msg_count == 0 {
-        return Ok(None);
-    }
-    let sid = session_id
-        .or_else(|| {
-            path.file_stem()
-                .and_then(|s| s.to_str())
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        })
-        .unwrap_or_else(|| stable_hash_hex(&path.to_string_lossy()));
-    let created_at = first_ts.unwrap_or(fallback_ts);
-    Ok(Some(ConversationManifest {
-        source_id: format!("claude_code:{sid}"),
-        adapter_id: CLAUDE_CODE_ADAPTER_ID.to_string(),
-        title: fallback_title(
-            summary_title.as_deref(),
-            &sample_turns,
-            "Claude Code Session",
-        ),
-        scope: "owner".to_string(),
-        message_count: msg_count,
-        user_message_count: user_count,
-        assistant_message_count: asst_count,
-        created_at,
-        updated_at: last_ts.max(created_at),
-        preview: preview_from_turns(&sample_turns),
-        participants: vec!["user".to_string(), "Claude Code".to_string()],
-    }))
-}
-
 fn parse_claude_code_jsonl(path: &Path) -> Result<Vec<ImportedConversation>, String> {
-    let fallback_ts = file_mtime_secs(path);
+    let mut timestamps = super::TurnTimestamps::default();
     let file = File::open(path).map_err(|e| format!("opening {}: {e}", path.display()))?;
     let mut reader = BufReader::new(file);
     let mut line = String::new();
-    let (mut session_id, mut summary_title, mut first_ts, mut last_ts) =
-        (None, None, None, fallback_ts);
+    let (mut session_id, mut summary_title) = (None, None);
     let mut turns = Vec::new();
 
     loop {
@@ -340,13 +213,10 @@ fn parse_claude_code_jsonl(path: &Path) -> Result<Vec<ImportedConversation>, Str
         } else if kind == "user" || kind == "assistant" {
             let content = extract_claude_msg_text(val.get("message").unwrap_or(&val));
             if !content.trim().is_empty() {
-                let ts = parse_timestamp_secs(val.get("timestamp")).unwrap_or(fallback_ts);
-                first_ts.get_or_insert(ts);
-                last_ts = last_ts.max(ts);
                 turns.push(ImportedTurn {
                     role: normalize_role(kind),
                     content,
-                    timestamp: ts,
+                    timestamp: timestamps.inherit(parse_timestamp_secs(val.get("timestamp"))),
                 });
             }
         }
@@ -362,6 +232,7 @@ fn parse_claude_code_jsonl(path: &Path) -> Result<Vec<ImportedConversation>, Str
     let sid = session_id
         .or(stem)
         .unwrap_or_else(|| stable_hash_hex(&path.to_string_lossy()));
+    timestamps.fill_if_undated(&mut turns, path);
 
     Ok(vec![ImportedConversation::from_turns(
         format!("claude_code:{sid}"),
@@ -369,8 +240,8 @@ fn parse_claude_code_jsonl(path: &Path) -> Result<Vec<ImportedConversation>, Str
         summary_title.as_deref(),
         "Claude Code Session",
         "owner".to_string(),
-        first_ts.unwrap_or(fallback_ts),
-        last_ts,
+        0,
+        0,
         vec!["user".to_string(), "Claude Code".to_string()],
         turns,
     )])

@@ -237,10 +237,9 @@ fn parse_generic_jsonl_file(
     path: &Path,
     rel_key: Option<&str>,
 ) -> Result<Option<ImportedConversation>, String> {
-    let fallback_ts = file_mtime_secs(path);
+    let mut timestamps = super::TurnTimestamps::default();
     let raw = fs::read_to_string(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
-    let (mut turns, mut first_ts, mut last_ts, mut explicit_id, mut explicit_title) =
-        (Vec::new(), None, fallback_ts, None, None);
+    let (mut turns, mut explicit_id, mut explicit_title) = (Vec::new(), None, None);
 
     for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
@@ -277,14 +276,11 @@ fn parse_generic_jsonl_file(
                 v.get("timestamp")
                     .or_else(|| v.get("at"))
                     .or_else(|| v.get("created_at")),
-            )
-            .unwrap_or(fallback_ts);
-            first_ts.get_or_insert(ts);
-            last_ts = last_ts.max(ts);
+            );
             turns.push(ImportedTurn {
                 role,
                 content,
-                timestamp: ts,
+                timestamp: timestamps.inherit(ts),
             });
         }
     }
@@ -298,6 +294,7 @@ fn parse_generic_jsonl_file(
     let slug = explicit_id
         .or_else(|| rel_key.map(sanitize_slug))
         .unwrap_or_else(|| sanitize_slug(stem));
+    timestamps.fill_if_undated(&mut turns, path);
     let key = if slug.is_empty() {
         stable_hash_hex(&turns[0].content)
     } else {
@@ -309,8 +306,8 @@ fn parse_generic_jsonl_file(
         explicit_title.as_deref(),
         stem,
         "owner".to_string(),
-        first_ts.unwrap_or(fallback_ts),
-        last_ts,
+        0,
+        0,
         vec!["user".to_string(), "assistant".to_string()],
         turns,
     )))

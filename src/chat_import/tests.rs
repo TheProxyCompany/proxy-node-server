@@ -3,74 +3,13 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use flate2::Compression;
-use flate2::write::DeflateEncoder;
 use tempfile::tempdir;
 
 use super::*;
 
-fn build_single_file_zip(entry_name: &str, payload: &[u8], deflate: bool) -> Vec<u8> {
-    let (method, compressed) = if deflate {
-        let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
-        enc.write_all(payload).expect("deflate write");
-        (8_u16, enc.finish().expect("deflate finish"))
-    } else {
-        (0_u16, payload.to_vec())
-    };
-    let name_bytes = entry_name.as_bytes();
-    let mut out = Vec::new();
-
-    // Local file header
-    out.extend_from_slice(&0x0403_4b50_u32.to_le_bytes());
-    out.extend_from_slice(&20_u16.to_le_bytes());
-    out.extend_from_slice(&0_u16.to_le_bytes());
-    out.extend_from_slice(&method.to_le_bytes());
-    out.extend_from_slice(&0_u16.to_le_bytes());
-    out.extend_from_slice(&0_u16.to_le_bytes());
-    out.extend_from_slice(&0_u32.to_le_bytes());
-    out.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-    out.extend_from_slice(&0_u16.to_le_bytes());
-    out.extend_from_slice(name_bytes);
-    out.extend_from_slice(&compressed);
-
-    let cd_offset = out.len() as u32;
-    // Central directory file header
-    out.extend_from_slice(&0x0201_4b50_u32.to_le_bytes());
-    out.extend_from_slice(&20_u16.to_le_bytes());
-    out.extend_from_slice(&20_u16.to_le_bytes());
-    out.extend_from_slice(&0_u16.to_le_bytes());
-    out.extend_from_slice(&method.to_le_bytes());
-    out.extend_from_slice(&0_u16.to_le_bytes());
-    out.extend_from_slice(&0_u16.to_le_bytes());
-    out.extend_from_slice(&0_u32.to_le_bytes());
-    out.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-    out.extend_from_slice(&0_u16.to_le_bytes());
-    out.extend_from_slice(&0_u16.to_le_bytes());
-    out.extend_from_slice(&0_u16.to_le_bytes());
-    out.extend_from_slice(&0_u16.to_le_bytes());
-    out.extend_from_slice(&0_u32.to_le_bytes());
-    out.extend_from_slice(&0_u32.to_le_bytes());
-    out.extend_from_slice(name_bytes);
-    let cd_size = (out.len() as u32) - cd_offset;
-
-    // End of central directory
-    out.extend_from_slice(&0x0605_4b50_u32.to_le_bytes());
-    out.extend_from_slice(&0_u16.to_le_bytes());
-    out.extend_from_slice(&0_u16.to_le_bytes());
-    out.extend_from_slice(&1_u16.to_le_bytes());
-    out.extend_from_slice(&1_u16.to_le_bytes());
-    out.extend_from_slice(&cd_size.to_le_bytes());
-    out.extend_from_slice(&cd_offset.to_le_bytes());
-    out.extend_from_slice(&0_u16.to_le_bytes());
-    out
-}
+use super::fixtures::build_single_file_zip;
 
 #[test]
 fn builtin_registry_exposes_all_seven_descriptors() {
@@ -106,11 +45,11 @@ fn chatgpt_zip_inventory_and_selective_load() {
         {
             "id": "conv-alpha",
             "title": "Rust Mesh Architecture",
-            "create_time": 1_700_000_000.0,
-            "update_time": 1_700_000_120.0,
+            "create_time": 0.0,
             "current_node": "n2",
             "mapping": {
                 "root": { "id": "root", "parent": null, "message": null },
+                "other": { "parent": "root", "message": {"content": "Other branch", "update_time": 2_000_000_000} },
                 "n1": {
                     "id": "n1",
                     "parent": "root",
@@ -126,6 +65,7 @@ fn chatgpt_zip_inventory_and_selective_load() {
                     "message": {
                         "author": { "role": "assistant" },
                         "create_time": 1_700_000_050.0,
+                        "update_time": 1_700_000_120.0,
                         "content": { "parts": ["Use HLC horizons per peer."] }
                     }
                 }
@@ -169,6 +109,11 @@ fn chatgpt_zip_inventory_and_selective_load() {
     assert_eq!(loaded[0].turns.len(), 2);
     assert_eq!(loaded[0].turns[0].role, "user");
     assert_eq!(loaded[0].turns[1].role, "assistant");
+    assert_eq!(
+        (loaded[0].created_at, loaded[0].updated_at),
+        (0, 1_700_000_120)
+    );
+    assert_eq!(loaded[0].turns[1].timestamp, 1_700_000_120);
 }
 
 #[test]
@@ -180,11 +125,10 @@ fn claude_export_claude_code_codex_and_markdown_adapters_parse_cleanly() {
     let claude_json = serde_json::json!([{
         "uuid": "cl-1",
         "name": "Anthropic Design Chat",
-        "created_at": "2026-11-10T14:30:00Z",
-        "updated_at": "2026-11-10T14:35:00Z",
         "chat_messages": [
-            { "sender": "human", "text": "Design a clean trait.", "created_at": "2026-11-10T14:30:05Z" },
-            { "sender": "assistant", "content": [{ "type": "text", "text": "Keep descriptors serializable." }], "created_at": "2026-11-10T14:31:00Z" }
+            { "sender": "human", "text": "Design a clean trait." },
+            { "sender": "assistant", "content": [{ "type": "text", "text": "Keep descriptors serializable." }], "created_at": "", "updated_at": 300 },
+            { "sender": "system", "text": "Ignored", "updated_at": 999 }
         ]
     }]);
     let claude_zip = dir.path().join("claude.zip");
@@ -203,14 +147,20 @@ fn claude_export_claude_code_codex_and_markdown_adapters_parse_cleanly() {
     assert_eq!(claude_convs.len(), 1);
     assert_eq!(claude_convs[0].source_id, "claude_export:cl-1");
     assert_eq!(claude_convs[0].message_count, 2);
+    assert_eq!(
+        (claude_convs[0].created_at, claude_convs[0].updated_at),
+        (300, 300)
+    );
+    assert_eq!(claude_convs[0].turns[0].timestamp, 300);
 
     // 2. Claude Code local store directory
     let cc_dir = dir.path().join(".claude").join("projects").join("repo-a");
     fs::create_dir_all(&cc_dir).expect("mkdir cc");
     let cc_jsonl = [
         serde_json::json!({ "type": "summary", "summary": "Fix sync loop", "sessionId": "sess-77" }).to_string(),
-        serde_json::json!({ "type": "user", "sessionId": "sess-77", "timestamp": "2026-11-11T10:00:00Z", "message": { "content": "Inspect sync loop" } }).to_string(),
-        serde_json::json!({ "type": "assistant", "sessionId": "sess-77", "timestamp": "2026-11-11T10:00:10Z", "message": { "content": [{ "type": "text", "text": "Found retry bug." }] } }).to_string(),
+        serde_json::json!({ "type": "user", "sessionId": "sess-77", "message": { "content": "Inspect sync loop" } }).to_string(),
+        serde_json::json!({ "type": "assistant", "sessionId": "sess-77", "timestamp": 200, "message": { "content": [{ "type": "text", "text": "Found retry bug." }] } }).to_string(),
+        serde_json::json!({ "type": "user", "message": { "content": "Retry now" } }).to_string(),
     ]
     .join("\n");
     fs::write(cc_dir.join("sess-77.jsonl"), cc_jsonl).expect("write cc jsonl");
@@ -220,15 +170,18 @@ fn claude_export_claude_code_codex_and_markdown_adapters_parse_cleanly() {
     assert_eq!(cc_convs.len(), 1);
     assert_eq!(cc_convs[0].source_id, "claude_code:sess-77");
     assert_eq!(cc_convs[0].title, "Fix sync loop");
+    assert_eq!(cc_convs[0].updated_at, 200);
+    assert_eq!(cc_convs[0].turns[0].timestamp, 0);
+    assert_eq!(cc_convs[0].turns[2].timestamp, 200);
 
     // 3. Codex CLI session JSONL (with boilerplate + duplicate item filtering)
     let codex_file = dir.path().join("rollout-1.jsonl");
     let codex_lines = [
-        serde_json::json!({ "type": "session_meta", "timestamp": "2026-11-11T12:00:00Z", "payload": { "session_id": "cx-9" } }).to_string(),
+        serde_json::json!({ "type": "session_meta", "payload": { "session_id": "cx-9" } }).to_string(),
         serde_json::json!({ "type": "response_item", "timestamp": "2026-11-11T12:00:01Z", "payload": { "id": "m0", "type": "message", "role": "user", "content": "<environment_context>skip</environment_context>" } }).to_string(),
         serde_json::json!({ "type": "response_item", "timestamp": "2026-11-11T12:00:02Z", "payload": { "id": "m1", "type": "message", "role": "user", "content": "Ship adapter tests" } }).to_string(),
         serde_json::json!({ "type": "response_item", "timestamp": "2026-11-11T12:00:02Z", "payload": { "id": "m1", "type": "message", "role": "user", "content": "Ship adapter tests" } }).to_string(),
-        serde_json::json!({ "type": "event_msg", "timestamp": "2026-11-11T12:00:08Z", "payload": { "id": "m2", "type": "agent_message", "message": "All green." } }).to_string(),
+        serde_json::json!({ "type": "event_msg", "payload": { "id": "m2", "type": "agent_message", "message": "All green." } }).to_string(),
     ]
     .join("\n");
     fs::write(&codex_file, codex_lines).expect("write codex");
@@ -238,6 +191,8 @@ fn claude_export_claude_code_codex_and_markdown_adapters_parse_cleanly() {
     assert_eq!(codex_convs.len(), 1);
     assert_eq!(codex_convs[0].source_id, "codex:cx-9");
     assert_eq!(codex_convs[0].message_count, 2);
+    assert_eq!(codex_convs[0].updated_at, codex_convs[0].turns[1].timestamp);
+    assert_eq!(codex_convs[0].updated_at, codex_convs[0].turns[0].timestamp);
 
     // 4. Markdown + JSONL folder
     let notes_dir = dir.path().join("notes");
@@ -249,13 +204,18 @@ fn claude_export_claude_code_codex_and_markdown_adapters_parse_cleanly() {
     .expect("write md");
     fs::write(
         notes_dir.join("log.jsonl"),
-        "{\"conversation_id\":\"j1\",\"title\":\"Quick Log\",\"role\":\"user\",\"content\":\"Hello\",\"timestamp\":1700000900}\n",
+        "{\"conversation_id\":\"j1\",\"title\":\"Quick Log\",\"role\":\"user\",\"content\":\"Hello\",\"timestamp\":200}\n{\"content\":\"Undated\"}\n",
     )
     .expect("write jsonl");
     let md_convs = reg
         .load_conversations("markdown_jsonl", Some(&notes_dir), None, None)
         .expect("load markdown_jsonl");
     assert_eq!(md_convs.len(), 2);
+    let log = md_convs
+        .iter()
+        .find(|item| item.source_id == "jsonl:j1")
+        .unwrap();
+    assert_eq!(log.updated_at, 200);
 }
 
 #[cfg(feature = "sqlite")]
@@ -272,10 +232,10 @@ fn hermes_and_proxy_threads_sqlite_stores_scan_and_overview() {
         let conn = rusqlite::Connection::open(prof_dir.join("state.db")).expect("open state.db");
         conn.execute_batch(
             "CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, started_at TEXT, ended_at TEXT);
-             CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, timestamp TEXT);
-             INSERT INTO sessions VALUES ('h-1', 'Triage Run', '2026-11-12T08:00:00Z', '2026-11-12T08:05:00Z');
-             INSERT INTO messages VALUES (1, 'h-1', 'user', 'Check open PRs', '2026-11-12T08:00:10Z');
-             INSERT INTO messages VALUES (2, 'h-1', 'assistant', '3 PRs ready.', '2026-11-12T08:01:00Z');",
+             CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, timestamp TEXT, updated_at TEXT);
+             INSERT INTO sessions VALUES ('h-1', 'Triage Run', NULL, NULL);
+             INSERT INTO messages VALUES (1, 'h-1', 'user', 'Check open PRs', NULL, NULL);
+             INSERT INTO messages VALUES (2, 'h-1', 'assistant', '3 PRs ready.', '0', '300');",
         )
         .expect("seed hermes state.db");
     }
@@ -284,7 +244,7 @@ fn hermes_and_proxy_threads_sqlite_stores_scan_and_overview() {
             .expect("open memory_store.db");
         conn.execute_batch(
             "CREATE TABLE facts (id INTEGER PRIMARY KEY, category TEXT, content TEXT, created_at TEXT);
-             INSERT INTO facts VALUES (1, 'prefs', 'Prefers concise Rust modules', '2026-11-12T09:00:00Z');",
+             INSERT INTO facts VALUES (1, 'prefs', 'Prefers concise Rust modules', '200'), (2, 'prefs', 'Undated', NULL);",
         )
         .expect("seed hermes facts");
     }
@@ -292,7 +252,15 @@ fn hermes_and_proxy_threads_sqlite_stores_scan_and_overview() {
         .scan_adapter("hermes", Some(&hermes_root), None)
         .expect("scan hermes");
     assert_eq!(hermes_inv.conversation_count, 2);
-    assert_eq!(hermes_inv.total_message_count, 3);
+    assert_eq!(hermes_inv.total_message_count, 4);
+    assert_eq!(
+        (
+            hermes_inv.conversations[0].created_at,
+            hermes_inv.conversations[0].updated_at
+        ),
+        (0, 300)
+    );
+    assert_eq!(hermes_inv.conversations.last().unwrap().updated_at, 200);
 
     // Build Local Proxy proxy.db with direct + party scopes
     let proxy_root = dir.path().join("proxy-data");
@@ -303,9 +271,10 @@ fn hermes_and_proxy_threads_sqlite_stores_scan_and_overview() {
             "CREATE TABLE conversations (id TEXT PRIMARY KEY, title TEXT, kind TEXT, archived INTEGER, created_at TEXT, updated_at TEXT);
              CREATE TABLE conversation_participants (id TEXT PRIMARY KEY, conversation_id TEXT, participant_name TEXT, agent_id TEXT, role TEXT);
              CREATE TABLE items (id TEXT PRIMARY KEY, conversation_id TEXT, type TEXT, role TEXT, content TEXT, created_at TEXT);
-             INSERT INTO conversations VALUES ('proxy.direct.main', 'Direct Thread', 'direct', 0, '2026-11-12T10:00:00Z', '2026-11-12T10:05:00Z');
+             INSERT INTO conversations VALUES ('proxy.direct.main', 'Direct Thread', 'direct', 0, NULL, NULL);
              INSERT INTO conversations VALUES ('party.ops-room', 'Ops Room', 'party', 0, '2026-11-12T11:00:00Z', '2026-11-12T11:05:00Z');
-             INSERT INTO items VALUES ('i1', 'proxy.direct.main', 'message', 'user', 'Status report?', '2026-11-12T10:01:00Z');
+             INSERT INTO items VALUES ('i1', 'proxy.direct.main', 'message', 'user', 'Status report?', '300');
+             INSERT INTO items VALUES ('i3', 'proxy.direct.main', 'event', 'user', 'Ignored', '999');
              INSERT INTO items VALUES ('i2', 'party.ops-room', 'message', 'assistant', 'Deploying mesh.', '2026-11-12T11:01:00Z');",
         )
         .expect("seed proxy.db");
@@ -328,6 +297,7 @@ fn hermes_and_proxy_threads_sqlite_stores_scan_and_overview() {
     assert_eq!(pt_convs.len(), 2);
     assert_eq!(pt_convs[0].scope, "party:ops-room");
     assert_eq!(pt_convs[1].scope, "owner");
+    assert_eq!((pt_convs[1].created_at, pt_convs[1].updated_at), (300, 300));
 }
 
 #[test]

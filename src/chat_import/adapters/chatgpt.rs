@@ -5,10 +5,11 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use super::SourceTurns;
 use super::zip::{read_bounded_file, read_zip_entries_from_path, sniff_zip_entries_from_path};
 use crate::chat_import::{
     CHATGPT_ADAPTER_ID, ChatImportAdapter, ChatImportAdapterDescriptor, ChatImportSourceKind,
-    ImportedConversation, ImportedTurn, extract_value_text, file_mtime_secs, normalize_role,
+    ImportedConversation, extract_value_text, file_mtime_secs, normalize_role,
     parse_timestamp_secs, read_sniff_head, stable_hash_hex,
 };
 
@@ -67,12 +68,12 @@ impl ChatImportAdapter for ChatGptAdapter {
     }
 
     fn parse_conversations(&self, path: &Path) -> Result<Vec<ImportedConversation>, String> {
-        let fallback_ts = file_mtime_secs(path);
         let target = if path.is_dir() {
             path.join("conversations.json")
         } else {
             path.to_path_buf()
         };
+        let fallback_ts = file_mtime_secs(&target);
         if read_sniff_head(&target)?.starts_with(b"PK\x03\x04") {
             let mut out = Vec::new();
             read_zip_entries_from_path(&target, is_conv_json_name, |_, payload| {
@@ -114,21 +115,22 @@ fn parse_conversations_bytes(
 }
 
 fn parse_single_conversation(conv: &Value, fallback_ts: u64) -> Option<ImportedConversation> {
-    let created_at = parse_timestamp_secs(conv.get("create_time")).unwrap_or(fallback_ts);
-    let updated_at = parse_timestamp_secs(conv.get("update_time")).unwrap_or(created_at);
-    let turns = if let Some(mapping) = conv.get("mapping").and_then(Value::as_object) {
+    let created = parse_timestamp_secs(conv.get("create_time"));
+    let updated = parse_timestamp_secs(conv.get("update_time"));
+    let mut source = SourceTurns::default();
+    if let Some(mapping) = conv.get("mapping").and_then(Value::as_object) {
         extract_mapping_turns(
             mapping,
             conv.get("current_node").and_then(Value::as_str),
-            created_at,
-        )
+            created.or(updated),
+            &mut source,
+        );
     } else if let Some(msgs) = conv.get("messages").and_then(Value::as_array) {
-        msgs.iter()
-            .filter_map(|m| extract_msg_turn(m, created_at))
-            .collect()
-    } else {
-        Vec::new()
-    };
+        for message in msgs {
+            extract_msg_turn(message, &mut source);
+        }
+    }
+    let (dates, turns) = source.resolve(created, updated, fallback_ts);
     if turns.is_empty() {
         return None;
     }
@@ -147,19 +149,18 @@ fn parse_single_conversation(conv: &Value, fallback_ts: u64) -> Option<ImportedC
                 conv.get("title")
                     .and_then(Value::as_str)
                     .unwrap_or_default(),
-                created_at,
+                dates.0,
                 turns[0].content
             ))
         ),
     };
-    Some(ImportedConversation::from_turns(
+    Some(ImportedConversation::from_dated_turns(
         source_id,
         CHATGPT_ADAPTER_ID,
         conv.get("title").and_then(Value::as_str),
         "ChatGPT Conversation",
         "owner".to_string(),
-        created_at,
-        updated_at,
+        dates,
         vec!["user".to_string(), "ChatGPT".to_string()],
         turns,
     ))
@@ -168,8 +169,9 @@ fn parse_single_conversation(conv: &Value, fallback_ts: u64) -> Option<ImportedC
 fn extract_mapping_turns(
     mapping: &serde_json::Map<String, Value>,
     current_node: Option<&str>,
-    default_ts: u64,
-) -> Vec<ImportedTurn> {
+    default_ts: Option<u64>,
+    source: &mut SourceTurns,
+) {
     let ordered_ids = if let Some(leaf) = current_node.filter(|id| mapping.contains_key(*id)) {
         let (mut chain, mut seen, mut cur) = (Vec::new(), HashSet::new(), Some(leaf));
         while let Some(id) = cur {
@@ -191,25 +193,26 @@ fn extract_mapping_turns(
                 .get(k)
                 .and_then(|n| n.get("message"))
                 .and_then(|m| parse_timestamp_secs(m.get("create_time")))
-                .unwrap_or(default_ts)
+                .or(default_ts)
         });
         ids
     };
-    ordered_ids
+    for message in ordered_ids
         .into_iter()
         .filter_map(|id| mapping.get(&id).and_then(|n| n.get("message")))
         .filter(|m| !m.is_null())
-        .filter_map(|m| extract_msg_turn(m, default_ts))
-        .collect()
+    {
+        extract_msg_turn(message, source);
+    }
 }
 
-fn extract_msg_turn(msg: &Value, default_ts: u64) -> Option<ImportedTurn> {
+fn extract_msg_turn(msg: &Value, source: &mut SourceTurns) {
     if msg
         .pointer("/metadata/is_visually_hidden_from_conversation")
         .and_then(Value::as_bool)
         == Some(true)
     {
-        return None;
+        return;
     }
     let role_raw = msg
         .pointer("/author/role")
@@ -218,20 +221,20 @@ fn extract_msg_turn(msg: &Value, default_ts: u64) -> Option<ImportedTurn> {
         .unwrap_or("user");
     let role = normalize_role(role_raw);
     if role == "system" {
-        return None;
+        return;
     }
     let content = msg
         .get("content")
         .map(extract_value_text)
         .unwrap_or_default();
     if content.trim().is_empty() {
-        return None;
+        return;
     }
-    let timestamp = parse_timestamp_secs(msg.get("create_time").or_else(|| msg.get("timestamp")))
-        .unwrap_or(default_ts);
-    Some(ImportedTurn {
+    source.push(
         role,
         content,
-        timestamp,
-    })
+        parse_timestamp_secs(msg.get("create_time"))
+            .or_else(|| parse_timestamp_secs(msg.get("timestamp"))),
+        parse_timestamp_secs(msg.get("update_time")),
+    );
 }

@@ -10,10 +10,11 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use super::SourceTurns;
 use super::zip::{read_bounded_file, read_zip_entries_from_path, sniff_zip_entries_from_path};
 use crate::chat_import::{
     CLAUDE_EXPORT_ADAPTER_ID, ChatImportAdapter, ChatImportAdapterDescriptor, ChatImportSourceKind,
-    ImportedConversation, ImportedTurn, extract_value_text, file_mtime_secs, normalize_role,
+    ImportedConversation, extract_value_text, file_mtime_secs, normalize_role,
     parse_timestamp_secs, read_sniff_head, stable_hash_hex,
 };
 
@@ -58,7 +59,6 @@ impl ChatImportAdapter for ClaudeExportAdapter {
     }
 
     fn parse_conversations(&self, path: &Path) -> Result<Vec<ImportedConversation>, String> {
-        let fallback_ts = file_mtime_secs(path);
         let files = if path.is_dir() {
             export_files_in(path)?
         } else {
@@ -67,6 +67,7 @@ impl ChatImportAdapter for ClaudeExportAdapter {
         let mut out = Vec::new();
         let mut matched = false;
         for file in files {
+            let fallback_ts = file_mtime_secs(&file);
             let mut parse = |name: &str, bytes: &[u8]| {
                 out.extend(parse_anthropic_json(name, bytes, fallback_ts)?);
                 Ok(())
@@ -196,7 +197,8 @@ fn dedupe_conversations(items: Vec<ImportedConversation>) -> Vec<ImportedConvers
     let mut out: Vec<ImportedConversation> = Vec::with_capacity(items.len());
     for item in items {
         if let Some(&idx) = index_by_id.get(&item.source_id) {
-            if item.updated_at > out[idx].updated_at {
+            if (item.updated_at, item.message_count) > (out[idx].updated_at, out[idx].message_count)
+            {
                 out[idx] = item;
             }
         } else {
@@ -235,30 +237,32 @@ fn parse_anthropic_json(
             ));
             continue;
         };
-        let created_at = parse_timestamp_secs(conv.get("created_at")).unwrap_or(fallback_ts);
-        let updated_at = parse_timestamp_secs(conv.get("updated_at")).unwrap_or(created_at);
-        let turns: Vec<ImportedTurn> = msgs
-            .iter()
-            .filter_map(|m| {
-                let role = normalize_role(
-                    m.get("sender")
-                        .or_else(|| m.get("role"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("human"),
-                );
-                if role == "system" {
-                    return None;
+        let mut source = SourceTurns::default();
+        for message in msgs {
+            let role = normalize_role(
+                message
+                    .get("sender")
+                    .or_else(|| message.get("role"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("human"),
+            );
+            if role != "system" {
+                let content = extract_claude_msg_text(message);
+                if !content.trim().is_empty() {
+                    source.push(
+                        role,
+                        content,
+                        parse_timestamp_secs(message.get("created_at")),
+                        parse_timestamp_secs(message.get("updated_at")),
+                    );
                 }
-                let content = extract_claude_msg_text(m);
-                let ts = parse_timestamp_secs(m.get("created_at").or_else(|| m.get("updated_at")))
-                    .unwrap_or(created_at);
-                (!content.trim().is_empty()).then_some(ImportedTurn {
-                    role,
-                    content,
-                    timestamp: ts,
-                })
-            })
-            .collect();
+            }
+        }
+        let (dates, turns) = source.resolve(
+            parse_timestamp_secs(conv.get("created_at")),
+            parse_timestamp_secs(conv.get("updated_at")),
+            fallback_ts,
+        );
         if turns.is_empty() {
             continue;
         }
@@ -272,21 +276,20 @@ fn parse_anthropic_json(
             Some(id) => format!("claude_export:{id}"),
             None => format!(
                 "claude_export:{}",
-                stable_hash_hex(&format!("{created_at}:{}", turns[0].content))
+                stable_hash_hex(&format!("{}:{}", dates.0, turns[0].content))
             ),
         };
         let raw_name = conv
             .get("name")
             .or_else(|| conv.get("title"))
             .and_then(Value::as_str);
-        out.push(ImportedConversation::from_turns(
+        out.push(ImportedConversation::from_dated_turns(
             source_id,
             CLAUDE_EXPORT_ADAPTER_ID,
             raw_name,
             "Claude Conversation",
             "owner".to_string(),
-            created_at,
-            updated_at,
+            dates,
             vec!["user".to_string(), "Claude".to_string()],
             turns,
         ));
@@ -325,21 +328,13 @@ fn parse_project(
             .filter(|s| !s.is_empty())
     }
     let parsed_created_at = parse_timestamp_secs(project.get("created_at"));
-    let created_at = parsed_created_at.unwrap_or(fallback_ts);
-    let updated_at = parse_timestamp_secs(project.get("updated_at")).unwrap_or(created_at);
-    let turn = |role: &str, label: &str, body: &str, timestamp: u64| ImportedTurn {
-        role: role.to_string(),
-        content: format!("{label}\n\n{body}"),
-        timestamp,
-    };
-
-    let mut turns = Vec::new();
+    let mut source = SourceTurns::default();
     for (key, label) in [
         ("description", "Project description"),
         ("prompt_template", "Project instructions"),
     ] {
         if let Some(body) = text(project, key) {
-            turns.push(turn("user", label, body, created_at));
+            source.push("user".into(), format!("{label}\n\n{body}"), None, None);
         }
     }
     for doc in project
@@ -355,16 +350,18 @@ fn parse_project(
             .into_iter()
             .find_map(|key| text(doc, key))
             .unwrap_or("Untitled");
-        let timestamp =
-            parse_timestamp_secs(doc.get("created_at").or_else(|| doc.get("updated_at")))
-                .unwrap_or(created_at);
-        turns.push(turn(
-            "note",
-            &format!("Project knowledge: {filename}"),
-            content,
-            timestamp,
-        ));
+        source.push(
+            "note".into(),
+            format!("Project knowledge: {filename}\n\n{content}"),
+            parse_timestamp_secs(doc.get("created_at")),
+            parse_timestamp_secs(doc.get("updated_at")),
+        );
     }
+    let (dates, turns) = source.resolve(
+        parsed_created_at,
+        parse_timestamp_secs(project.get("updated_at")),
+        fallback_ts,
+    );
     if turns.is_empty() {
         return None;
     }
@@ -382,14 +379,13 @@ fn parse_project(
             ))
         ),
     };
-    Some(ImportedConversation::from_turns(
+    Some(ImportedConversation::from_dated_turns(
         source_id,
         CLAUDE_EXPORT_ADAPTER_ID,
         Some(name.unwrap_or("Claude Project")),
         "Claude Project",
         "owner".to_string(),
-        created_at,
-        updated_at,
+        dates,
         vec!["owner".to_string()],
         turns,
     ))

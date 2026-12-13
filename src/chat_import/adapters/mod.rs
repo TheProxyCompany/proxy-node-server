@@ -14,8 +14,8 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::chat_import::{
-    CLAUDE_CODE_ADAPTER_ID, CODEX_ADAPTER_ID, ConversationManifest, HERMES_ADAPTER_ID,
-    ImportedConversation, PROXY_THREADS_ADAPTER_ID,
+    CLAUDE_CODE_ADAPTER_ID, CODEX_ADAPTER_ID, HERMES_ADAPTER_ID, ImportedConversation,
+    ImportedTurn, PROXY_THREADS_ADAPTER_ID, file_mtime_secs,
 };
 
 #[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
@@ -124,14 +124,108 @@ pub(crate) const CODEX_MESH_SPEC: ProxyDbAdapterSpec = ProxyDbAdapterSpec {
     make_source_id: codex_proxy_source_id,
 };
 
+#[derive(Default)]
+struct SourceTurns {
+    turns: Vec<ImportedTurn>,
+    earliest: Option<u64>,
+    latest: Option<u64>,
+    undated: Vec<usize>,
+}
+
+impl SourceTurns {
+    fn push(&mut self, role: String, content: String, created: Option<u64>, updated: Option<u64>) {
+        let timestamp = created.max(updated);
+        if let Some(start) = created.or(updated) {
+            self.earliest = Some(self.earliest.map_or(start, |prev| prev.min(start)));
+            self.latest = self.latest.max(timestamp);
+        } else {
+            self.undated.push(self.turns.len());
+        }
+        self.turns.push(ImportedTurn {
+            role,
+            content,
+            timestamp: timestamp.unwrap_or(0),
+        });
+    }
+
+    fn resolve(
+        mut self,
+        created: Option<u64>,
+        updated: Option<u64>,
+        fallback: u64,
+    ) -> ((u64, u64), Vec<ImportedTurn>) {
+        let start = created.or(self.earliest).or(updated).unwrap_or(fallback);
+        let end = created.max(updated).max(self.latest).unwrap_or(start);
+        for index in self.undated {
+            self.turns[index].timestamp = start;
+        }
+        ((start, end), self.turns)
+    }
+}
+
 #[cfg(feature = "sqlite")]
-pub(crate) fn has_sqlite_table(conn: &rusqlite::Connection, name: &str) -> bool {
+fn sql_date(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Option<u64>> {
+    Ok(row
+        .get::<_, Option<String>>(column)?
+        .as_deref()
+        .and_then(crate::chat_import::parse_timestamp_str))
+}
+
+#[cfg(feature = "sqlite")]
+fn query_source_turns(stmt: &mut rusqlite::Statement<'_>, id: &str) -> Result<SourceTurns, String> {
+    stmt.query([id])
+        .and_then(|mut rows| {
+            let mut turns = SourceTurns::default();
+            while let Some(row) = rows.next()? {
+                let role = crate::chat_import::normalize_role(&row.get::<_, String>(0)?);
+                let content: String = row.get(1)?;
+                if role != "system" && !content.trim().is_empty() {
+                    let timestamp = sql_date(row, 3)?;
+                    turns.push(
+                        role,
+                        content.trim().to_string(),
+                        sql_date(row, 2)?.or(timestamp),
+                        timestamp.max(sql_date(row, 4)?),
+                    );
+                }
+            }
+            Ok(turns)
+        })
+        .map_err(|err| format!("reading turns for {id}: {err}"))
+}
+
+#[derive(Default)]
+struct TurnTimestamps {
+    last_explicit: Option<u64>,
+}
+
+impl TurnTimestamps {
+    fn inherit(&mut self, timestamp: Option<u64>) -> u64 {
+        self.last_explicit = timestamp.or(self.last_explicit);
+        self.last_explicit.unwrap_or(0)
+    }
+
+    fn fill_if_undated(&self, turns: &mut [ImportedTurn], path: &Path) {
+        if self.last_explicit.is_none() && !turns.is_empty() {
+            let timestamp = file_mtime_secs(path);
+            for turn in turns {
+                turn.timestamp = timestamp;
+            }
+        }
+    }
+}
+
+#[cfg(feature = "sqlite")]
+fn has_sqlite_table(conn: &rusqlite::Connection, path: &Path, name: &str) -> Result<bool, String> {
+    use rusqlite::OptionalExtension;
     conn.query_row(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
         [name],
-        |_| Ok(true),
+        |_| Ok(()),
     )
-    .unwrap_or(false)
+    .optional()
+    .map(|row| row.is_some())
+    .map_err(|err| format!("reading SQLite schema {}: {err}", path.display()))
 }
 
 #[cfg(feature = "sqlite")]
@@ -199,67 +293,6 @@ fn is_auto_or_default_target(
 ) -> bool {
     custom_path.is_none()
         || (custom_path.is_some() && (custom_path == local_default || custom_path == proxy_db))
-}
-
-pub(crate) fn mesh_scan_manifests<F>(
-    custom_path: Option<&Path>,
-    local_default: Option<PathBuf>,
-    data_root: Option<&Path>,
-    providers: &'static [&'static str],
-    spec: &ProxyDbAdapterSpec,
-    scan_local: F,
-) -> Result<Vec<ConversationManifest>, String>
-where
-    F: FnOnce(&Path) -> Result<Vec<ConversationManifest>, String>,
-{
-    let proxy_db = proxy_threads::resolve_proxy_db_path(data_root);
-    if !is_auto_or_default_target(custom_path, local_default.as_deref(), proxy_db.as_deref()) {
-        let explicit = custom_path.expect("checked non-none custom_path");
-        if !explicit.exists() {
-            return Err(format!(
-                "import path does not exist: {}",
-                explicit.display()
-            ));
-        }
-        if proxy_threads::is_proxy_db_file(explicit) {
-            return Ok(
-                proxy_threads::parse_proxy_db_for_spec(explicit, spec, None)?
-                    .iter()
-                    .map(ImportedConversation::summary)
-                    .collect(),
-            );
-        }
-        return scan_local(explicit);
-    }
-
-    let local_existing = local_default.as_deref().filter(|p| p.exists());
-    let has_mesh = proxy_threads::proxy_db_has_provider(data_root, providers);
-    if local_existing.is_none() && !has_mesh {
-        return match local_default {
-            Some(p) => Err(format!("import path does not exist: {}", p.display())),
-            None => Err(format!(
-                "adapter '{}' requires an explicit file path",
-                spec.adapter_id
-            )),
-        };
-    }
-
-    let (mut seen, mut out) = (HashSet::new(), Vec::new());
-    if let Some(local_dir) = local_existing {
-        for m in scan_local(local_dir)? {
-            if seen.insert(m.source_id.clone()) {
-                out.push(m);
-            }
-        }
-    }
-    if has_mesh {
-        for c in proxy_threads::parse_optional_mesh_proxy_db(data_root, spec, None)? {
-            if seen.insert(c.source_id.clone()) {
-                out.push(c.summary());
-            }
-        }
-    }
-    Ok(out)
 }
 
 pub(crate) fn mesh_load_conversations<F>(

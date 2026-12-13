@@ -9,7 +9,36 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::ImportedTurn;
+use super::{ImportedConversation, ImportedTurn};
+
+impl ImportedConversation {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn from_dated_turns(
+        source_id: String,
+        adapter_id: &str,
+        raw_title: Option<&str>,
+        default_title: &str,
+        scope: String,
+        (created_at, updated_at): (u64, u64),
+        participants: Vec<String>,
+        turns: Vec<ImportedTurn>,
+    ) -> Self {
+        Self {
+            source_id,
+            adapter_id: adapter_id.to_string(),
+            title: fallback_title(raw_title, &turns, default_title),
+            scope,
+            message_count: turns.len(),
+            user_message_count: turns.iter().filter(|turn| turn.role == "user").count(),
+            assistant_message_count: turns.iter().filter(|turn| turn.role == "assistant").count(),
+            created_at,
+            updated_at,
+            preview: preview_from_turns(&turns),
+            participants,
+            turns,
+        }
+    }
+}
 
 pub const SNIFF_HEAD_BYTES: usize = 16 * 1024;
 
@@ -143,7 +172,7 @@ pub fn parse_timestamp_secs(val: Option<&Value>) -> Option<u64> {
     }
     if let Some(f) = v.as_f64()
         && f.is_finite()
-        && f > 0.0
+        && f >= 0.0
     {
         return Some(normalize_epoch_units(f as u64));
     }
@@ -164,7 +193,7 @@ pub fn parse_timestamp_str(raw: &str) -> Option<u64> {
     }
     if let Ok(f) = trimmed.parse::<f64>()
         && f.is_finite()
-        && f > 0.0
+        && f >= 0.0
     {
         return Some(normalize_epoch_units(f as u64));
     }

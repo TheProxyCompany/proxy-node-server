@@ -3,6 +3,9 @@
 //! state ([`ImportJobTracker`]).
 
 pub mod adapters;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod fixtures;
 pub mod jobs;
 pub mod util;
 
@@ -147,12 +150,10 @@ impl ImportedConversation {
         participants: Vec<String>,
         turns: Vec<ImportedTurn>,
     ) -> Self {
-        let message_count = turns.len();
-        let user_message_count = turns.iter().filter(|t| t.role == "user").count();
-        let assistant_message_count = turns.iter().filter(|t| t.role == "assistant").count();
         let min_ts = turns
             .iter()
             .map(|t| t.timestamp)
+            .filter(|&ts| ts > 0)
             .min()
             .unwrap_or(created_at);
         let max_ts = turns
@@ -162,23 +163,16 @@ impl ImportedConversation {
             .unwrap_or(updated_at);
         let resolved_created = if created_at == 0 { min_ts } else { created_at };
         let resolved_updated = updated_at.max(max_ts).max(resolved_created);
-        let title = fallback_title(raw_title, &turns, default_title);
-        let preview = preview_from_turns(&turns);
-
-        Self {
+        Self::from_dated_turns(
             source_id,
-            adapter_id: adapter_id.to_string(),
-            title,
+            adapter_id,
+            raw_title,
+            default_title,
             scope,
-            message_count,
-            user_message_count,
-            assistant_message_count,
-            created_at: resolved_created,
-            updated_at: resolved_updated,
-            preview,
+            (resolved_created, resolved_updated),
             participants,
             turns,
-        }
+        )
     }
 
     /// Project a lightweight [`ConversationManifest`] without copying `turns`.
@@ -258,15 +252,14 @@ pub trait ChatImportAdapter: Send + Sync {
     /// Parse all conversations found at `path`.
     fn parse_conversations(&self, path: &Path) -> Result<Vec<ImportedConversation>, String>;
 
-    /// Scan lightweight conversation manifests without retaining turn bodies.
+    /// Return the manifests for the conversations this adapter would import.
     fn scan_manifests(
         &self,
         custom_path: Option<&Path>,
         data_root: Option<&Path>,
     ) -> Result<Vec<ConversationManifest>, String> {
-        let target = resolve_adapter_target(self, custom_path, data_root)?;
         Ok(self
-            .parse_conversations(&target)?
+            .load_conversations(custom_path, data_root, None)?
             .iter()
             .map(ImportedConversation::summary)
             .collect())
