@@ -97,7 +97,14 @@ pub struct RelayCursorState {
 pub fn relay_stream_state(conn: &rusqlite::Connection) -> Result<RelayStreamState, GCError> {
     conn.query_row(
         "SELECT stream_epoch,
-                COALESCE((SELECT MAX(relay_seq) FROM oplog_db.oplog_arrivals), 0),
+                COALESCE((
+                    SELECT arrivals.relay_seq
+                    FROM oplog_db.oplog_arrivals AS arrivals
+                    CROSS JOIN oplog_db.oplog ON oplog.op_id = arrivals.op_id
+                    WHERE oplog.applied = 1
+                    ORDER BY arrivals.relay_seq DESC
+                    LIMIT 1
+                ), 0),
                 compacted_through_seq
          FROM oplog_db.mesh_relay_state WHERE singleton = 1",
         [],
@@ -154,8 +161,9 @@ pub fn relay_since_with_envelopes(
         .prepare_cached(
             "SELECT arrivals.relay_seq, oplog.envelope
              FROM oplog_db.oplog_arrivals AS arrivals
-             JOIN oplog_db.oplog ON oplog.op_id = arrivals.op_id
+             CROSS JOIN oplog_db.oplog ON oplog.op_id = arrivals.op_id
              WHERE arrivals.relay_seq > ?1
+               AND oplog.applied = 1
              ORDER BY arrivals.relay_seq
              LIMIT ?2",
         )
@@ -199,11 +207,13 @@ pub fn origin_since(
         "SELECT hlc, op_id, envelope FROM oplog_db.oplog INDEXED BY idx_oplog_store
          WHERE store_id = ?4 AND device_id = ?1
            AND (hlc, device_id, op_id) > (?2, ?1, ?3)
+           AND applied = 1
          ORDER BY hlc, device_id, op_id
          LIMIT ?5"
     } else {
         "SELECT hlc, op_id, envelope FROM oplog_db.oplog INDEXED BY idx_oplog_origin
          WHERE device_id = ?1 AND (hlc, op_id) > (?2, ?3)
+           AND applied = 1
          ORDER BY hlc, op_id
          LIMIT ?5"
     };
