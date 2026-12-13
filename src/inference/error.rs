@@ -220,7 +220,8 @@ impl InferenceError {
             return Some(num);
         }
         match code.as_str() {
-            "authentication_error"
+            "authentication"
+            | "authentication_error"
             | "invalid_api_key"
             | "api_key_invalid"
             | "unauthorized"
@@ -259,14 +260,18 @@ impl InferenceError {
             | "too_many_requests"
             | "resource_exhausted"
             | "openrouter_in_flight_budget" => Some(429),
-            "bad_gateway" | "upstream_unavailable" | "inference_upstream_unavailable" => Some(502),
+            "bad_gateway"
+            | "provider_unavailable"
+            | "upstream_unavailable"
+            | "inference_upstream_unavailable" => Some(502),
             "server_error"
             | "service_unavailable"
             | "overloaded"
             | "overloaded_error"
+            | "provider_overloaded"
             | "unavailable"
             | "model_failed" => Some(503),
-            "gateway_timeout" | "deadline_exceeded" | "preflight_timeout" => Some(504),
+            "gateway_timeout" | "deadline_exceeded" | "preflight_timeout" | "timeout" => Some(504),
             _ => None,
         }
     }
@@ -379,6 +384,21 @@ pub(crate) fn stream_error_type(error: &Value, fields: &[&str]) -> Option<String
 }
 
 pub(crate) fn ranked_error_type(layers: &[(&Value, &[&str])]) -> Option<String> {
+    let codes = || {
+        layers.iter().flat_map(|(value, fields)| {
+            let value = *value;
+            fields
+                .iter()
+                .copied()
+                .chain(["/error_type", "/metadata/error_type"])
+                .filter_map(move |path| specific_error_code(value.pointer(path)?))
+        })
+    };
+    if let Some(code) =
+        codes().find(|code| InferenceError::sse_status_from_error_type(code) == Some(401))
+    {
+        return Some(code);
+    }
     if let Some(source) = layers
         .iter()
         .filter_map(|(value, _)| value.pointer("/metadata/limit_source")?.as_str())
@@ -391,22 +411,19 @@ pub(crate) fn ranked_error_type(layers: &[(&Value, &[&str])]) -> Option<String> 
         return Some(source);
     }
     let mut recognized = None;
+    let mut generic_server_error = None;
     let mut first_code = None;
-    for (value, fields) in layers {
-        for code in fields
-            .iter()
-            .copied()
-            .chain(["/error_type", "/metadata/error_type"])
-            .filter_map(|path| specific_error_code(value.pointer(path)?))
-        {
-            match InferenceError::sse_status_from_error_type(&code) {
-                Some(402) => return Some(code),
-                Some(_) => recognized.get_or_insert(code),
-                None => first_code.get_or_insert(code),
-            };
-        }
+    for code in codes() {
+        match InferenceError::sse_status_from_error_type(&code) {
+            Some(402) => return Some(code),
+            Some(_) if code.eq_ignore_ascii_case("server_error") => {
+                generic_server_error.get_or_insert(code)
+            }
+            Some(_) => recognized.get_or_insert(code),
+            None => first_code.get_or_insert(code),
+        };
     }
-    recognized.or(first_code)
+    recognized.or(generic_server_error).or(first_code)
 }
 
 impl From<reqwest::Error> for InferenceError {
