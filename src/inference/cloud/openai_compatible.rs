@@ -80,6 +80,7 @@ struct KeyDetails {
     is_management_key: Option<bool>,
     usage: Option<f64>,
     limit: Option<f64>,
+    limit_reset: Option<String>,
     limit_remaining: Option<f64>,
     effective_budget: Option<KeyBudget>,
 }
@@ -149,15 +150,13 @@ fn validate_key_details(body: &Value, provider: &str) -> Result<(), InferenceErr
         .limit_remaining
         .filter(|remaining| remaining.is_finite() && *remaining <= 0.0)
     {
-        let message = match (key.usage, key.limit) {
-            (Some(u), Some(l)) if u.is_finite() && l.is_finite() => {
-                format!("OpenRouter key limit exceeded (${u:.2} of ${l:.2} used)")
-            }
-            _ => format!("OpenRouter key limit exceeded (${remaining:.2} remaining)"),
+        let balance = match (key.limit_reset, key.usage, key.limit) {
+            (None, Some(usage), Some(limit)) => format!("${usage:.2} of ${limit:.2} used"),
+            _ => format!("${remaining:.2} remaining"),
         };
         return Err(InferenceError::InsufficientQuota {
             provider: provider.into(),
-            message,
+            message: format!("OpenRouter key limit exceeded ({balance})"),
         });
     }
     if let Some(remaining) = key
@@ -242,9 +241,7 @@ fn classify_error(
         .map(str::trim)
         .filter(|msg| !msg.is_empty())
         .unwrap_or(&error_text);
-    if matches!(status.as_u16(), 402 | 429)
-        && source.as_deref() == Some("openrouter_in_flight_budget")
-    {
+    if source.as_deref() == Some("openrouter_in_flight_budget") {
         return InferenceError::RateLimited {
             message: message.into(),
         };
@@ -273,7 +270,7 @@ fn classify_error(
                 == Some("rate_limit_exceeded"));
     if status == StatusCode::PAYMENT_REQUIRED
         || quota_code
-        || (!openrouter_throttle && has_quota_or_billing_message(message))
+        || has_quota_or_billing_message(message, openrouter_throttle)
         || matches!(
             source.as_deref(),
             Some(
@@ -297,11 +294,12 @@ fn classify_error(
     InferenceError::api_error_from_body(status.as_u16(), error_text)
 }
 
-fn has_quota_or_billing_message(message: &str) -> bool {
+fn has_quota_or_billing_message(message: &str, throttle: bool) -> bool {
     let message = message.to_ascii_lowercase();
-    message.contains("quota")
-        || message.contains("billing")
-        || message.contains("credit")
-        || message.contains("key limit exceeded")
+    message.contains("key limit exceeded")
         || message.contains("spend limit")
+        || (!throttle
+            && (message.contains("quota")
+                || message.contains("billing")
+                || message.contains("credit")))
 }

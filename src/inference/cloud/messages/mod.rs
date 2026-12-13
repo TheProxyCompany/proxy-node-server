@@ -22,8 +22,8 @@ pub use build::*;
 pub(crate) use stream::*;
 
 use crate::inference::cloud::adapt_provider_stream;
-use crate::inference::cloud::spawn_sse_parser;
 use crate::inference::cloud::{ProviderChunk, ProviderFinishReason, ProviderUsage};
+use crate::inference::cloud::{openai_compatible, spawn_sse_parser};
 use crate::inference::{CredentialStore, InferenceError, InferenceRequest, InferenceStream};
 use reqwest::Client;
 use serde::Serialize;
@@ -130,7 +130,14 @@ pub async fn stream(
         .ok_or_else(|| InferenceError::NoCredentials(credential_provider.to_string()))?;
 
     let body = validated_request(&request)?;
-    let api_url = anthropic_messages_url(base_url);
+    let openrouter = openai_compatible::is_openrouter_route(base_url, Some(credential_provider));
+    let api_url = if openrouter
+        && !base_url.is_some_and(|base| base.trim_end_matches('/').ends_with("/messages"))
+    {
+        openai_compatible::api_url(base_url, Some(credential_provider), "messages")?.to_string()
+    } else {
+        anthropic_messages_url(base_url)
+    };
     tracing::debug!(
         model = %request.model.name,
         credential_provider = credential_provider,
@@ -148,6 +155,11 @@ pub async fn stream(
         .send()
         .await?;
 
+    let response = if openrouter {
+        openai_compatible::checked_response(response, credential_provider).await?
+    } else {
+        response
+    };
     finish_messages_response(response, credential_provider, request.model.name).await
 }
 
