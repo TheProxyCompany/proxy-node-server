@@ -67,11 +67,7 @@ pub(crate) fn parts_from_output_items(items: &[ResponseOutputItem]) -> Vec<Value
                 }
             }
             ResponseOutputItem::FunctionCall(fc) => {
-                parts.push(function_call_part(
-                    &fc.name,
-                    &fc.arguments,
-                    fc.metadata.as_ref(),
-                ));
+                parts.push(function_call_part(fc));
             }
             ResponseOutputItem::Other(_) => {}
         }
@@ -79,20 +75,28 @@ pub(crate) fn parts_from_output_items(items: &[ResponseOutputItem]) -> Vec<Value
     parts
 }
 
-pub(crate) fn function_call_part(name: &str, arguments: &str, metadata: Option<&Value>) -> Value {
-    let args = serde_json::from_str::<Value>(arguments)
+pub(crate) fn function_call_part(
+    fc: &crate::inference::responses_wire::OutputFunctionCall,
+) -> Value {
+    let metadata = fc.metadata.as_ref();
+    let args = serde_json::from_str::<Value>(&fc.arguments)
         .ok()
         .filter(Value::is_object)
         .unwrap_or_else(|| json!({}));
     let mut fc_obj = json!({
-        "name": name,
+        "name": fc.name,
         "args": args,
     });
     if let Some(id) = extract_explicit_id(metadata) {
         fc_obj["id"] = json!(id);
     }
     let mut part = json!({ "functionCall": fc_obj });
-    if let Some(sig) = extract_signature(metadata) {
+    let sig = fc
+        .thought_signature
+        .as_deref()
+        .and_then(crate::inference::cloud::chat_completions::valid_thought_signature_str)
+        .or_else(|| extract_signature(metadata));
+    if let Some(sig) = sig {
         part["thoughtSignature"] = json!(sig);
     }
     part
@@ -106,13 +110,7 @@ pub(crate) fn extract_explicit_id(metadata: Option<&Value>) -> Option<&str> {
 }
 
 pub(crate) fn extract_signature(metadata: Option<&Value>) -> Option<&str> {
-    let m = metadata?;
-    m.get("thoughtSignature")
-        .or_else(|| m.get("thought_signature"))
-        .or_else(|| m.get("google").and_then(|g| g.get("thought_signature")))
-        .or_else(|| m.get("google").and_then(|g| g.get("thoughtSignature")))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
+    metadata.and_then(crate::inference::cloud::chat_completions::signature)
 }
 
 pub(crate) fn usage_metadata_value(usage: &ResponseUsage) -> Value {
@@ -277,8 +275,7 @@ impl GeminiStreamAdapter {
                     }
                     ResponseOutputItem::FunctionCall(fc) => {
                         self.emitted_any_parts = true;
-                        let part =
-                            function_call_part(&fc.name, &fc.arguments, fc.metadata.as_ref());
+                        let part = function_call_part(&fc);
                         vec![self.candidate_chunk(vec![part], None)]
                     }
                     ResponseOutputItem::CustomToolCall(call) => {

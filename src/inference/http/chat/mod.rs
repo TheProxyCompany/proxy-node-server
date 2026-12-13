@@ -104,6 +104,9 @@ impl ChatToolCall {
                 call.arguments.clone(),
                 call.thought_signature
                     .as_deref()
+                    .and_then(
+                        crate::inference::cloud::chat_completions::valid_thought_signature_str,
+                    )
                     .map(|sig| serde_json::json!({"google": {"thought_signature": sig}}))
                     .or_else(|| google_tool_extra_content(model, call.metadata.as_ref())),
             )),

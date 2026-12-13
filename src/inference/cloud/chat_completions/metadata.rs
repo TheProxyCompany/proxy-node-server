@@ -51,10 +51,12 @@ pub(super) fn targets_xai(request: &InferenceRequest) -> bool {
             .is_some_and(|u| u.host_str() == Some("api.x.ai"))
 }
 
+pub(crate) fn valid_thought_signature_str(s: &str) -> Option<&str> {
+    (!s.trim().is_empty() && s.len() <= 131_072).then_some(s)
+}
+
 pub fn valid_thought_signature(value: &Value) -> Option<&str> {
-    value
-        .as_str()
-        .filter(|s| !s.is_empty() && s.len() <= 131_072)
+    value.as_str().and_then(valid_thought_signature_str)
 }
 
 pub(crate) fn signature(call: &Value) -> Option<&str> {

@@ -339,7 +339,15 @@ pub(crate) fn build_request_with_reasoning(
 
         messages.push(OpenAIMessage {
             role: role.into(),
-            name: (msg.role == Role::User).then(|| msg.name.clone()).flatten(),
+            name: (msg.role == Role::User)
+                .then(|| {
+                    msg.name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                        .map(str::to_owned)
+                })
+                .flatten(),
             reasoning_content,
             reasoning_details,
             extra_content,
