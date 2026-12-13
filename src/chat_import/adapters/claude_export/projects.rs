@@ -43,14 +43,137 @@ enum DocumentKey<'a> {
     Content(&'a str, &'a str),
 }
 
-#[derive(Clone, Copy, Eq, PartialEq, Hash)]
-enum DocumentIdentity<'a> {
-    Uuid(&'a str),
-    Filename(&'a str),
+type Rank = (Option<Duration>, Option<Duration>);
+type RankedText<'a> = Option<(Rank, &'a str)>;
+
+#[derive(Default, Clone, Copy)]
+struct Donor<'a> {
+    uuid: RankedText<'a>,
+    filename: RankedText<'a>,
+    content: RankedText<'a>,
+    created: Option<Duration>,
+    updated: Option<Duration>,
+}
+
+fn earliest(left: Option<Duration>, right: Option<Duration>) -> Option<Duration> {
+    left.zip(right).map(|(a, b)| a.min(b)).or(left).or(right)
+}
+
+impl<'a> Donor<'a> {
+    fn from_document(doc: &'a Document, project_rev: Option<Duration>) -> Self {
+        let rank = (doc.created.max(doc.updated), project_rev);
+        Self {
+            uuid: doc.uuid.as_deref().map(|id| (rank, id)),
+            filename: doc.filename.as_deref().map(|name| (rank, name)),
+            content: doc.content.as_deref().map(|body| (rank, body)),
+            created: doc.created,
+            updated: doc.updated,
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.uuid = self.uuid.max(other.uuid);
+        self.filename = self.filename.max(other.filename);
+        self.content = self.content.max(other.content);
+        self.created = earliest(self.created, other.created);
+        self.updated = self.updated.max(other.updated);
+    }
+}
+
+fn next_occurrence<K: Eq + std::hash::Hash>(counts: &mut HashMap<K, usize>, key: K) -> usize {
+    let count = counts.entry(key).or_default();
+    let index = *count;
+    *count += 1;
+    index
+}
+
+type FileBody<'a> = (Option<&'a str>, &'a str, usize);
+type FileOccurrence<'a> = (&'a str, usize);
+
+#[derive(Default)]
+struct Occurrences<'a> {
+    filenames: HashMap<&'a str, usize>,
+    bodies: HashMap<(Option<&'a str>, &'a str), usize>,
+}
+
+impl<'a> Occurrences<'a> {
+    fn keys(&mut self, doc: &'a Document) -> (Option<FileOccurrence<'a>>, Option<FileBody<'a>>) {
+        let name = doc.filename.as_deref();
+        let file = name.map(|n| (n, next_occurrence(&mut self.filenames, n)));
+        let body = doc
+            .content
+            .as_deref()
+            .map(|b| (name, b, next_occurrence(&mut self.bodies, (name, b))));
+        (file, body)
+    }
+}
+
+#[derive(Default)]
+struct Donors<'a> {
+    by_uuid: HashMap<&'a str, Donor<'a>>,
+    by_file_body: HashMap<FileBody<'a>, Donor<'a>>,
+    by_file_occ: HashMap<FileOccurrence<'a>, Donor<'a>>,
+    by_anon_file_occ: HashMap<FileOccurrence<'a>, Donor<'a>>,
+}
+
+impl<'a> Donors<'a> {
+    fn collect(&mut self, snapshot: &'a Snapshot) {
+        let mut occurrences = Occurrences::default();
+        let mut anonymous = HashMap::new();
+        for doc in snapshot.docs.iter().flatten() {
+            let donor = Donor::from_document(doc, snapshot.project_rev);
+            let (file, body) = occurrences.keys(doc);
+            if let Some(uuid) = doc.uuid.as_deref() {
+                self.by_uuid.entry(uuid).or_default().merge(donor);
+            } else if let Some((name, _)) = file {
+                let occurrence = next_occurrence(&mut anonymous, name);
+                self.by_anon_file_occ
+                    .entry((name, occurrence))
+                    .or_default()
+                    .merge(donor);
+            }
+            if let Some(file) = file {
+                self.by_file_occ.entry(file).or_default().merge(donor);
+            }
+            if let Some(body) = body {
+                self.by_file_body.entry(body).or_default().merge(donor);
+            }
+        }
+    }
+
+    fn resolve(
+        &self,
+        doc: &'a Document,
+        occurrences: &mut Occurrences<'a>,
+        revision: Option<Duration>,
+    ) -> Option<DocumentNote<'a>> {
+        let (file, body) = occurrences.keys(doc);
+        let donor = if let Some(uuid) = doc.uuid.as_deref() {
+            let mut known = self.by_uuid.get(uuid).copied().unwrap_or_default();
+            if doc.content.is_none() && known.content.is_none() {
+                if let Some(anonymous) = file.and_then(|key| self.by_anon_file_occ.get(&key)) {
+                    known.merge(*anonymous);
+                }
+            }
+            known
+        } else {
+            let matched = match body {
+                Some(key) => self.by_file_body.get(&key),
+                None => file.and_then(|key| self.by_file_occ.get(&key)),
+            };
+            let mut fields = matched.copied().unwrap_or_default();
+            if let Some(known) = fields.uuid.and_then(|(_, uuid)| self.by_uuid.get(uuid)) {
+                fields.merge(*known);
+            }
+            fields
+        };
+        DocumentNote::from_document(doc, donor, revision)
+    }
 }
 
 #[derive(Clone, Copy)]
 struct DocumentNote<'a> {
+    content_rank: Rank,
     key: DocumentKey<'a>,
     filename: &'a str,
     content: &'a str,
@@ -58,7 +181,33 @@ struct DocumentNote<'a> {
     updated: Option<Duration>,
 }
 
-impl DocumentNote<'_> {
+impl<'a> DocumentNote<'a> {
+    fn from_document(
+        doc: &'a Document,
+        donor: Donor<'a>,
+        revision: Option<Duration>,
+    ) -> Option<Self> {
+        let (content_rank, content) = doc
+            .content
+            .as_deref()
+            .map(|body| ((doc.created.max(doc.updated), revision), body))
+            .or(donor.content)?;
+        let filename = doc
+            .filename
+            .as_deref()
+            .or_else(|| donor.filename.map(|(_, name)| name))
+            .unwrap_or("Untitled");
+        let uuid = doc.uuid.as_deref().or_else(|| donor.uuid.map(|(_, id)| id));
+        Some(Self {
+            content_rank,
+            key: uuid.map_or(DocumentKey::Content(filename, content), DocumentKey::Uuid),
+            filename,
+            content,
+            created: earliest(doc.created, donor.created),
+            updated: doc.updated.max(donor.updated),
+        })
+    }
+
     fn emit(self, source: &mut SourceTurns) {
         source.push(
             "note".into(),
@@ -195,79 +344,39 @@ fn append_documents<'a>(snapshots: &'a [Snapshot], source: &mut SourceTurns) {
         .filter_map(|s| s.docs.as_deref())
         .filter(|docs| !docs.is_empty());
     let Some(first) = lists.next() else { return };
-    let mut donors = HashMap::new();
-    if snapshots.len() > 1 {
-        let mut record = |id: DocumentIdentity<'a>, rank, doc: &'a Document| {
-            let best = donors.entry(id).or_insert((rank, doc));
-            if rank > best.0 {
-                *best = (rank, doc);
-            }
-        };
-        for snapshot in snapshots {
-            for doc in snapshot.docs.iter().flatten() {
-                if doc.content.is_some() {
-                    let rank = (doc.created.max(doc.updated), snapshot.project_rev);
-                    if let Some(uuid) = doc.uuid.as_deref() {
-                        record(DocumentIdentity::Uuid(uuid), rank, doc);
-                    }
-                    if let Some(filename) = doc.filename.as_deref() {
-                        record(DocumentIdentity::Filename(filename), rank, doc);
-                    }
-                }
+    if snapshots.len() == 1 {
+        for doc in first {
+            if let Some(note) = DocumentNote::from_document(doc, Donor::default(), revision) {
+                note.emit(source);
             }
         }
-    }
-    let note = |doc: &'a Document| {
-        let donor = doc
-            .uuid
-            .as_deref()
-            .and_then(|uuid| donors.get(&DocumentIdentity::Uuid(uuid)))
-            .or_else(|| {
-                doc.filename
-                    .as_deref()
-                    .and_then(|name| donors.get(&DocumentIdentity::Filename(name)))
-                    .filter(|(_, candidate)| doc.uuid.is_none() || candidate.uuid.is_none())
-            })
-            .map_or(doc, |(_, d)| *d);
-        let content = doc.content.as_deref().or(donor.content.as_deref())?;
-        let filename = doc
-            .filename
-            .as_deref()
-            .or(donor.filename.as_deref())
-            .unwrap_or("Untitled");
-        let key = doc
-            .uuid
-            .as_deref()
-            .or(donor.uuid.as_deref())
-            .map_or(DocumentKey::Content(filename, content), DocumentKey::Uuid);
-        Some(DocumentNote {
-            key,
-            filename,
-            content,
-            created: doc.created.or(donor.created),
-            updated: doc.updated.or(donor.updated),
-        })
-    };
-    let mut lists = lists.peekable();
-    if lists.peek().is_none() {
-        first
-            .iter()
-            .filter_map(note)
-            .for_each(|doc| doc.emit(source));
         return;
     }
+    let mut donors = Donors::default();
+    for snapshot in snapshots {
+        donors.collect(snapshot);
+    }
+    let mut lists = lists.peekable();
+    let single_list = lists.peek().is_none();
     let mut positions = HashMap::new();
     let mut documents: Vec<DocumentNote> = Vec::new();
     for list in std::iter::once(first).chain(lists) {
         let mut occurrences = HashMap::new();
-        for doc in list.iter().filter_map(note) {
-            let occurrence = occurrences.entry(doc.key).or_insert(0usize);
+        let mut input_occurrences = Occurrences::default();
+        for row in list {
+            let Some(doc) = donors.resolve(row, &mut input_occurrences, revision) else {
+                continue;
+            };
+            if single_list {
+                doc.emit(source);
+                continue;
+            }
+            let occurrence = next_occurrence(&mut occurrences, doc.key);
             let index = *positions
-                .entry((doc.key, *occurrence))
+                .entry((doc.key, occurrence))
                 .or_insert(documents.len());
-            *occurrence += 1;
             if let Some(previous) = documents.get_mut(index) {
-                if doc.created.max(doc.updated) > previous.created.max(previous.updated) {
+                if (doc.content_rank, doc.content) > (previous.content_rank, previous.content) {
                     *previous = doc;
                 }
             } else {
