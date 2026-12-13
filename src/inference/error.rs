@@ -110,7 +110,7 @@ impl InferenceError {
                 },
             };
         }
-        let normalized = format!("{error_type} {message}").to_ascii_lowercase();
+        let normalized = format!("{error_type}: {message}").to_ascii_lowercase();
         if Self::has_quota_or_billing_message(&normalized, true) {
             return Self::InsufficientQuota {
                 provider: "provider".to_string(),
@@ -177,8 +177,18 @@ impl InferenceError {
             || message.contains("no credits remaining")
             || message.contains("credit balance is too low")
             || message.contains("exceeded your current quota")
-            || message.contains("billing")
-            || (!throttle && (message.contains("quota") || message.contains("credit")))
+            || message.contains("billing hard limit")
+            || message.contains("billing limit exceeded")
+            || message.contains("billing error")
+            || message.contains("billing is not active")
+            || message.contains("payment required")
+            || message
+                .split([':', '.', ';'])
+                .any(|reason| reason.trim() == "billing")
+            || (!throttle
+                && (message.contains("quota")
+                    || message.contains("credit")
+                    || message.contains("billing")))
     }
 
     /// Map a structured provider stream error code/type to an HTTP status without scanning prose.

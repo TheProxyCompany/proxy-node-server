@@ -324,7 +324,7 @@ pub(crate) fn failed_response_error(frame: &Value) -> Option<StreamErrorDetail> 
         (response, ERROR_CODE_FIELDS),
         (frame, &["/code", "/metadata/provider_code"]),
     ]);
-    let message = envelope_error_message(response);
+    let message = envelope_error_message(response).or_else(|| envelope_error_message(frame));
     (error_type.is_some() || message.is_some()).then(|| StreamErrorDetail {
         error_type: error_type.unwrap_or_else(|| "response_failed".to_string()),
         message: message.unwrap_or("Upstream response failed").to_string(),
