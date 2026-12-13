@@ -338,6 +338,7 @@ pub(super) async fn handle_response_request(
 
                 if let Some((kind, data)) = frame.wire {
                     relaying_native = true;
+                    let data = output::native_error_payload(frame.event.as_ref(), data);
                     let mut sse = super::sse_data_event(&data);
                     if !kind.is_empty() {
                         sse = sse.event(kind);

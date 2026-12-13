@@ -70,23 +70,11 @@ pub fn parse_sse_event(
                 }
                 Err(err) => return vec![Err(err)],
             }
-            let response = &json["response"];
-            if let Some(error) = response.get("error") {
-                let error_type = ranked_error_type(&[
-                    (error, ERROR_CODE_FIELDS),
-                    (response, ERROR_CODE_FIELDS),
-                    (&json, &["/code", "/metadata/provider_code"]),
-                ]);
-                let message = envelope_error_message(response);
-                if error_type.is_some() || message.is_some() {
-                    events.push(Ok(ResponseEvent::Error(StreamErrorEvent {
-                        sequence_number: next_sequence(sequence_number),
-                        error: StreamErrorDetail {
-                            error_type: error_type.unwrap_or_else(|| "response_failed".to_string()),
-                            message: message.unwrap_or("Upstream response failed").to_string(),
-                        },
-                    })));
-                }
+            if let Some(error) = failed_response_error(&json) {
+                events.push(Ok(ResponseEvent::Error(StreamErrorEvent {
+                    sequence_number: next_sequence(sequence_number),
+                    error,
+                })));
             }
         }
         "response.incomplete" => match parse_response_snapshot(&json) {
@@ -327,6 +315,21 @@ pub fn parse_sse_event(
     }
 
     events
+}
+
+pub(crate) fn failed_response_error(frame: &Value) -> Option<StreamErrorDetail> {
+    let response = &frame["response"];
+    let error = response.get("error")?;
+    let error_type = ranked_error_type(&[
+        (error, ERROR_CODE_FIELDS),
+        (response, ERROR_CODE_FIELDS),
+        (frame, &["/code", "/metadata/provider_code"]),
+    ]);
+    let message = envelope_error_message(response);
+    (error_type.is_some() || message.is_some()).then(|| StreamErrorDetail {
+        error_type: error_type.unwrap_or_else(|| "response_failed".to_string()),
+        message: message.unwrap_or("Upstream response failed").to_string(),
+    })
 }
 
 pub fn capture_usage_extras(metadata: &InferenceStreamMetadataHandle, json: &Value) {
