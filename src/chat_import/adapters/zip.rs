@@ -37,7 +37,7 @@ pub(super) fn zip_contains(
     path: &Path,
     accept: impl FnMut(&str) -> bool,
     probe: ZipProbe,
-    matches: impl Fn(&str, &[u8]) -> bool,
+    mut matches: impl FnMut(&str, &[u8]) -> bool,
 ) -> bool {
     File::open(path)
         .and_then(|mut file| {

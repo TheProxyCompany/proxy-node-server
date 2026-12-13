@@ -4,7 +4,7 @@
 //! Claude in their own voice (`description`, `prompt_template`); uploaded material (`docs[]`)
 //! becomes `note` turns so reference documents never write personal preferences.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -50,12 +50,16 @@ impl ChatImportAdapter for ClaudeExportAdapter {
             });
         }
         if head.starts_with(b"PK\x03\x04") {
+            let mut wrappers = HashSet::new();
             let matched = zip_contains(path, is_export_name, ZipProbe::Head, |name, data| {
+                if data.len() == SNIFF_HEAD_BYTES && may_be_object(data) {
+                    wrappers.insert(name.to_owned());
+                }
                 looks_like_conversation(data)
                     || (data.len() < SNIFF_HEAD_BYTES && looks_like_project(name, data))
             }) || zip_contains(
                 path,
-                is_project_entry_name,
+                |name| is_project_entry_name(name) || wrappers.contains(name),
                 ZipProbe::Complete,
                 looks_like_project,
             );
@@ -68,14 +72,9 @@ impl ChatImportAdapter for ClaudeExportAdapter {
         if head.len() < SNIFF_HEAD_BYTES {
             return u8::from(looks_like_project(&label, head)) * 95;
         }
-        let candidate = !label.eq_ignore_ascii_case("conversations.json")
-            && (path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
-                || matches!(
-                    head.iter().find(|byte| !byte.is_ascii_whitespace()),
-                    Some(b'{' | b'[')
-                ));
+        let candidate = may_be_object(head)
+            || (!label.eq_ignore_ascii_case("conversations.json")
+                && head.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'['));
         u8::from(
             candidate
                 && read_bounded_file(path).is_ok_and(|bytes| looks_like_project(&label, &bytes)),
@@ -207,6 +206,13 @@ fn looks_like_conversation(head: &[u8]) -> bool {
     text.contains("\"chat_messages\"") && text.contains("\"sender\"")
 }
 
+fn may_be_object(head: &[u8]) -> bool {
+    matches!(
+        head.iter().find(|b| !b.is_ascii_whitespace()),
+        None | Some(b'{')
+    )
+}
+
 fn looks_like_project(name: &str, bytes: &[u8]) -> bool {
     #[derive(serde::Deserialize)]
     struct Fields<'a> {
@@ -223,7 +229,7 @@ fn looks_like_project(name: &str, bytes: &[u8]) -> bool {
     let project_entry = is_project_entry_name(name);
     let is_str = |raw: Option<&RawValue>| raw.is_some_and(|v| v.get().starts_with('"'));
     let is_bool = |raw: Option<&RawValue>| raw.is_some_and(|v| matches!(v.get(), "true" | "false"));
-    let matches = |fields: Fields<'_>| {
+    let matches = |fields: Fields<'_>, project_entry: bool| {
         is_str(fields.uuid)
             && (fields.docs.is_some_and(|docs| docs.get().starts_with('['))
                 || is_bool(fields.is_starter_project)
@@ -231,23 +237,24 @@ fn looks_like_project(name: &str, bytes: &[u8]) -> bool {
                     && (project_entry || is_bool(fields.is_private)))
                 || (project_entry && is_str(fields.description)))
     };
-    let array_matches = |bytes: &[u8]| {
+    let array_matches = |bytes: &[u8], project_entry| {
         super::json::array_contains(bytes, |item| {
-            serde_json::from_str::<Fields>(item.get()).is_ok_and(matches)
+            serde_json::from_str::<Fields>(item.get())
+                .is_ok_and(|fields| matches(fields, project_entry))
         })
     };
     match bytes.iter().find(|byte| !byte.is_ascii_whitespace()) {
-        Some(b'[') => array_matches(bytes),
+        Some(b'[') => array_matches(bytes, project_entry),
         Some(b'{') => serde_json::from_slice::<Fields>(bytes).is_ok_and(|fields| {
-            let mut arrays = [fields.conversations, fields.projects]
-                .into_iter()
-                .flatten()
-                .filter(|items| items.get().starts_with('['))
-                .peekable();
-            if arrays.peek().is_some() {
-                arrays.any(|items| array_matches(items.get().as_bytes()))
-            } else {
-                matches(fields)
+            fn array(raw: Option<&RawValue>) -> Option<&str> {
+                raw.map(RawValue::get).filter(|s| s.starts_with('['))
+            }
+            match (array(fields.conversations), array(fields.projects)) {
+                (None, None) => matches(fields, project_entry),
+                (chats, projects) => {
+                    chats.is_some_and(|s| array_matches(s.as_bytes(), false))
+                        || projects.is_some_and(|s| array_matches(s.as_bytes(), true))
+                }
             }
         }),
         _ => false,
@@ -283,30 +290,27 @@ fn parse_anthropic_json(
     fallback_ts: std::time::Duration,
 ) -> Result<Vec<ImportedConversation>, String> {
     let root = super::json::parse(bytes).map_err(|e| format!("parsing Claude export JSON: {e}"))?;
-    let items: Vec<&Value> = match &root {
-        Value::Array(arr) => arr.iter().collect(),
-        Value::Object(map) => {
-            let arrays: Vec<&[Value]> = ["conversations", "projects"]
-                .into_iter()
-                .filter_map(|key| map.get(key).and_then(Value::as_array).map(Vec::as_slice))
-                .collect();
-            if arrays.is_empty() {
-                vec![&root]
-            } else {
-                arrays.into_iter().flat_map(|a| a.iter()).collect()
-            }
+    let array = |key: &str| root.get(key).and_then(Value::as_array).map(Vec::as_slice);
+    let groups = match (array("conversations"), array("projects")) {
+        (None, None) => {
+            let bare = root
+                .as_array()
+                .map_or(std::slice::from_ref(&root), Vec::as_slice);
+            [(bare, is_project_entry_name(name)), (&[][..], false)]
         }
-        _ => Vec::new(),
+        (chats, projects) => [
+            (chats.unwrap_or_default(), false),
+            (projects.unwrap_or_default(), true),
+        ],
     };
 
     let mut out = Vec::new();
-    for conv in items {
+    for (conv, project) in groups
+        .into_iter()
+        .flat_map(|(items, project)| items.iter().map(move |item| (item, project)))
+    {
         let Some(msgs) = conv.get("chat_messages").and_then(Value::as_array) else {
-            out.extend(parse_project(
-                conv,
-                is_project_entry_name(name),
-                fallback_ts,
-            ));
+            out.extend(parse_project(conv, project, fallback_ts));
             continue;
         };
         let mut source = SourceTurns::default();
