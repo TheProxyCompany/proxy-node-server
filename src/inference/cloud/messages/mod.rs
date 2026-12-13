@@ -131,9 +131,7 @@ pub async fn stream(
 
     let body = validated_request(&request)?;
     let openrouter = openai_compatible::is_openrouter_route(base_url, Some(credential_provider));
-    let api_url = if openrouter
-        && !base_url.is_some_and(|base| base.trim_end_matches('/').ends_with("/messages"))
-    {
+    let api_url = if openrouter {
         openai_compatible::api_url(base_url, Some(credential_provider), "messages")?.to_string()
     } else {
         anthropic_messages_url(base_url)

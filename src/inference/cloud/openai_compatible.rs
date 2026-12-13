@@ -146,27 +146,27 @@ fn validate_key_details(body: &Value, provider: &str) -> Result<(), InferenceErr
             format!("OpenRouter {kind} keys cannot be used for inference"),
         ));
     }
-    if let Some(remaining) = key
+    if key
         .limit_remaining
-        .filter(|remaining| remaining.is_finite() && *remaining <= 0.0)
+        .is_some_and(|remaining| remaining.is_finite() && remaining <= 0.0)
     {
         let balance = match (key.limit_reset, key.usage, key.limit) {
             (None, Some(usage), Some(limit)) => format!("${usage:.2} of ${limit:.2} used"),
-            _ => format!("${remaining:.2} remaining"),
+            _ => "$0.00 remaining".into(),
         };
         return Err(InferenceError::InsufficientQuota {
             provider: provider.into(),
             message: format!("OpenRouter key limit exceeded ({balance})"),
         });
     }
-    if let Some(remaining) = key
+    if key
         .effective_budget
         .and_then(|budget| budget.remaining_usd)
-        .filter(|remaining| remaining.is_finite() && *remaining <= 0.0)
+        .is_some_and(|remaining| remaining.is_finite() && remaining <= 0.0)
     {
         return Err(InferenceError::InsufficientQuota {
             provider: provider.into(),
-            message: format!("OpenRouter budget exhausted (${remaining:.2} remaining)"),
+            message: "OpenRouter budget exhausted ($0.00 remaining)".into(),
         });
     }
 
@@ -178,6 +178,14 @@ pub(super) fn api_url(
     credential_provider: Option<&str>,
     path: &str,
 ) -> Result<Url, InferenceError> {
+    const ENDPOINTS: &[&str] = &[
+        "/responses/compact",
+        "/chat/completions",
+        "/responses",
+        "/messages",
+        "/models",
+        "/key",
+    ];
     let openrouter = is_openrouter_route(base_url, credential_provider);
     let default = if openrouter {
         "https://openrouter.ai/api/v1"
@@ -187,9 +195,16 @@ pub(super) fn api_url(
     let mut url = Url::parse(base_url.unwrap_or(default)).map_err(|error| {
         InferenceError::InvalidRequest(format!("Invalid provider endpoint: {error}"))
     })?;
-    let prefix = match url.path().trim_end_matches('/') {
-        "" | "/api" if openrouter => "/api/v1",
-        "" => "/v1",
+    let raw = url.path().trim_end_matches('/');
+    let stripped = ENDPOINTS
+        .iter()
+        .find_map(|suffix| raw.strip_suffix(suffix))
+        .unwrap_or(raw);
+    let openrouter_host = is_openrouter_route(Some(url.as_str()), None);
+    let prefix = match stripped {
+        "" if openrouter && (raw.is_empty() || openrouter_host) => "/api/v1",
+        "/api" | "/v1beta" | "/api/v1beta" if openrouter => "/api/v1",
+        "" if raw.is_empty() => "/v1",
         prefix => prefix,
     };
     url.set_path(&format!("{prefix}/{path}"));
