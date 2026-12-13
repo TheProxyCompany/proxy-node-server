@@ -21,6 +21,9 @@ use base64::engine::general_purpose::STANDARD;
 
 use crate::sqlite::SqliteError;
 
+mod key_file;
+use key_file::{read_regular_key_file, write_key_file};
+
 /// Install-scoped account for the mesh signing key when no proxy.ing account is
 /// paired. Username-independent: the mesh identity is per install.
 pub const MESH_DEVICE_KEY_ACCOUNT: &str = "proxy-node-server.device-key";
@@ -91,6 +94,13 @@ impl DeviceIdentityHandle {
     /// Compressed SEC1 public key (33 bytes) peers store to verify this device.
     pub fn public_key_sec1(&self) -> [u8; 33] {
         self.0.public_key_sec1()
+    }
+
+    pub fn matches_key_at_canonical_path(&self, path: &Path) -> bool {
+        key_file::read_at_canonical_path(path)
+            .ok()
+            .and_then(|value| import_credential(&value).ok())
+            .is_some_and(|identity| identity.public_key_sec1() == self.public_key_sec1())
     }
 
     /// Sign a message, returning the fixed 64-byte `r‖s` ECDSA/SHA-256 signature.
@@ -193,7 +203,7 @@ fn import_credential(value: &str) -> Result<DeviceIdentity, SqliteError> {
 }
 
 fn read_key_file(path: &Path) -> Option<DeviceIdentity> {
-    let value = std::fs::read_to_string(path).ok()?;
+    let value = read_regular_key_file(path).ok()?;
     match import_credential(&value) {
         Ok(identity) => Some(identity),
         Err(error) => {
@@ -201,19 +211,6 @@ fn read_key_file(path: &Path) -> Option<DeviceIdentity> {
             None
         }
     }
-}
-
-fn write_key_file(path: &Path, value: &str) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(path, value)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
 }
 
 /// File-backed credential store for platforms without a Keychain (headless
@@ -231,7 +228,7 @@ impl FileDeviceKeyStore {
 
 impl DeviceKeyStore for FileDeviceKeyStore {
     fn get(&self, _account: &str) -> Result<Option<String>, SqliteError> {
-        match std::fs::read_to_string(&self.path) {
+        match read_regular_key_file(&self.path) {
             Ok(value) => Ok(Some(value)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(SqliteError::Other(format!(
