@@ -15,7 +15,7 @@ use crate::chat_import::{
     ImportedConversation, user_home_dir,
 };
 #[cfg(feature = "sqlite")]
-use crate::chat_import::{ImportedTurn, file_mtime_secs, parse_timestamp_str, stable_hash_hex};
+use crate::chat_import::{ImportedTurn, stable_hash_hex, util::file_mtime};
 
 pub struct HermesAdapter;
 
@@ -181,7 +181,7 @@ fn parse_hermes_path(
             return Err(format!("no Hermes sessions or facts in {}", db.display()));
         }
         if sessions {
-            for conv in parse_sessions_table(&conn, file_mtime_secs(&db), selected)? {
+            for conv in parse_sessions_table(&conn, file_mtime(&db), selected)? {
                 if seen.insert(conv.source_id.clone()) {
                     out.push(conv);
                 }
@@ -203,20 +203,20 @@ type SessionRow = (
     String,
     Option<String>,
     Option<String>,
-    Option<u64>,
-    Option<u64>,
+    Option<std::time::Duration>,
+    Option<std::time::Duration>,
 );
 
 #[cfg(feature = "sqlite")]
 fn parse_sessions_table(
     conn: &Connection,
-    fallback_ts: u64,
+    fallback_ts: std::time::Duration,
     selected: Option<&HashSet<String>>,
 ) -> Result<Vec<ImportedConversation>, String> {
     let cols = sqlite_table_columns(conn, "sessions");
     let col = |name| sqlite_opt_col(&cols, &[name], "");
     let sql = format!(
-        "SELECT CAST(id AS TEXT), {}, {}, {}, {}, {}, {}, {} FROM sessions ORDER BY rowid ASC",
+        "SELECT CAST(id AS TEXT), CAST({} AS TEXT), CAST({} AS TEXT), {}, {}, {}, {}, {} FROM sessions ORDER BY rowid ASC",
         col("title"),
         col("display_name"),
         col("started_at"),
@@ -300,17 +300,17 @@ fn parse_facts_table(conn: &Connection, path: &Path) -> Result<Vec<ImportedConve
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
+                sql_date(r, 2)?,
             ))
         })
         .map_err(|e| format!("facts rows: {e}"))?;
-    for (content, cat, ts_raw) in rows.flatten() {
+    for (content, cat, date) in rows.flatten() {
         let trimmed = content.trim();
         if !trimmed.is_empty() {
             turns.push(ImportedTurn {
                 role: "assistant".to_string(),
                 content: format!("[{cat}] {trimmed}"),
-                timestamp: timestamps.inherit(ts_raw.as_deref().and_then(parse_timestamp_str)),
+                timestamp: timestamps.inherit(date),
             });
         }
     }
@@ -318,20 +318,19 @@ fn parse_facts_table(conn: &Connection, path: &Path) -> Result<Vec<ImportedConve
         return Ok(Vec::new());
     }
     let db_key = stable_hash_hex(&turns[0].content);
-    timestamps.fill_if_undated(&mut turns, path);
+    let dates = timestamps.dates(&mut turns, path, None);
     let label = path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("memory_store.db");
     let title = format!("Imported Facts ({label})");
-    Ok(vec![ImportedConversation::from_turns(
+    Ok(vec![ImportedConversation::from_dated_turns(
         format!("hermes:facts:{db_key}"),
         HERMES_ADAPTER_ID,
         Some(&title),
         "Imported Facts",
         "owner".to_string(),
-        0,
-        0,
+        dates,
         vec!["Fact Store".to_string()],
         turns,
     )])

@@ -11,7 +11,7 @@ use super::{CODEX_MESH_SPEC, CODEX_PROVIDERS, mesh_load_conversations, mesh_reso
 use crate::chat_import::{
     CODEX_ADAPTER_ID, ChatImportAdapter, ChatImportAdapterDescriptor, ChatImportSourceKind,
     ImportedConversation, ImportedTurn, collect_files_bounded, extract_value_text, normalize_role,
-    parse_timestamp_secs, stable_hash_hex, user_home_dir,
+    stable_hash_hex, user_home_dir, util::parse_timestamp,
 };
 
 pub struct CodexAdapter;
@@ -165,10 +165,10 @@ fn parse_codex_jsonl(path: &Path) -> Result<Vec<ImportedConversation>, String> {
         if trimmed.is_empty() || !is_relevant_codex_line(trimmed) {
             continue;
         }
-        let Ok(record) = serde_json::from_str::<Value>(trimmed) else {
+        let Ok(record) = super::json::parse(trimmed.as_bytes()) else {
             continue;
         };
-        let parsed_ts = parse_timestamp_secs(record.get("timestamp"));
+        let parsed_ts = parse_timestamp(record.get("timestamp"));
         let rec_type = record
             .get("type")
             .and_then(Value::as_str)
@@ -221,16 +221,15 @@ fn parse_codex_jsonl(path: &Path) -> Result<Vec<ImportedConversation>, String> {
                 .map(str::to_string)
         })
         .unwrap_or_else(|| stable_hash_hex(&path.to_string_lossy()));
-    timestamps.fill_if_undated(&mut turns, path);
+    let dates = timestamps.dates(&mut turns, path, first_ts);
 
-    Ok(vec![ImportedConversation::from_turns(
+    Ok(vec![ImportedConversation::from_dated_turns(
         format!("codex:{sid}"),
         CODEX_ADAPTER_ID,
         None,
         "Codex Session",
         "owner".to_string(),
-        first_ts.unwrap_or(0),
-        0,
+        dates,
         vec!["user".to_string(), "Codex".to_string()],
         turns,
     )])

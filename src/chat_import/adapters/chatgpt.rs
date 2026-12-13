@@ -7,10 +7,11 @@ use serde_json::Value;
 
 use super::SourceTurns;
 use super::zip::{read_bounded_file, read_zip_entries_from_path, sniff_zip_entries_from_path};
+use crate::chat_import::util::parse_timestamp;
 use crate::chat_import::{
     CHATGPT_ADAPTER_ID, ChatImportAdapter, ChatImportAdapterDescriptor, ChatImportSourceKind,
-    ImportedConversation, extract_value_text, file_mtime_secs, normalize_role,
-    parse_timestamp_secs, read_sniff_head, stable_hash_hex,
+    ImportedConversation, extract_value_text, normalize_role, read_sniff_head, stable_hash_hex,
+    util::file_mtime,
 };
 
 pub struct ChatGptAdapter;
@@ -73,7 +74,7 @@ impl ChatImportAdapter for ChatGptAdapter {
         } else {
             path.to_path_buf()
         };
-        let fallback_ts = file_mtime_secs(&target);
+        let fallback_ts = file_mtime(&target);
         if read_sniff_head(&target)?.starts_with(b"PK\x03\x04") {
             let mut out = Vec::new();
             read_zip_entries_from_path(&target, is_conv_json_name, |_, payload| {
@@ -95,10 +96,9 @@ fn is_conv_json_name(name: &str) -> bool {
 
 fn parse_conversations_bytes(
     bytes: &[u8],
-    fallback_ts: u64,
+    fallback_ts: std::time::Duration,
 ) -> Result<Vec<ImportedConversation>, String> {
-    let root: Value =
-        serde_json::from_slice(bytes).map_err(|e| format!("parsing ChatGPT JSON: {e}"))?;
+    let root = super::json::parse(bytes).map_err(|e| format!("parsing ChatGPT JSON: {e}"))?;
     let items: Vec<&Value> = match &root {
         Value::Array(arr) => arr.iter().collect(),
         Value::Object(map) => map
@@ -114,9 +114,12 @@ fn parse_conversations_bytes(
         .collect())
 }
 
-fn parse_single_conversation(conv: &Value, fallback_ts: u64) -> Option<ImportedConversation> {
-    let created = parse_timestamp_secs(conv.get("create_time"));
-    let updated = parse_timestamp_secs(conv.get("update_time"));
+fn parse_single_conversation(
+    conv: &Value,
+    fallback_ts: std::time::Duration,
+) -> Option<ImportedConversation> {
+    let created = parse_timestamp(conv.get("create_time"));
+    let updated = parse_timestamp(conv.get("update_time"));
     let mut source = SourceTurns::default();
     if let Some(mapping) = conv.get("mapping").and_then(Value::as_object) {
         extract_mapping_turns(
@@ -169,7 +172,7 @@ fn parse_single_conversation(conv: &Value, fallback_ts: u64) -> Option<ImportedC
 fn extract_mapping_turns(
     mapping: &serde_json::Map<String, Value>,
     current_node: Option<&str>,
-    default_ts: Option<u64>,
+    default_ts: Option<std::time::Duration>,
     source: &mut SourceTurns,
 ) {
     let ordered_ids = if let Some(leaf) = current_node.filter(|id| mapping.contains_key(*id)) {
@@ -192,7 +195,7 @@ fn extract_mapping_turns(
             mapping
                 .get(k)
                 .and_then(|n| n.get("message"))
-                .and_then(|m| parse_timestamp_secs(m.get("create_time")))
+                .and_then(|m| parse_timestamp(m.get("create_time")))
                 .or(default_ts)
         });
         ids
@@ -233,8 +236,7 @@ fn extract_msg_turn(msg: &Value, source: &mut SourceTurns) {
     source.push(
         role,
         content,
-        parse_timestamp_secs(msg.get("create_time"))
-            .or_else(|| parse_timestamp_secs(msg.get("timestamp"))),
-        parse_timestamp_secs(msg.get("update_time")),
+        parse_timestamp(msg.get("create_time")).or_else(|| parse_timestamp(msg.get("timestamp"))),
+        parse_timestamp(msg.get("update_time")),
     );
 }

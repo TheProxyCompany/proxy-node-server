@@ -114,6 +114,8 @@ pub struct ConversationManifest {
     pub assistant_message_count: usize,
     pub created_at: u64,
     pub updated_at: u64,
+    #[serde(default)]
+    pub updated_at_subsec_nanos: u32,
     pub preview: String,
     pub participants: Vec<String>,
 }
@@ -130,6 +132,8 @@ pub struct ImportedConversation {
     pub assistant_message_count: usize,
     pub created_at: u64,
     pub updated_at: u64,
+    #[serde(default)]
+    pub updated_at_subsec_nanos: u32,
     pub preview: String,
     pub participants: Vec<String>,
     pub turns: Vec<ImportedTurn>,
@@ -169,7 +173,10 @@ impl ImportedConversation {
             raw_title,
             default_title,
             scope,
-            (resolved_created, resolved_updated),
+            (
+                resolved_created,
+                std::time::Duration::from_secs(resolved_updated),
+            ),
             participants,
             turns,
         )
@@ -187,6 +194,7 @@ impl ImportedConversation {
             assistant_message_count: self.assistant_message_count,
             created_at: self.created_at,
             updated_at: self.updated_at,
+            updated_at_subsec_nanos: self.updated_at_subsec_nanos,
             preview: self.preview.clone(),
             participants: self.participants.clone(),
         }
@@ -449,6 +457,7 @@ impl ChatImportRegistry {
         conversations.sort_by(|a, b| {
             b.updated_at
                 .cmp(&a.updated_at)
+                .then_with(|| b.updated_at_subsec_nanos.cmp(&a.updated_at_subsec_nanos))
                 .then_with(|| a.source_id.cmp(&b.source_id))
         });
         let conversation_count = conversations.len();
@@ -481,6 +490,7 @@ impl ChatImportRegistry {
         convs.sort_by(|a, b| {
             b.updated_at
                 .cmp(&a.updated_at)
+                .then_with(|| b.updated_at_subsec_nanos.cmp(&a.updated_at_subsec_nanos))
                 .then_with(|| a.source_id.cmp(&b.source_id))
         });
         Ok(convs)

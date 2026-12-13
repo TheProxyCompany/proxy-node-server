@@ -12,10 +12,11 @@ use serde_json::Value;
 
 use super::SourceTurns;
 use super::zip::{read_bounded_file, read_zip_entries_from_path, sniff_zip_entries_from_path};
+use crate::chat_import::util::parse_timestamp;
 use crate::chat_import::{
     CLAUDE_EXPORT_ADAPTER_ID, ChatImportAdapter, ChatImportAdapterDescriptor, ChatImportSourceKind,
-    ImportedConversation, extract_value_text, file_mtime_secs, normalize_role,
-    parse_timestamp_secs, read_sniff_head, stable_hash_hex,
+    ImportedConversation, extract_value_text, normalize_role, read_sniff_head, stable_hash_hex,
+    util::file_mtime,
 };
 
 pub struct ClaudeExportAdapter;
@@ -67,7 +68,7 @@ impl ChatImportAdapter for ClaudeExportAdapter {
         let mut out = Vec::new();
         let mut matched = false;
         for file in files {
-            let fallback_ts = file_mtime_secs(&file);
+            let fallback_ts = file_mtime(&file);
             let mut parse = |name: &str, bytes: &[u8]| {
                 out.extend(parse_anthropic_json(name, bytes, fallback_ts)?);
                 Ok(())
@@ -195,10 +196,16 @@ fn looks_like_claude_export(name: &str, head: &[u8]) -> bool {
 fn dedupe_conversations(items: Vec<ImportedConversation>) -> Vec<ImportedConversation> {
     let mut index_by_id: HashMap<String, usize> = HashMap::with_capacity(items.len());
     let mut out: Vec<ImportedConversation> = Vec::with_capacity(items.len());
+    let revision = |item: &ImportedConversation| {
+        (
+            item.updated_at,
+            item.updated_at_subsec_nanos,
+            item.message_count,
+        )
+    };
     for item in items {
         if let Some(&idx) = index_by_id.get(&item.source_id) {
-            if (item.updated_at, item.message_count) > (out[idx].updated_at, out[idx].message_count)
-            {
+            if revision(&item) > revision(&out[idx]) {
                 out[idx] = item;
             }
         } else {
@@ -212,10 +219,9 @@ fn dedupe_conversations(items: Vec<ImportedConversation>) -> Vec<ImportedConvers
 fn parse_anthropic_json(
     name: &str,
     bytes: &[u8],
-    fallback_ts: u64,
+    fallback_ts: std::time::Duration,
 ) -> Result<Vec<ImportedConversation>, String> {
-    let root: Value =
-        serde_json::from_slice(bytes).map_err(|e| format!("parsing Claude export JSON: {e}"))?;
+    let root = super::json::parse(bytes).map_err(|e| format!("parsing Claude export JSON: {e}"))?;
     let items: Vec<&Value> = match &root {
         Value::Array(arr) => arr.iter().collect(),
         Value::Object(map) => map
@@ -252,15 +258,15 @@ fn parse_anthropic_json(
                     source.push(
                         role,
                         content,
-                        parse_timestamp_secs(message.get("created_at")),
-                        parse_timestamp_secs(message.get("updated_at")),
+                        parse_timestamp(message.get("created_at")),
+                        parse_timestamp(message.get("updated_at")),
                     );
                 }
             }
         }
         let (dates, turns) = source.resolve(
-            parse_timestamp_secs(conv.get("created_at")),
-            parse_timestamp_secs(conv.get("updated_at")),
+            parse_timestamp(conv.get("created_at")),
+            parse_timestamp(conv.get("updated_at")),
             fallback_ts,
         );
         if turns.is_empty() {
@@ -300,7 +306,7 @@ fn parse_anthropic_json(
 fn parse_project(
     project: &Value,
     project_entry: bool,
-    fallback_ts: u64,
+    fallback_ts: std::time::Duration,
 ) -> Option<ImportedConversation> {
     if project
         .get("is_starter_project")
@@ -327,7 +333,7 @@ fn parse_project(
             .map(str::trim)
             .filter(|s| !s.is_empty())
     }
-    let parsed_created_at = parse_timestamp_secs(project.get("created_at"));
+    let parsed_created_at = parse_timestamp(project.get("created_at"));
     let mut source = SourceTurns::default();
     for (key, label) in [
         ("description", "Project description"),
@@ -353,13 +359,13 @@ fn parse_project(
         source.push(
             "note".into(),
             format!("Project knowledge: {filename}\n\n{content}"),
-            parse_timestamp_secs(doc.get("created_at")),
-            parse_timestamp_secs(doc.get("updated_at")),
+            parse_timestamp(doc.get("created_at")),
+            parse_timestamp(doc.get("updated_at")),
         );
     }
     let (dates, turns) = source.resolve(
         parsed_created_at,
-        parse_timestamp_secs(project.get("updated_at")),
+        parse_timestamp(project.get("updated_at")),
         fallback_ts,
     );
     if turns.is_empty() {
@@ -373,7 +379,7 @@ fn parse_project(
             "claude_export:project:{}",
             stable_hash_hex(&format!(
                 "{}:{}:{}",
-                parsed_created_at.unwrap_or(0),
+                parsed_created_at.unwrap_or_default().as_secs(),
                 name.unwrap_or_default(),
                 turns[0].content
             ))

@@ -8,7 +8,7 @@ use serde_json::Value;
 use crate::chat_import::{
     ChatImportAdapter, ChatImportAdapterDescriptor, ChatImportSourceKind, ImportedConversation,
     ImportedTurn, MARKDOWN_JSONL_ADAPTER_ID, collect_files_bounded, extract_value_text,
-    file_mtime_secs, normalize_role, parse_timestamp_secs, sanitize_slug, stable_hash_hex,
+    normalize_role, sanitize_slug, stable_hash_hex, util::file_mtime, util::parse_timestamp,
 };
 
 pub struct MarkdownJsonlAdapter;
@@ -107,9 +107,9 @@ fn parse_markdown_file(
     if raw.trim().is_empty() {
         return Ok(None);
     }
-    let ts = file_mtime_secs(path);
+    let ts = file_mtime(path);
     let (fm_title, body) = strip_frontmatter_and_title(raw.trim());
-    let turns = parse_markdown_turns(body, ts);
+    let turns = parse_markdown_turns(body, ts.as_secs());
     if turns.is_empty() {
         return Ok(None);
     }
@@ -135,14 +135,13 @@ fn parse_markdown_file(
     } else {
         vec!["owner".to_string()]
     };
-    Ok(Some(ImportedConversation::from_turns(
+    Ok(Some(ImportedConversation::from_dated_turns(
         format!("markdown:{key}"),
         MARKDOWN_JSONL_ADAPTER_ID,
         fm_title.as_deref().or(h1),
         stem,
         "owner".to_string(),
-        ts,
-        ts,
+        (ts.as_secs(), ts),
         participants,
         turns,
     )))
@@ -242,7 +241,7 @@ fn parse_generic_jsonl_file(
     let (mut turns, mut explicit_id, mut explicit_title) = (Vec::new(), None, None);
 
     for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        let Ok(v) = serde_json::from_str::<Value>(line) else {
+        let Ok(v) = super::json::parse(line.as_bytes()) else {
             continue;
         };
         if explicit_id.is_none() {
@@ -272,7 +271,7 @@ fn parse_generic_jsonl_file(
             .map(extract_value_text)
             .unwrap_or_default();
         if !content.trim().is_empty() {
-            let ts = parse_timestamp_secs(
+            let ts = parse_timestamp(
                 v.get("timestamp")
                     .or_else(|| v.get("at"))
                     .or_else(|| v.get("created_at")),
@@ -294,20 +293,19 @@ fn parse_generic_jsonl_file(
     let slug = explicit_id
         .or_else(|| rel_key.map(sanitize_slug))
         .unwrap_or_else(|| sanitize_slug(stem));
-    timestamps.fill_if_undated(&mut turns, path);
+    let dates = timestamps.dates(&mut turns, path, None);
     let key = if slug.is_empty() {
         stable_hash_hex(&turns[0].content)
     } else {
         slug
     };
-    Ok(Some(ImportedConversation::from_turns(
+    Ok(Some(ImportedConversation::from_dated_turns(
         format!("jsonl:{key}"),
         MARKDOWN_JSONL_ADAPTER_ID,
         explicit_title.as_deref(),
         stem,
         "owner".to_string(),
-        0,
-        0,
+        dates,
         vec!["user".to_string(), "assistant".to_string()],
         turns,
     )))

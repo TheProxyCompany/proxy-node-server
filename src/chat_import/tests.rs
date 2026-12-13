@@ -74,10 +74,10 @@ fn chatgpt_zip_inventory_and_selective_load() {
         {
             "id": "conv-beta",
             "title": "Second Chat",
-            "create_time": 1_700_000_200.0,
-            "update_time": 1_700_000_250.0,
+            "create_time": 1_700_000_100.0,
+            "update_time": 1_700_000_120.5,
             "messages": [
-                { "role": "user", "content": "Ping", "timestamp": 1_700_000_210_u64 }
+                { "role": "user", "content": "Ping", "timestamp": 1_700_000_110_u64 }
             ]
         }
     ]);
@@ -100,6 +100,15 @@ fn chatgpt_zip_inventory_and_selective_load() {
     assert_eq!(inv.conversations[1].source_id, "chatgpt:conv-alpha");
     assert_eq!(inv.conversations[1].user_message_count, 1);
     assert_eq!(inv.conversations[1].assistant_message_count, 1);
+    let all = reg
+        .load_conversations("chatgpt", Some(&zip_path), None, None)
+        .unwrap();
+    assert_eq!(
+        all.iter()
+            .map(ImportedConversation::summary)
+            .collect::<Vec<_>>(),
+        inv.conversations
+    );
 
     let selected: HashSet<String> = ["chatgpt:conv-alpha".to_string()].into_iter().collect();
     let loaded = reg
@@ -204,7 +213,10 @@ fn claude_export_claude_code_codex_and_markdown_adapters_parse_cleanly() {
     .expect("write md");
     fs::write(
         notes_dir.join("log.jsonl"),
-        "{\"conversation_id\":\"j1\",\"title\":\"Quick Log\",\"role\":\"user\",\"content\":\"Hello\",\"timestamp\":200}\n{\"content\":\"Undated\"}\n",
+        r#"{"conversation_id":"j1","title":"Quick Log","role":"user","content":"Hello","timestamp":0}
+{"content":"Updated","timestamp":1797076801.900000009}
+{"content":"Earlier","timestamp":1.797076801900000001e9}
+{"content":"Undated"}"#,
     )
     .expect("write jsonl");
     let md_convs = reg
@@ -215,7 +227,10 @@ fn claude_export_claude_code_codex_and_markdown_adapters_parse_cleanly() {
         .iter()
         .find(|item| item.source_id == "jsonl:j1")
         .unwrap();
-    assert_eq!(log.updated_at, 200);
+    assert_eq!(log.created_at, 0);
+    assert_eq!(log.updated_at, 1_797_076_801);
+    assert_eq!(log.updated_at_subsec_nanos, 900_000_009);
+    assert_eq!(log.turns[3].timestamp, 1_797_076_801);
 }
 
 #[cfg(feature = "sqlite")]
@@ -232,10 +247,10 @@ fn hermes_and_proxy_threads_sqlite_stores_scan_and_overview() {
         let conn = rusqlite::Connection::open(prof_dir.join("state.db")).expect("open state.db");
         conn.execute_batch(
             "CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, started_at TEXT, ended_at TEXT);
-             CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, timestamp TEXT, updated_at TEXT);
+             CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, timestamp TEXT, updated_at REAL);
              INSERT INTO sessions VALUES ('h-1', 'Triage Run', NULL, NULL);
              INSERT INTO messages VALUES (1, 'h-1', 'user', 'Check open PRs', NULL, NULL);
-             INSERT INTO messages VALUES (2, 'h-1', 'assistant', '3 PRs ready.', '0', '300');",
+             INSERT INTO messages VALUES (2, 'h-1', 'assistant', '3 PRs ready.', '0', 1797076801.1234567);",
         )
         .expect("seed hermes state.db");
     }
@@ -258,7 +273,11 @@ fn hermes_and_proxy_threads_sqlite_stores_scan_and_overview() {
             hermes_inv.conversations[0].created_at,
             hermes_inv.conversations[0].updated_at
         ),
-        (0, 300)
+        (0, 1_797_076_801)
+    );
+    assert_eq!(
+        hermes_inv.conversations[0].updated_at_subsec_nanos,
+        123_456_700
     );
     assert_eq!(hermes_inv.conversations.last().unwrap().updated_at, 200);
 

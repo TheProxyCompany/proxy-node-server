@@ -13,8 +13,8 @@ use super::{
 };
 use crate::chat_import::{
     CLAUDE_CODE_ADAPTER_ID, ChatImportAdapter, ChatImportAdapterDescriptor, ChatImportSourceKind,
-    ImportedConversation, ImportedTurn, collect_files_bounded, normalize_role,
-    parse_timestamp_secs, stable_hash_hex, user_home_dir,
+    ImportedConversation, ImportedTurn, collect_files_bounded, normalize_role, stable_hash_hex,
+    user_home_dir, util::parse_timestamp,
 };
 
 pub struct ClaudeCodeAdapter;
@@ -195,7 +195,7 @@ fn parse_claude_code_jsonl(path: &Path) -> Result<Vec<ImportedConversation>, Str
         if trimmed.is_empty() || !is_relevant_claude_line(trimmed) {
             continue;
         }
-        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        let Ok(val) = super::json::parse(trimmed.as_bytes()) else {
             continue;
         };
         if session_id.is_none() {
@@ -216,7 +216,7 @@ fn parse_claude_code_jsonl(path: &Path) -> Result<Vec<ImportedConversation>, Str
                 turns.push(ImportedTurn {
                     role: normalize_role(kind),
                     content,
-                    timestamp: timestamps.inherit(parse_timestamp_secs(val.get("timestamp"))),
+                    timestamp: timestamps.inherit(parse_timestamp(val.get("timestamp"))),
                 });
             }
         }
@@ -232,16 +232,15 @@ fn parse_claude_code_jsonl(path: &Path) -> Result<Vec<ImportedConversation>, Str
     let sid = session_id
         .or(stem)
         .unwrap_or_else(|| stable_hash_hex(&path.to_string_lossy()));
-    timestamps.fill_if_undated(&mut turns, path);
+    let dates = timestamps.dates(&mut turns, path, None);
 
-    Ok(vec![ImportedConversation::from_turns(
+    Ok(vec![ImportedConversation::from_dated_turns(
         format!("claude_code:{sid}"),
         CLAUDE_CODE_ADAPTER_ID,
         summary_title.as_deref(),
         "Claude Code Session",
         "owner".to_string(),
-        0,
-        0,
+        dates,
         vec!["user".to_string(), "Claude Code".to_string()],
         turns,
     )])

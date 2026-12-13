@@ -12,13 +12,13 @@ use rusqlite::{Connection, OpenFlags, Statement, params};
 use super::ProviderFilter;
 use super::{PROXY_NATIVE_SPEC, ProxyDbAdapterSpec};
 #[cfg(feature = "sqlite")]
-use super::{has_sqlite_table, query_source_turns, sqlite_opt_col, sqlite_table_columns};
+use super::{has_sqlite_table, query_source_turns, sql_date, sqlite_opt_col, sqlite_table_columns};
+#[cfg(feature = "sqlite")]
+use crate::chat_import::util::file_mtime;
 use crate::chat_import::{
     ChatImportAdapter, ChatImportAdapterDescriptor, ChatImportSourceKind, ImportedConversation,
     PROXY_THREADS_ADAPTER_ID,
 };
-#[cfg(feature = "sqlite")]
-use crate::chat_import::{file_mtime_secs, parse_timestamp_str};
 
 pub struct ProxyThreadsAdapter;
 
@@ -145,8 +145,8 @@ type ConvRow = (
     Option<String>,
     Option<String>,
     Option<String>,
-    Option<String>,
-    Option<String>,
+    Option<std::time::Duration>,
+    Option<std::time::Duration>,
 );
 
 #[cfg(feature = "sqlite")]
@@ -250,7 +250,7 @@ pub(crate) fn parse_proxy_db_for_spec(
     } else {
         path.to_path_buf()
     };
-    let fallback_ts = file_mtime_secs(&db_path);
+    let fallback_ts = file_mtime(&db_path);
     let conn = open_proxy_ro(&db_path)?;
     if !has_sqlite_table(&conn, &db_path, "conversations")? {
         return Ok(Vec::new());
@@ -271,7 +271,7 @@ pub(crate) fn parse_proxy_db_for_spec(
         "'direct'"
     };
     let sql = format!(
-        "SELECT CAST(c.id AS TEXT), {}, {}, {kind_expr}, {}, {}
+        "SELECT CAST(c.id AS TEXT), CAST({} AS TEXT), CAST({} AS TEXT), {kind_expr}, {}, {}
          FROM conversations c WHERE {arch_pred}{provider_pred} ORDER BY c.rowid ASC",
         sqlite_opt_col(
             &cols,
@@ -292,8 +292,8 @@ pub(crate) fn parse_proxy_db_for_spec(
                 r.get(1)?,
                 r.get(2)?,
                 r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
+                sql_date(r, 4)?,
+                sql_date(r, 5)?,
             ))
         })
         .map_err(|e| format!("querying conversations: {e}"))?
@@ -306,7 +306,7 @@ pub(crate) fn parse_proxy_db_for_spec(
 
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-    for (cid, ext_sid, raw_title, kind_opt, created_raw, updated_raw) in convs {
+    for (cid, ext_sid, raw_title, kind_opt, created, updated) in convs {
         let source_id = (spec.make_source_id)(&cid, ext_sid.as_deref());
         if selected.is_some_and(|ids| !ids.contains(&source_id)) || !seen.insert(source_id.clone())
         {
@@ -332,11 +332,7 @@ pub(crate) fn parse_proxy_db_for_spec(
         {
             source = query_source_turns(st, &cid)?;
         }
-        let (dates, turns) = source.resolve(
-            created_raw.as_deref().and_then(parse_timestamp_str),
-            updated_raw.as_deref().and_then(parse_timestamp_str),
-            fallback_ts,
-        );
+        let (dates, turns) = source.resolve(created, updated, fallback_ts);
         if turns.is_empty() {
             continue;
         }

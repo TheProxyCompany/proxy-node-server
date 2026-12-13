@@ -6,16 +6,18 @@ pub mod claude_code;
 pub mod claude_export;
 pub mod codex;
 pub mod hermes;
+mod json;
 pub mod markdown_jsonl;
 pub mod proxy_threads;
 mod zip;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::chat_import::{
     CLAUDE_CODE_ADAPTER_ID, CODEX_ADAPTER_ID, HERMES_ADAPTER_ID, ImportedConversation,
-    ImportedTurn, PROXY_THREADS_ADAPTER_ID, file_mtime_secs,
+    ImportedTurn, PROXY_THREADS_ADAPTER_ID, util::file_mtime,
 };
 
 #[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
@@ -127,13 +129,19 @@ pub(crate) const CODEX_MESH_SPEC: ProxyDbAdapterSpec = ProxyDbAdapterSpec {
 #[derive(Default)]
 struct SourceTurns {
     turns: Vec<ImportedTurn>,
-    earliest: Option<u64>,
-    latest: Option<u64>,
+    earliest: Option<Duration>,
+    latest: Option<Duration>,
     undated: Vec<usize>,
 }
 
 impl SourceTurns {
-    fn push(&mut self, role: String, content: String, created: Option<u64>, updated: Option<u64>) {
+    fn push(
+        &mut self,
+        role: String,
+        content: String,
+        created: Option<Duration>,
+        updated: Option<Duration>,
+    ) {
         let timestamp = created.max(updated);
         if let Some(start) = created.or(updated) {
             self.earliest = Some(self.earliest.map_or(start, |prev| prev.min(start)));
@@ -144,31 +152,37 @@ impl SourceTurns {
         self.turns.push(ImportedTurn {
             role,
             content,
-            timestamp: timestamp.unwrap_or(0),
+            timestamp: timestamp.unwrap_or_default().as_secs(),
         });
     }
 
     fn resolve(
         mut self,
-        created: Option<u64>,
-        updated: Option<u64>,
-        fallback: u64,
-    ) -> ((u64, u64), Vec<ImportedTurn>) {
+        created: Option<Duration>,
+        updated: Option<Duration>,
+        fallback: Duration,
+    ) -> ((u64, Duration), Vec<ImportedTurn>) {
         let start = created.or(self.earliest).or(updated).unwrap_or(fallback);
         let end = created.max(updated).max(self.latest).unwrap_or(start);
         for index in self.undated {
-            self.turns[index].timestamp = start;
+            self.turns[index].timestamp = start.as_secs();
         }
-        ((start, end), self.turns)
+        ((start.as_secs(), end), self.turns)
     }
 }
 
 #[cfg(feature = "sqlite")]
-fn sql_date(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Option<u64>> {
-    Ok(row
-        .get::<_, Option<String>>(column)?
-        .as_deref()
-        .and_then(crate::chat_import::parse_timestamp_str))
+fn sql_date(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Option<Duration>> {
+    use super::util::{epoch_duration, parse_date};
+    use rusqlite::types::ValueRef;
+    Ok(match row.get_ref(column)? {
+        ValueRef::Integer(value) => u64::try_from(value)
+            .ok()
+            .map(|whole| epoch_duration(whole, 0)),
+        ValueRef::Real(value) => parse_date(&value.to_string()),
+        ValueRef::Text(text) => std::str::from_utf8(text).ok().and_then(parse_date),
+        _ => None,
+    })
 }
 
 #[cfg(feature = "sqlite")]
@@ -196,21 +210,35 @@ fn query_source_turns(stmt: &mut rusqlite::Statement<'_>, id: &str) -> Result<So
 
 #[derive(Default)]
 struct TurnTimestamps {
-    last_explicit: Option<u64>,
+    earliest: Option<Duration>,
+    last_explicit: Duration,
+    latest: Duration,
 }
 
 impl TurnTimestamps {
-    fn inherit(&mut self, timestamp: Option<u64>) -> u64 {
-        self.last_explicit = timestamp.or(self.last_explicit);
-        self.last_explicit.unwrap_or(0)
+    fn inherit(&mut self, timestamp: Option<Duration>) -> u64 {
+        if let Some(date) = timestamp {
+            self.earliest = Some(self.earliest.map_or(date, |start| start.min(date)));
+            self.latest = self.latest.max(date);
+            self.last_explicit = date;
+        }
+        self.last_explicit.as_secs()
     }
 
-    fn fill_if_undated(&self, turns: &mut [ImportedTurn], path: &Path) {
-        if self.last_explicit.is_none() && !turns.is_empty() {
-            let timestamp = file_mtime_secs(path);
+    fn dates(
+        self,
+        turns: &mut [ImportedTurn],
+        path: &Path,
+        created: Option<Duration>,
+    ) -> (u64, Duration) {
+        if let Some(start) = created.or(self.earliest) {
+            (start.as_secs(), self.latest.max(start))
+        } else {
+            let date = file_mtime(path);
             for turn in turns {
-                turn.timestamp = timestamp;
+                turn.timestamp = date.as_secs();
             }
+            (date.as_secs(), date)
         }
     }
 }
@@ -245,13 +273,7 @@ pub(crate) fn sqlite_opt_col(cols: &[String], candidates: &[&str], prefix: &str)
     candidates
         .iter()
         .find(|&&c| cols.iter().any(|existing| existing == c))
-        .map(|c| {
-            if prefix.is_empty() {
-                format!("CAST(\"{c}\" AS TEXT)")
-            } else {
-                format!("CAST({prefix}\"{c}\" AS TEXT)")
-            }
-        })
+        .map(|column| format!("{prefix}\"{column}\""))
         .unwrap_or_else(|| "NULL".to_string())
 }
 

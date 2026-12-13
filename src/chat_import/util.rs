@@ -4,7 +4,7 @@
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -19,7 +19,7 @@ impl ImportedConversation {
         raw_title: Option<&str>,
         default_title: &str,
         scope: String,
-        (created_at, updated_at): (u64, u64),
+        (created_at, updated_at): (u64, Duration),
         participants: Vec<String>,
         turns: Vec<ImportedTurn>,
     ) -> Self {
@@ -32,7 +32,8 @@ impl ImportedConversation {
             user_message_count: turns.iter().filter(|turn| turn.role == "user").count(),
             assistant_message_count: turns.iter().filter(|turn| turn.role == "assistant").count(),
             created_at,
-            updated_at,
+            updated_at: updated_at.as_secs(),
+            updated_at_subsec_nanos: updated_at.subsec_nanos(),
             preview: preview_from_turns(&turns),
             participants,
             turns,
@@ -166,51 +167,89 @@ pub fn normalize_role(raw: &str) -> String {
 
 /// Parse a JSON timestamp value (seconds, milliseconds, microseconds, float, or ISO-8601 string) into UNIX seconds.
 pub fn parse_timestamp_secs(val: Option<&Value>) -> Option<u64> {
-    let v = val?;
-    if let Some(n) = v.as_u64() {
-        return Some(normalize_epoch_units(n));
-    }
-    if let Some(f) = v.as_f64()
-        && f.is_finite()
-        && f >= 0.0
-    {
-        return Some(normalize_epoch_units(f as u64));
-    }
-    if let Some(s) = v.as_str() {
-        return parse_timestamp_str(s);
-    }
-    None
+    parse_timestamp(val).map(|date| date.as_secs())
 }
 
-/// Parse a numeric or ISO-8601 / RFC-3339 / SQLite datetime string into UNIX seconds.
+pub(super) fn parse_timestamp(val: Option<&Value>) -> Option<Duration> {
+    let value = val?;
+    match value {
+        Value::String(text) => parse_date(text),
+        Value::Number(number) => number
+            .as_u64()
+            .map(|whole| epoch_duration(whole, 0))
+            .or_else(|| parse_date(&number.to_string())),
+        _ => None,
+    }
+}
+
 pub fn parse_timestamp_str(raw: &str) -> Option<u64> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    parse_date(raw).map(|date| date.as_secs())
+}
+
+pub(super) fn parse_date(raw: &str) -> Option<Duration> {
+    let text = raw.trim();
+    if text.as_bytes().get(4) == Some(&b'-') && text.as_bytes().get(7) == Some(&b'-') {
+        return parse_iso8601(text);
+    }
+    if let Ok(whole) = text.parse::<u64>() {
+        return Some(epoch_duration(whole, 0));
+    }
+    decimal_epoch(text)
+}
+
+pub(super) fn epoch_duration(whole: u64, nanos: u32) -> Duration {
+    let scale = if whole > 100_000_000_000_000 {
+        1_000_000
+    } else if whole > 100_000_000_000 {
+        1_000
+    } else {
+        1
+    };
+    Duration::new(whole, nanos) / scale
+}
+
+fn decimal_epoch(text: &str) -> Option<Duration> {
+    let (mantissa, exponent) = match text.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, i64::from(exponent.parse::<i32>().ok()?)),
+        None => (text, 0),
+    };
+    let mantissa = mantissa.strip_prefix('+').unwrap_or(mantissa);
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    if whole.is_empty() && fraction.is_empty() {
         return None;
     }
-    if let Ok(n) = trimmed.parse::<u64>() {
-        return Some(normalize_epoch_units(n));
+    let point = whole.len() as i64 + exponent;
+    let mut units = 0u64;
+    let mut nanos = 0;
+    for (index, byte) in whole.bytes().chain(fraction.bytes()).enumerate() {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        let digit = byte - b'0';
+        if digit == 0 {
+            continue;
+        }
+        let power = point - 1 - index as i64;
+        if power >= 0 {
+            let place = 10u64.checked_pow(power.try_into().ok()?)?;
+            units = units.checked_add(place.checked_mul(u64::from(digit))?)?;
+        } else if power >= -9 {
+            nanos += u32::from(digit) * 10u32.pow((9 + power) as u32);
+        }
     }
-    if let Ok(f) = trimmed.parse::<f64>()
-        && f.is_finite()
-        && f >= 0.0
-    {
-        return Some(normalize_epoch_units(f as u64));
-    }
-    parse_iso8601_secs(trimmed)
+    Some(epoch_duration(units, nanos))
 }
 
-fn normalize_epoch_units(raw: u64) -> u64 {
-    if raw > 100_000_000_000_000 {
-        raw / 1_000_000
-    } else if raw > 100_000_000_000 {
-        raw / 1_000
-    } else {
-        raw
-    }
+fn fractional_nanos(digits: &str) -> u32 {
+    digits
+        .bytes()
+        .take(9)
+        .zip((0..9).rev())
+        .map(|(digit, place)| u32::from(digit - b'0') * 10u32.pow(place))
+        .sum()
 }
 
-fn parse_iso8601_secs(s: &str) -> Option<u64> {
+fn parse_iso8601(s: &str) -> Option<Duration> {
     if s.len() < 10 {
         return None;
     }
@@ -226,11 +265,11 @@ fn parse_iso8601_secs(s: &str) -> Option<u64> {
     }
     let days = days_from_civil(year, month, day);
     if s.len() == 10 {
-        return u64::try_from((days * 86_400).max(0)).ok();
+        return Some(Duration::from_secs((days * 86_400).max(0) as u64));
     }
     let sep = b[10];
     if sep != b'T' && sep != b't' && sep != b' ' {
-        return u64::try_from((days * 86_400).max(0)).ok();
+        return Some(Duration::from_secs((days * 86_400).max(0) as u64));
     }
     let rest = s.get(11..)?.trim();
     if rest.len() < 8 || rest.as_bytes()[2] != b':' || rest.as_bytes()[5] != b':' {
@@ -243,13 +282,22 @@ fn parse_iso8601_secs(s: &str) -> Option<u64> {
         return None;
     }
     let mut tail = rest.get(8..).unwrap_or_default().trim();
+    let mut nanos = 0;
     if let Some(after_dot) = tail.strip_prefix('.') {
         let frac_len = after_dot.bytes().take_while(|c| c.is_ascii_digit()).count();
+        if frac_len == 0 {
+            return None;
+        }
+        nanos = fractional_nanos(&after_dot[..frac_len]);
         tail = after_dot.get(frac_len..).unwrap_or_default().trim();
     }
     let tz_offset_secs = parse_tz_offset_secs(tail)?;
     let epoch = days * 86_400 + hour * 3_600 + min * 60 + sec - tz_offset_secs;
-    u64::try_from(epoch.max(0)).ok()
+    Some(if epoch < 0 {
+        Duration::ZERO
+    } else {
+        Duration::new(epoch as u64, nanos)
+    })
 }
 
 fn parse_tz_offset_secs(tail: &str) -> Option<i64> {
@@ -262,19 +310,16 @@ fn parse_tz_offset_secs(tail: &str) -> Option<i64> {
         _ => return None,
     };
     let digits = &tail[1..];
-    let (hh, mm) = if let Some((h, m)) = digits.split_once(':') {
-        (h.parse::<i64>().ok()?, m.parse::<i64>().ok()?)
-    } else if digits.len() == 4 {
-        (
-            digits[0..2].parse::<i64>().ok()?,
-            digits[2..4].parse::<i64>().ok()?,
-        )
-    } else if digits.len() == 2 {
-        (digits.parse::<i64>().ok()?, 0)
-    } else {
-        return None;
+    let pair = |text: &str| match text.as_bytes() {
+        [high @ b'0'..=b'9', low @ b'0'..=b'9'] => Some(i64::from((high - b'0') * 10 + low - b'0')),
+        _ => None,
     };
-    Some(sign * (hh * 3_600 + mm * 60))
+    let hours = pair(digits.get(..2)?)?;
+    let minutes = match digits.get(2..)? {
+        "" => 0,
+        rest => pair(rest.strip_prefix(':').unwrap_or(rest))?,
+    };
+    (hours < 24 && minutes < 60).then_some(sign * (hours * 3_600 + minutes * 60))
 }
 
 /// Howard Hinnant's civil-date-to-days-since-1970-01-01 algorithm.
@@ -291,12 +336,15 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
 
 /// Best-effort file modification timestamp in UNIX seconds.
 pub fn file_mtime_secs(path: &Path) -> u64 {
+    file_mtime(path).as_secs()
+}
+
+pub(super) fn file_mtime(path: &Path) -> Duration {
     fs::metadata(path)
         .ok()
         .and_then(|m| m.modified().ok())
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or_else(|| unix_now_ms() / 1_000)
+        .unwrap_or_else(|| Duration::from_millis(unix_now_ms()))
 }
 
 /// Recursively extract plain text from nested JSON message structures.
