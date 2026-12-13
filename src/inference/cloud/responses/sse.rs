@@ -68,14 +68,10 @@ pub fn parse_sse_event(
                 Err(err) => return vec![Err(err)],
             }
             if let Some(error) = json.pointer("/response/error") {
-                let error_type = error
-                    .get("code")
-                    .and_then(crate::inference::error::specific_error_code)
-                    .or_else(|| {
-                        error
-                            .get("type")
-                            .and_then(crate::inference::error::specific_error_code)
-                    });
+                let error_type = crate::inference::error::stream_error_type(
+                    error,
+                    &["/code", "/type", "/metadata/provider_code"],
+                );
                 let message = error
                     .get("message")
                     .and_then(Value::as_str)
@@ -319,20 +315,11 @@ pub fn parse_sse_event(
                 .or_else(|| json.get("message").and_then(Value::as_str))
                 .unwrap_or("Unknown error")
                 .to_string();
+            let fields = &["/code", "/type", "/metadata/provider_code"];
             let error_type = json
                 .get("error")
-                .and_then(|e| {
-                    e.get("code")
-                        .and_then(crate::inference::error::specific_error_code)
-                        .or_else(|| {
-                            e.get("type")
-                                .and_then(crate::inference::error::specific_error_code)
-                        })
-                })
-                .or_else(|| {
-                    json.get("code")
-                        .and_then(crate::inference::error::specific_error_code)
-                })
+                .and_then(|e| crate::inference::error::stream_error_type(e, fields))
+                .or_else(|| crate::inference::error::stream_error_type(&json, fields))
                 .unwrap_or_else(|| "stream_error".to_string());
             events.push(Ok(ResponseEvent::Error(StreamErrorEvent {
                 sequence_number: next_sequence(sequence_number),

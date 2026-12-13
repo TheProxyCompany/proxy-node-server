@@ -135,13 +135,13 @@ pub(crate) fn response_event_payload(event: ResponseEvent) -> Result<Value, serd
             add_event_type("response.reasoning_summary_text.done", payload)
         }
         ResponseEvent::Error(payload) => {
-            let status = crate::inference::InferenceError::sse_status_from_error_type(
+            let status = crate::inference::InferenceError::stream_error_status(
                 &payload.error.error_type,
-            )
-            .and_then(|code| StatusCode::from_u16(code).ok());
+                &payload.error.message,
+            );
             let mut value = add_event_type("error", payload)?;
             if let Some(status) = status {
-                let code = json!(status.as_u16());
+                let code = json!(status);
                 if let Some(error_obj) = value.get_mut("error").and_then(Value::as_object_mut) {
                     error_obj.insert("status".to_string(), code.clone());
                 }

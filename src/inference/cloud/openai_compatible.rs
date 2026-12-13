@@ -289,34 +289,24 @@ pub(super) async fn checked_response(
     if status.is_success() {
         return Ok(response);
     }
-    let openrouter = is_openrouter_route(Some(response.url().as_str()), Some(provider));
     let body = response.text().await.unwrap_or_default();
-    Err(classify_error(status, body, provider, openrouter))
+    Err(error_from_body(status, body, provider))
 }
 
 pub fn error_from_body(status: StatusCode, error_text: String, provider: &str) -> InferenceError {
-    classify_error(
-        status,
-        error_text,
-        provider,
-        is_openrouter_route(None, Some(provider)),
-    )
-}
-
-fn classify_error(
-    status: StatusCode,
-    error_text: String,
-    provider: &str,
-    openrouter: bool,
-) -> InferenceError {
     if !matches!(status.as_u16(), 402 | 403 | 429) {
         return InferenceError::api_error_from_body(status.as_u16(), error_text);
     }
     let body: Value = serde_json::from_str(&error_text).unwrap_or_default();
-    let source = body
-        .pointer("/error/metadata/limit_source")
-        .and_then(Value::as_str)
-        .map(|source| source.trim().to_ascii_lowercase());
+    let code = body
+        .get("error")
+        .and_then(|error| {
+            crate::inference::error::stream_error_type(
+                error,
+                &["/code", "/type", "/metadata/provider_code"],
+            )
+        })
+        .or_else(|| crate::inference::error::stream_error_type(&body, &["/code", "/type"]));
     let message = body
         .pointer("/error/message")
         .and_then(Value::as_str)
@@ -325,68 +315,31 @@ fn classify_error(
         .map(str::trim)
         .filter(|msg| !msg.is_empty())
         .unwrap_or(&error_text);
-    if source.as_deref() == Some("openrouter_in_flight_budget") {
+    if code
+        .as_deref()
+        .is_some_and(|code| code.eq_ignore_ascii_case("openrouter_in_flight_budget"))
+    {
         return InferenceError::RateLimited {
             message: message.into(),
         };
     }
-    let quota_code = [
-        "/error/code",
-        "/error/type",
-        "/error/metadata/provider_code",
-        "/code",
-        "/type",
-    ]
-    .iter()
-    .any(|path| {
-        body.pointer(path)
-            .and_then(Value::as_str)
-            .is_some_and(|code| InferenceError::sse_status_from_error_type(code) == Some(402))
-    });
-    let openrouter_throttle = status == StatusCode::TOO_MANY_REQUESTS
-        && (openrouter
-            || source
-                .as_deref()
-                .is_some_and(|source| source.starts_with("openrouter_"))
-            || body
-                .pointer("/error/metadata/error_type")
-                .and_then(Value::as_str)
-                == Some("rate_limit_exceeded"));
+    let throttle = status == StatusCode::TOO_MANY_REQUESTS;
     if status == StatusCode::PAYMENT_REQUIRED
-        || quota_code
-        || has_quota_or_billing_message(message, openrouter_throttle)
-        || matches!(
-            source.as_deref(),
-            Some(
-                "openrouter_key_limit"
-                    | "openrouter_credits"
-                    | "openrouter_workspace_budget"
-                    | "openrouter_guardrail_budget"
-            )
-        )
+        || code
+            .as_deref()
+            .and_then(InferenceError::sse_status_from_error_type)
+            == Some(402)
+        || InferenceError::has_quota_or_billing_message(message, throttle)
     {
         return InferenceError::InsufficientQuota {
             provider: provider.into(),
             message: message.into(),
         };
     }
-    if status == StatusCode::TOO_MANY_REQUESTS {
+    if throttle {
         return InferenceError::RateLimited {
             message: message.into(),
         };
     }
     InferenceError::api_error_from_body(status.as_u16(), error_text)
-}
-
-fn has_quota_or_billing_message(message: &str, throttle: bool) -> bool {
-    let message = message.to_ascii_lowercase();
-    message.contains("key limit exceeded")
-        || message.contains("spend limit")
-        || message.contains("insufficient credits")
-        || message.contains("credits exhausted")
-        || message.contains("no credits remaining")
-        || message.contains("credit balance is too low")
-        || message.contains("exceeded your current quota")
-        || message.contains("billing")
-        || (!throttle && (message.contains("quota") || message.contains("credit")))
 }

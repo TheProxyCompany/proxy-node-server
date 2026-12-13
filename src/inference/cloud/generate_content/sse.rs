@@ -19,14 +19,10 @@ pub fn parse_sse_event(
     };
 
     if let Some(error) = json.get("error") {
-        let error_type = error
-            .get("status")
-            .and_then(crate::inference::error::specific_error_code)
-            .or_else(|| {
-                error
-                    .get("code")
-                    .and_then(crate::inference::error::specific_error_code)
-            });
+        let error_type = crate::inference::error::stream_error_type(
+            error,
+            &["/status", "/code", "/type", "/metadata/provider_code"],
+        );
         let message = error["message"]
             .as_str()
             .unwrap_or("Unknown error")

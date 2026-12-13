@@ -162,13 +162,11 @@ impl MessagesStream {
     }
     fn format_error_event(err: Option<&Value>) -> Value {
         let raw_type = err
-            .and_then(|e| {
-                e.get("code")
-                    .and_then(crate::inference::error::specific_error_code)
-                    .or_else(|| {
-                        e.get("type")
-                            .and_then(crate::inference::error::specific_error_code)
-                    })
+            .and_then(|error| {
+                crate::inference::error::stream_error_type(
+                    error,
+                    &["/code", "/type", "/metadata/provider_code"],
+                )
             })
             .unwrap_or_else(|| "api_error".to_string());
         let message = err
@@ -180,7 +178,7 @@ impl MessagesStream {
             .and_then(|e| e.get("status"))
             .and_then(Value::as_u64)
             .or_else(|| {
-                crate::inference::InferenceError::sse_status_from_error_type(&raw_type)
+                crate::inference::InferenceError::stream_error_status(&raw_type, message)
                     .map(u64::from)
             });
         let mut error_obj = json!({"type": raw_type, "message": message});
