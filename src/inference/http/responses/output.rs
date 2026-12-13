@@ -82,7 +82,7 @@ pub(super) fn responses_error_event(
 
 fn set_error_status(
     payload: &mut Value,
-    error_path: &str,
+    parent_path: &str,
     detail: &crate::inference::responses_wire::StreamErrorDetail,
 ) -> Option<()> {
     let status =
@@ -90,11 +90,22 @@ fn set_error_status(
     payload
         .as_object_mut()?
         .insert("status".into(), status.into());
-    if let Some(error) = payload
-        .pointer_mut(error_path)
+    if let Some(parent) = payload
+        .pointer_mut(parent_path)
         .and_then(Value::as_object_mut)
     {
-        error.insert("status".into(), status.into());
+        if let Some(error) = parent.get_mut("error").and_then(Value::as_object_mut) {
+            error.insert("status".into(), status.into());
+        } else {
+            parent.insert(
+                "error".into(),
+                json!({
+                    "type": detail.error_type,
+                    "message": detail.message,
+                    "status": status,
+                }),
+            );
+        }
     }
     Some(())
 }
@@ -109,9 +120,9 @@ pub(super) fn native_error_payload(event: Option<&ResponseEvent>, data: String) 
         return data;
     };
     let changed = match detail {
-        Some(error) => set_error_status(&mut payload, "/error", error),
+        Some(error) => set_error_status(&mut payload, "", error),
         None => crate::inference::cloud::responses::failed_response_error(&payload)
-            .and_then(|error| set_error_status(&mut payload, "/response/error", &error)),
+            .and_then(|error| set_error_status(&mut payload, "/response", &error)),
     };
     if changed.is_some() {
         payload.to_string()
@@ -176,7 +187,7 @@ pub(crate) fn response_event_payload(event: ResponseEvent) -> Result<Value, serd
         }
         ResponseEvent::Error(payload) => {
             let mut value = add_event_type("error", &payload)?;
-            set_error_status(&mut value, "/error", &payload.error);
+            set_error_status(&mut value, "", &payload.error);
             Ok(value)
         }
         ResponseEvent::Done => Ok(json!({ "type": "done" })),

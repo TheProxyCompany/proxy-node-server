@@ -319,9 +319,8 @@ pub fn parse_sse_event(
 
 pub(crate) fn failed_response_error(frame: &Value) -> Option<StreamErrorDetail> {
     let response = &frame["response"];
-    let error = response.get("error")?;
     let error_type = ranked_error_type(&[
-        (error, ERROR_CODE_FIELDS),
+        (&response["error"], ERROR_CODE_FIELDS),
         (response, ERROR_CODE_FIELDS),
         (frame, &["/code", "/metadata/provider_code"]),
     ]);
