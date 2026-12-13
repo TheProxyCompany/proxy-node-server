@@ -321,7 +321,14 @@ impl GeminiStreamAdapter {
                     return Vec::new();
                 }
                 self.state = GeminiStreamState::Terminal;
-                vec![gemini_error_payload(502, "UNAVAILABLE", &ev.error.message)]
+                let (code, status) = crate::inference::InferenceError::stream_error_status(
+                    &ev.error.error_type,
+                    &ev.error.message,
+                )
+                .and_then(|code| StatusCode::from_u16(code).ok())
+                .map(|http| (http.as_u16(), grpc_status_for_http(http)))
+                .unwrap_or((502, "UNAVAILABLE"));
+                vec![gemini_error_payload(code, status, &ev.error.message)]
             }
             _ => Vec::new(),
         }

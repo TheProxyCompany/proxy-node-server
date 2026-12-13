@@ -1,8 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
-use crate::inference::error::{
-    ERROR_CODE_FIELDS, envelope_error_message, envelope_error_type, specific_error_code,
-};
+use crate::inference::error::{ERROR_CODE_FIELDS, envelope_error_message, envelope_error_type};
 
 /// Per-stream parser state; `pending_finish` defers `Done` until the trailing usage chunk or `[DONE]`.
 #[derive(Default)]
@@ -73,20 +71,12 @@ pub(crate) fn parse_sse_event_with_state(
         Err(e) => return vec![Err(InferenceError::StreamParse(e.to_string()))],
     };
 
-    if let Some(error) = json.get("error") {
-        let raw = envelope_error_message(&json).unwrap_or("Unknown error");
-        let code = error
-            .get("code")
-            .and_then(specific_error_code)
-            .or_else(|| json.get("code").and_then(specific_error_code));
-        let error_type = envelope_error_type(&json, ERROR_CODE_FIELDS);
-        let message = match code.filter(|c| !raw.contains(c.as_str())) {
-            Some(c) => format!("{c}: {raw}"),
-            None => raw.to_string(),
-        };
+    if json.get("error").is_some() {
         events.push(Ok(ProviderChunk::Error {
-            error_type,
-            message,
+            error_type: envelope_error_type(&json, ERROR_CODE_FIELDS),
+            message: envelope_error_message(&json)
+                .unwrap_or("Unknown error")
+                .to_owned(),
         }));
         return events;
     }
