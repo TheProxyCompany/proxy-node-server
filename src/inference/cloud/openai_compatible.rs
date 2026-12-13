@@ -96,6 +96,8 @@ struct KeyDetails {
     is_provisioning_key: Option<bool>,
     is_management_key: Option<bool>,
     usage: Option<f64>,
+    byok_usage: Option<f64>,
+    include_byok_in_limit: Option<bool>,
     limit: Option<f64>,
     limit_reset: Option<String>,
     limit_remaining: Option<f64>,
@@ -104,9 +106,36 @@ struct KeyDetails {
 
 #[derive(Deserialize)]
 struct KeyBudget {
+    spend_usd: Option<f64>,
+    limit_usd: Option<f64>,
     remaining_usd: Option<f64>,
     scope: Option<String>,
     reset_interval: Option<String>,
+}
+
+impl KeyDetails {
+    fn lifetime_spend(&self, effective: Option<&KeyBudget>) -> Option<(f64, f64)> {
+        let amounts = match effective {
+            Some(budget) => budget.spend_usd.zip(budget.limit_usd),
+            None => {
+                let limit = self.limit?;
+                let spent_from_balance = self.limit_remaining.map(|remaining| limit - remaining);
+                let spend = if self.include_byok_in_limit == Some(true) {
+                    self.usage
+                        .zip(self.byok_usage)
+                        .map(|(usage, byok)| usage + byok)
+                        .or(spent_from_balance)?
+                } else {
+                    let usage = self.usage?;
+                    spent_from_balance.map_or(usage, |spent| usage.max(spent))
+                };
+                Some((spend, limit))
+            }
+        };
+        amounts.filter(|(spend, limit)| {
+            spend.is_finite() && limit.is_finite() && *spend >= 0.0 && *limit >= 0.0
+        })
+    }
 }
 
 pub async fn validate_openrouter_key(
@@ -170,7 +199,7 @@ fn validate_key_details(body: &Value, provider: &str) -> Result<(), InferenceErr
         .effective_budget
         .as_ref()
         .filter(|budget| budget.remaining_usd.is_some_and(exhausted));
-    let (reason, reset, key_details) = match effective {
+    let (reason, reset, lifetime_spend) = match effective {
         Some(budget) if budget.scope.as_deref() != Some("key_limit") => {
             let reason = match budget.scope.as_deref() {
                 Some("workspace") => "workspace budget exhausted",
@@ -186,18 +215,16 @@ fn validate_key_details(body: &Value, provider: &str) -> Result<(), InferenceErr
             effective
                 .and_then(|budget| budget.reset_interval.as_deref())
                 .or(key.limit_reset.as_deref()),
-            Some(&key),
+            Some(key.lifetime_spend(effective)),
         ),
         _ => return Ok(()),
     };
-    let balance = match (reset.map(str::trim), key_details) {
+    let balance = match (reset.map(str::trim), lifetime_spend) {
         (Some(reset), _) if !reset.is_empty() => format!("$0.00 remaining; resets {reset}"),
-        (_, Some(key)) => match key.usage.zip(key.limit) {
-            Some((usage, limit)) => {
-                format!("$0.00 remaining; ${usage:.2} of ${limit:.2} used; does not reset")
-            }
-            None => "$0.00 remaining; does not reset".into(),
-        },
+        (_, Some(Some((spend, limit)))) => {
+            format!("$0.00 remaining; ${spend:.2} of ${limit:.2} used; does not reset")
+        }
+        (_, Some(None)) => "$0.00 remaining; does not reset".into(),
         _ => "$0.00 remaining".into(),
     };
     Err(InferenceError::InsufficientQuota {
