@@ -357,7 +357,8 @@ pub(crate) fn push_gemini_parts(
     let is_fn_resp = parts.iter().any(is_function_response_part);
     if let Some(prev) = contents.last_mut().filter(|prev| {
         prev.role == role
-            && (role != "user" || prev.parts.iter().any(is_function_response_part) == is_fn_resp)
+            && (role != "user"
+                || prev.parts.first().is_some_and(is_function_response_part) == is_fn_resp)
     }) {
         prev.parts.extend(parts);
     } else {

@@ -78,6 +78,8 @@ impl Serialize for ResponseInputItem {
             FunctionCall {
                 #[serde(skip_serializing_if = "Option::is_none")]
                 namespace: &'a Option<String>,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                thought_signature: &'a Option<String>,
                 call_id: &'a str,
                 name: &'a str,
                 arguments: &'a str,
@@ -132,11 +134,13 @@ impl Serialize for ResponseInputItem {
             }
             .serialize(serializer),
             Self::FunctionCall {
+                thought_signature,
                 namespace,
                 call_id,
                 name,
                 arguments,
             } => TaggedRef::FunctionCall {
+                thought_signature,
                 namespace,
                 call_id,
                 name,
@@ -219,6 +223,12 @@ impl<'de> Deserialize<'de> for ResponseInputItem {
                 {
                     map.insert("type".to_string(), Value::String("message".to_string()));
                 }
+                let thought_signature = (kind == "function_call")
+                    .then(|| {
+                        crate::inference::cloud::chat_completions::signature(&value)
+                            .map(str::to_owned)
+                    })
+                    .flatten();
                 let tagged: TaggedInputItem =
                     serde_json::from_value(value).map_err(Error::custom)?;
                 Ok(match tagged {
@@ -243,6 +253,7 @@ impl<'de> Deserialize<'de> for ResponseInputItem {
                         name,
                         arguments,
                     } => Self::FunctionCall {
+                        thought_signature,
                         namespace,
                         call_id,
                         name,

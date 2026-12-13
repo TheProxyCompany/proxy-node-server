@@ -228,7 +228,10 @@ pub(super) fn responses_input_to_messages(
                             id: call_id,
                             name: provider_name,
                             input: parsed_input,
-                            provider_metadata: None,
+                            provider_metadata:
+                                crate::inference::cloud::chat_completions::google_tool_metadata(
+                                    item,
+                                ),
                         }],
                     },
                 );

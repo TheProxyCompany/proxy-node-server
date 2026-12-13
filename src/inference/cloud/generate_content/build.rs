@@ -315,11 +315,13 @@ pub fn build_request_for_endpoint(
         &mut pending_fn_responses,
         &mut pending_user_parts,
     );
-    while !contents.is_empty()
-        && (contents[0].role == "model" || contents[0].parts.iter().any(is_function_response_part))
-    {
-        contents.remove(0);
-    }
+    let orphan_count = contents
+        .iter()
+        .take_while(|turn| {
+            turn.role == "model" || turn.parts.first().is_some_and(is_function_response_part)
+        })
+        .count();
+    contents.drain(..orphan_count);
     if contents.is_empty() || contents.last().is_some_and(|last| last.role == "model") {
         contents.push(GeminiContent {
             role: "user".into(),

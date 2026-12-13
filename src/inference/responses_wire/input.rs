@@ -51,6 +51,7 @@ pub enum ResponseInputItem {
         tool_call_id: Option<String>,
     },
     FunctionCall {
+        thought_signature: Option<String>,
         namespace: Option<String>,
         call_id: String,
         name: String,
@@ -330,6 +331,7 @@ impl ResponsesRequest {
                             call_id,
                             name,
                             arguments,
+                            ..
                         }
                         | ResponseInputItem::CustomToolCall {
                             namespace,
@@ -348,6 +350,14 @@ impl ResponsesRequest {
                                 "type": "function",
                                 "function": {"name": name, "arguments": arguments},
                             });
+                            if let ResponseInputItem::FunctionCall {
+                                thought_signature: Some(sig),
+                                ..
+                            } = item
+                            {
+                                call["extra_content"] =
+                                    serde_json::json!({"google":{"thought_signature":sig}});
+                            }
                             if let Some(ns) = namespace {
                                 call["namespace"] = Value::String(ns.clone());
                             }

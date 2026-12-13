@@ -61,10 +61,23 @@ pub(super) fn adaptive_thinking_level(request: &InferenceRequest) -> String {
 pub(super) fn split_leading_static_system(messages: &[Message]) -> (Vec<String>, &[Message]) {
     let mut system_texts = Vec::new();
     let mut consumed = 0usize;
-    for msg in messages {
-        if msg.role != Role::System {
-            break;
-        }
+    let leading = messages
+        .iter()
+        .take_while(|m| m.role == Role::System)
+        .count();
+    let followed_by_user_prompt = messages.get(leading).is_some_and(|m| {
+        m.role == Role::User
+            && !m
+                .content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::ToolResult { .. }))
+    });
+    let limit = if followed_by_user_prompt {
+        leading
+    } else {
+        leading.saturating_sub(1)
+    };
+    for msg in &messages[..limit] {
         let named_dynamic = matches!(
             msg.name.as_deref(),
             Some("workspace_files" | "skills_update" | "perception_update")
