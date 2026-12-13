@@ -252,7 +252,6 @@ impl<H: RowSyncHost> NodeRowStore<H> {
                         match replay_projection_in_txn(&self.db, signed, row, job.origin) {
                             Ok(ReplayProjection::Projected {
                                 applied,
-                                suppressed,
                                 materialized,
                             }) => {
                                 let retirement_attempts = mark_replay_projection_for_retirement(
@@ -275,7 +274,6 @@ impl<H: RowSyncHost> NodeRowStore<H> {
                                     envelope: job.envelope.clone(),
                                     attempts: retirement_attempts,
                                     claimed_until,
-                                    suppressed,
                                 });
                                 if applied {
                                     if prepared_close.is_some() {

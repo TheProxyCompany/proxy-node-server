@@ -97,14 +97,7 @@ pub struct RelayCursorState {
 pub fn relay_stream_state(conn: &rusqlite::Connection) -> Result<RelayStreamState, GCError> {
     conn.query_row(
         "SELECT stream_epoch,
-                COALESCE((
-                    SELECT arrivals.relay_seq
-                    FROM oplog_db.oplog_arrivals AS arrivals
-                    CROSS JOIN oplog_db.oplog ON oplog.op_id = arrivals.op_id
-                    WHERE oplog.applied = 1
-                    ORDER BY arrivals.relay_seq DESC
-                    LIMIT 1
-                ), 0),
+                COALESCE((SELECT MAX(relay_seq) FROM oplog_db.oplog_arrivals), 0),
                 compacted_through_seq
          FROM oplog_db.mesh_relay_state WHERE singleton = 1",
         [],

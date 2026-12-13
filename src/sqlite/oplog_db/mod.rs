@@ -320,14 +320,15 @@ pub fn ensure_oplog_db_schema(conn: &Connection) -> Result<(), SqliteError> {
     .map_err(|error| SqliteError::Other(format!("Failed to init oplog.db schema: {error}")))?;
 
     ensure_external_row_pending_dependency_schema(conn)?;
+    ensure_oplog_query_indexes_if_empty(conn)?;
     pending_schema::upgrade(conn)?;
     conn.execute_batch("CREATE INDEX IF NOT EXISTS oplog_db.idx_pending_row_handoff ON external_row_pending_ops(op_id) WHERE replay_floor IS NOT NULL")?;
     validate_proxydb_projection_queue_schema(conn)?;
-    ensure_oplog_query_indexes_if_empty(conn)?;
     ensure_mesh_unverified_indexes(conn)
 }
 
 mod pending_schema;
+pub(crate) use pending_schema::retract_logged_op;
 mod schema_validation;
 use schema_validation::{
     ensure_external_row_pending_dependency_schema, validate_proxydb_projection_queue_schema,

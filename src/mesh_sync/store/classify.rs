@@ -1,3 +1,4 @@
+pub(super) use crate::sqlite::oplog_db::retract_logged_op;
 pub use crate::sqlite::quarantine::RemoteOpClassification;
 use crate::sqlite::quarantine::{
     classify_remote_ops as classify_ops, encode_verified_remote_ops, record_verified_ops,
@@ -110,19 +111,9 @@ pub(super) fn queue_pending_op(
     }
     record_pending_dependencies(conn, &signed.id, decoded)?;
     if oplog::contains(conn, &signed.id)? {
-        mark_unapplied(conn, &signed.id)?;
+        retract_logged_op(conn, &signed.id)?;
     }
     Ok(inserted != 0)
-}
-
-pub(super) fn mark_unapplied(conn: &rusqlite::Connection, op_id: &OpId) -> Result<(), SqliteError> {
-    conn.prepare_cached("UPDATE oplog_db.oplog SET applied = 0 WHERE op_id = ?1")
-        .and_then(|mut stmt| stmt.execute(params![op_id.as_bytes().as_slice()]))
-        .map_err(|error| {
-            SqliteError::Other(format!("mark pending external op unapplied: {error}"))
-        })?;
-    oplog::demote_head(conn, op_id)?;
-    Ok(())
 }
 
 pub(super) fn delete_pending_op(

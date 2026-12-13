@@ -170,14 +170,12 @@ pub(crate) struct ReplayRetirement {
     pub(crate) envelope: Vec<u8>,
     pub(crate) attempts: i64,
     pub(crate) claimed_until: i64,
-    pub(crate) suppressed: bool,
 }
 
 pub(crate) enum ReplayProjection {
     Refused,
     Projected {
         applied: bool,
-        suppressed: bool,
         materialized: ProxyDbOp,
     },
     Waiting,

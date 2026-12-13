@@ -321,7 +321,7 @@ pub(super) fn project_candidate(
         },
     )?;
     if already_logged && matches!(candidate, Candidate::Evaluated(_, RowWrite::Refused, _)) {
-        super::classify::mark_unapplied(conn, &signed.id)?;
+        super::classify::retract_logged_op(conn, &signed.id)?;
     }
     Ok(candidate)
 }

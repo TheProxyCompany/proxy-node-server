@@ -231,20 +231,18 @@ pub(super) fn retire_replayed_jobs(
                    FROM oplog_db.oplog AS oplog
                    WHERE oplog.op_id = ?2
                      AND oplog.envelope = ?3
-                     AND oplog.applied = ?6
+                     AND oplog.applied = 1
                )",
         )
         .map_err(|error| SqliteError::Other(format!("prepare replay retirement: {error}")))?;
     for job in jobs {
-        let expected_applied = if job.suppressed { 0_i64 } else { 1_i64 };
         let deleted = retire
             .execute(params![
                 job.replay_id,
                 &job.op_id,
                 &job.envelope,
                 job.claimed_until,
-                job.attempts,
-                expected_applied
+                job.attempts
             ])
             .map_err(|error| SqliteError::Other(format!("retire external-row replay: {error}")))?;
         if deleted == 0 {
@@ -361,7 +359,7 @@ pub(super) fn replay_projection_in_txn(
         }
         _ if !super::row::admits(db, signed_decoded)? => {
             if durable_envelope.is_some() {
-                super::classify::mark_unapplied(conn, &signed.id)?;
+                super::classify::retract_logged_op(conn, &signed.id)?;
             }
             conn.prepare_cached("DELETE FROM oplog_db.proxydb_projection_queue WHERE op_id = ?1")?
                 .execute([signed.id.as_bytes().as_slice()])?;
@@ -387,13 +385,11 @@ pub(super) fn replay_projection_in_txn(
         super::row::Candidate::Covered => return Ok(ReplayProjection::Refused),
         super::row::Candidate::Evaluated(row, result, conversation) => (row, result, conversation),
     };
-    let suppressed = result == crate::sqlite::rows::RowWrite::Refused;
-    if suppressed && durable_envelope.is_none() {
-        delete_pending_op(conn, &signed.id)?;
+    delete_pending_op(conn, &signed.id)?;
+    if result == crate::sqlite::rows::RowWrite::Refused {
         return Ok(ReplayProjection::Refused);
     }
     let applied = result == crate::sqlite::rows::RowWrite::Changed;
-    delete_pending_op(conn, &signed.id)?;
     let mut identities = vec![
         (signed_decoded.table.clone(), signed_decoded.row_pk()),
         (materialized.table.clone(), materialized.row_pk()),
@@ -406,7 +402,6 @@ pub(super) fn replay_projection_in_txn(
     }
     Ok(ReplayProjection::Projected {
         applied,
-        suppressed,
         materialized,
     })
 }
