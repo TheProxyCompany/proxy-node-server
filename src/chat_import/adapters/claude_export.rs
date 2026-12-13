@@ -232,6 +232,7 @@ fn looks_like_project(name: &str, bytes: &[u8]) -> bool {
         prompt_template: Option<&'a RawValue>,
         is_private: Option<&'a RawValue>,
         description: Option<&'a RawValue>,
+        name: Option<&'a RawValue>,
         projects: Option<&'a RawValue>,
         conversations: Option<&'a RawValue>,
     }
@@ -244,7 +245,10 @@ fn looks_like_project(name: &str, bytes: &[u8]) -> bool {
                 || is_bool(fields.is_starter_project)
                 || (is_str(fields.prompt_template)
                     && (project_entry || is_bool(fields.is_private)))
-                || (project_entry && is_str(fields.description)))
+                || (project_entry
+                    && (is_str(fields.description)
+                        || is_str(fields.name)
+                        || is_bool(fields.is_private))))
     };
     let array_matches = |bytes: &[u8], project_entry| {
         super::json::array_contains(bytes, |item| {

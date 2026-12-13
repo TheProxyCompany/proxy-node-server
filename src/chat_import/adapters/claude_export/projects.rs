@@ -24,13 +24,15 @@ struct Snapshot {
     created: Option<Duration>,
     updated: Option<Duration>,
     fallback: Duration,
+    qualifies: bool,
+    docs_cleared: bool,
 }
 
 #[derive(Eq, PartialEq, Ord, PartialOrd)]
 struct Document {
     uuid: Option<String>,
-    filename: String,
-    content: String,
+    filename: Option<String>,
+    content: Option<String>,
     created: Option<Duration>,
     updated: Option<Duration>,
 }
@@ -39,6 +41,41 @@ struct Document {
 enum DocumentKey<'a> {
     Uuid(&'a str),
     Content(&'a str, &'a str),
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+enum DocumentIdentity<'a> {
+    Uuid(&'a str),
+    Filename(&'a str),
+}
+
+impl Document {
+    fn identity(&self) -> Option<DocumentIdentity<'_>> {
+        self.uuid
+            .as_deref()
+            .map(DocumentIdentity::Uuid)
+            .or_else(|| self.filename.as_deref().map(DocumentIdentity::Filename))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DocumentNote<'a> {
+    key: DocumentKey<'a>,
+    filename: &'a str,
+    content: &'a str,
+    created: Option<Duration>,
+    updated: Option<Duration>,
+}
+
+impl DocumentNote<'_> {
+    fn emit(self, source: &mut SourceTurns) {
+        source.push(
+            "note".into(),
+            format!("Project knowledge: {}\n\n{}", self.filename, self.content),
+            self.created,
+            self.updated,
+        );
+    }
 }
 
 fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
@@ -70,31 +107,33 @@ impl Projects {
         let marked = project_entry
             || project.get("is_private").is_some()
             || project.get("is_starter_project").is_some();
-        if docs.is_none()
-            && instructions.is_none()
-            && !(marked && uuid.is_some() && description.is_some())
-        {
+        let name = scalar("name");
+        let qualifies = docs.is_some() || instructions.is_some() || (marked && uuid.is_some());
+        if !qualifies && (uuid.is_none() || (description.is_none() && name.is_none())) {
             return;
         }
+        let docs_cleared = docs.is_some_and(Vec::is_empty);
         let created = parse_timestamp(project.get("created_at"));
         let updated = parse_timestamp(project.get("updated_at"));
         let docs = docs.map(|items| {
             items
                 .iter()
                 .filter_map(|doc| {
-                    let content = text(doc, "content")?.to_owned();
-                    let created = parse_timestamp(doc.get("created_at"));
-                    let updated = parse_timestamp(doc.get("updated_at"));
+                    let uuid = text(doc, "uuid").map(str::to_owned);
+                    let filename = ["file_name", "filename", "name"]
+                        .into_iter()
+                        .find_map(|key| text(doc, key))
+                        .map(str::to_owned);
+                    let content = text(doc, "content").map(str::to_owned);
+                    if uuid.is_none() && filename.is_none() && content.is_none() {
+                        return None;
+                    }
                     Some(Document {
-                        uuid: text(doc, "uuid").map(str::to_owned),
-                        filename: ["file_name", "filename", "name"]
-                            .into_iter()
-                            .find_map(|key| text(doc, key))
-                            .unwrap_or("Untitled")
-                            .to_owned(),
+                        uuid,
+                        filename,
                         content,
-                        created,
-                        updated,
+                        created: parse_timestamp(doc.get("created_at")),
+                        updated: parse_timestamp(doc.get("updated_at")),
                     })
                 })
                 .collect()
@@ -105,7 +144,9 @@ impl Projects {
             docs,
             instructions,
             description,
-            name: text(project, "name").map(str::to_owned),
+            name,
+            qualifies,
+            docs_cleared,
             created,
             updated,
         };
@@ -149,17 +190,102 @@ fn field_revision(
     latest_content.filter(|revision| revision.is_none() || latest_clear <= *revision)
 }
 
+fn append_documents<'a>(snapshots: &'a [Snapshot], source: &mut SourceTurns) {
+    let Some(revision) = field_revision(
+        snapshots
+            .iter()
+            .filter_map(|s| s.docs.as_ref().map(|_| (s.project_rev, s.docs_cleared))),
+    ) else {
+        return;
+    };
+    let mut lists = snapshots
+        .iter()
+        .filter(|s| s.project_rev == revision)
+        .filter_map(|s| s.docs.as_deref())
+        .filter(|docs| !docs.is_empty());
+    let Some(first) = lists.next() else { return };
+    let mut donors = HashMap::new();
+    if snapshots.len() > 1 {
+        for snapshot in snapshots {
+            for doc in snapshot.docs.iter().flatten() {
+                if let Some(id) = doc.identity().filter(|_| doc.content.is_some()) {
+                    let rank = (doc.created.max(doc.updated), snapshot.project_rev);
+                    let best = donors.entry(id).or_insert((rank, doc));
+                    if rank > best.0 {
+                        *best = (rank, doc);
+                    }
+                }
+            }
+        }
+    }
+    let note = |doc: &'a Document| {
+        let donor = doc
+            .identity()
+            .and_then(|id| donors.get(&id))
+            .map_or(doc, |(_, d)| *d);
+        let content = doc.content.as_deref().or(donor.content.as_deref())?;
+        let filename = doc
+            .filename
+            .as_deref()
+            .or(donor.filename.as_deref())
+            .unwrap_or("Untitled");
+        let key = doc
+            .uuid
+            .as_deref()
+            .map_or(DocumentKey::Content(filename, content), DocumentKey::Uuid);
+        Some(DocumentNote {
+            key,
+            filename,
+            content,
+            created: doc.created.or(donor.created),
+            updated: doc.updated.or(donor.updated),
+        })
+    };
+    let mut lists = lists.peekable();
+    if lists.peek().is_none() {
+        first
+            .iter()
+            .filter_map(note)
+            .for_each(|doc| doc.emit(source));
+        return;
+    }
+    let mut positions = HashMap::new();
+    let mut documents: Vec<DocumentNote> = Vec::new();
+    for list in std::iter::once(first).chain(lists) {
+        let mut occurrences = HashMap::new();
+        for doc in list.iter().filter_map(note) {
+            let occurrence = occurrences.entry(doc.key).or_insert(0usize);
+            let index = *positions
+                .entry((doc.key, *occurrence))
+                .or_insert(documents.len());
+            *occurrence += 1;
+            if let Some(previous) = documents.get_mut(index) {
+                if doc.created.max(doc.updated) > previous.created.max(previous.updated) {
+                    *previous = doc;
+                }
+            } else {
+                documents.push(doc);
+            }
+        }
+    }
+    for doc in documents {
+        doc.emit(source);
+    }
+}
+
 fn conversation(
     uuid: Option<String>,
     mut snapshots: Vec<Snapshot>,
 ) -> Option<ImportedConversation> {
+    if !snapshots.iter().any(|s| s.qualifies) {
+        return None;
+    }
     snapshots.sort_unstable_by(|left, right| right.cmp(left));
     let fallback = snapshots
         .iter()
         .map(|s| s.fallback)
         .max()
         .unwrap_or_default();
-    let name = snapshots.iter().find_map(|s| s.name.as_deref());
     let created = snapshots.iter().filter_map(|s| s.created).min();
     let updated = snapshots.iter().filter_map(|s| s.updated).max();
     let mut source = SourceTurns::default();
@@ -175,6 +301,7 @@ fn conversation(
             .filter_map(get)
             .max()
     };
+    let name = field(|s| s.name.as_deref()).filter(|s| !s.is_empty());
     for (label, body) in [
         (
             "Project description",
@@ -189,57 +316,7 @@ fn conversation(
             source.push("user".into(), format!("{label}\n\n{body}"), None, None);
         }
     }
-    let revision = field_revision(
-        snapshots
-            .iter()
-            .filter_map(|s| Some((s.project_rev, s.docs.as_ref()?.is_empty()))),
-    );
-    let mut others = snapshots
-        .iter()
-        .filter(|s| Some(s.project_rev) == revision)
-        .filter_map(|s| s.docs.as_ref())
-        .filter(|docs| !docs.is_empty())
-        .peekable();
-    if let Some(first) = others.next() {
-        let mut emit = |doc: &Document| {
-            source.push(
-                "note".into(),
-                format!("Project knowledge: {}\n\n{}", doc.filename, doc.content),
-                doc.created,
-                doc.updated,
-            )
-        };
-        if others.peek().is_none() {
-            first.iter().for_each(emit);
-        } else {
-            let mut positions = HashMap::new();
-            let mut documents: Vec<&Document> = Vec::new();
-            for docs in std::iter::once(first).chain(others) {
-                let mut occurrences = HashMap::new();
-                for doc in docs {
-                    let key = match doc.uuid.as_deref() {
-                        Some(uuid) => DocumentKey::Uuid(uuid),
-                        None => DocumentKey::Content(&doc.filename, &doc.content),
-                    };
-                    let occurrence = occurrences.entry(key).or_insert(0usize);
-                    let index = *positions
-                        .entry((key, *occurrence))
-                        .or_insert(documents.len());
-                    *occurrence += 1;
-                    if let Some(previous) = documents.get_mut(index) {
-                        if doc.created.max(doc.updated) > previous.created.max(previous.updated) {
-                            *previous = doc;
-                        }
-                    } else {
-                        documents.push(doc);
-                    }
-                }
-            }
-            for doc in documents {
-                emit(doc);
-            }
-        }
-    }
+    append_documents(&snapshots, &mut source);
     let (dates, turns) = source.resolve(created, updated, fallback);
     let first = turns.first()?;
     let id = uuid.unwrap_or_else(|| {
