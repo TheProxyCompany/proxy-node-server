@@ -322,6 +322,7 @@ pub(crate) fn failed_response_error(frame: &Value) -> Option<StreamErrorDetail> 
     let error_type = ranked_error_type(&[
         (&response["error"], ERROR_CODE_FIELDS),
         (response, ERROR_CODE_FIELDS),
+        (&frame["error"], ERROR_CODE_FIELDS),
         (frame, &["/code", "/metadata/provider_code"]),
     ]);
     let message = envelope_error_message(response).or_else(|| envelope_error_message(frame));

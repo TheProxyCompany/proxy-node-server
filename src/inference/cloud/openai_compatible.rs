@@ -301,31 +301,15 @@ pub fn error_from_body(status: StatusCode, error_text: String, provider: &str) -
     let body: Value = serde_json::from_str(&error_text).unwrap_or_default();
     let code = envelope_error_type(&body, ERROR_CODE_FIELDS);
     let message = envelope_error_message(&body).unwrap_or(&error_text);
-    if code
-        .as_deref()
-        .is_some_and(|code| code.eq_ignore_ascii_case("openrouter_in_flight_budget"))
-    {
-        return InferenceError::RateLimited {
-            message: message.into(),
-        };
+    match InferenceError::from_status_error(
+        status.as_u16(),
+        code.as_deref(),
+        message.into(),
+        provider,
+    ) {
+        InferenceError::ApiError { .. } => {
+            InferenceError::api_error_from_body(status.as_u16(), error_text)
+        }
+        err => err,
     }
-    let throttle = status == StatusCode::TOO_MANY_REQUESTS;
-    if status == StatusCode::PAYMENT_REQUIRED
-        || code
-            .as_deref()
-            .and_then(InferenceError::sse_status_from_error_type)
-            == Some(402)
-        || InferenceError::has_quota_or_billing_message(message, throttle)
-    {
-        return InferenceError::InsufficientQuota {
-            provider: provider.into(),
-            message: message.into(),
-        };
-    }
-    if throttle {
-        return InferenceError::RateLimited {
-            message: message.into(),
-        };
-    }
-    InferenceError::api_error_from_body(status.as_u16(), error_text)
 }

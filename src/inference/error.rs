@@ -79,39 +79,48 @@ impl InferenceError {
         }
     }
 
-    pub fn from_stream_error(error_type: &str, message: String) -> Self {
-        let code = error_type.trim();
-        if code.eq_ignore_ascii_case("openrouter_in_flight_budget") {
+    pub(crate) fn from_status_error(
+        status: u16,
+        code: Option<&str>,
+        message: String,
+        provider: &str,
+    ) -> Self {
+        let code = code.map(str::trim).filter(|code| !code.is_empty());
+        if code
+            .is_some_and(|code| Self::normalize_error_code(code) == "openrouter_in_flight_budget")
+        {
             return Self::RateLimited { message };
         }
-        if let Some(status) = Self::sse_status_from_error_type(code) {
-            return match status {
-                402 => Self::InsufficientQuota {
-                    provider: "provider".to_string(),
-                    message,
-                },
-                429 if Self::has_quota_or_billing_message(&message, true) => {
-                    Self::InsufficientQuota {
-                        provider: "provider".to_string(),
-                        message,
-                    }
-                }
-                429 => Self::RateLimited { message },
-                403 if Self::has_quota_or_billing_message(&message, false) => {
-                    Self::InsufficientQuota {
-                        provider: "provider".to_string(),
-                        message,
-                    }
-                }
-                _ => Self::ApiError {
-                    status,
-                    code: Some(code.to_string()),
-                    message,
-                },
+        let throttle = status == 429;
+        if status == 402
+            || code.and_then(Self::sse_status_from_error_type) == Some(402)
+            || (matches!(status, 403 | 429)
+                && Self::has_quota_or_billing_message(&message, throttle))
+        {
+            return Self::InsufficientQuota {
+                provider: provider.to_string(),
+                message,
             };
         }
-        let normalized = format!("{error_type}: {message}").to_ascii_lowercase();
-        if Self::has_quota_or_billing_message(&normalized, true) {
+        if throttle {
+            return Self::RateLimited { message };
+        }
+        Self::ApiError {
+            status,
+            code: code.map(str::to_string),
+            message,
+        }
+    }
+
+    pub fn from_stream_error(error_type: &str, message: String) -> Self {
+        let code = error_type.trim();
+        if let Some(status) = Self::sse_status_from_error_type(code) {
+            return Self::from_status_error(status, Some(code), message, "provider");
+        }
+        let normalized = format!("{error_type} {message}").to_ascii_lowercase();
+        if Self::has_quota_or_billing_message(&message, true)
+            || Self::has_quota_or_billing_message(&normalized, true)
+        {
             return Self::InsufficientQuota {
                 provider: "provider".to_string(),
                 message,
@@ -169,7 +178,11 @@ impl InferenceError {
 
     pub(crate) fn has_quota_or_billing_message(message: &str, throttle: bool) -> bool {
         let message = message.to_ascii_lowercase();
-        message.contains("insufficient_quota")
+        let standalone_billing = message.trim_matches(|ch: char| {
+            ch.is_ascii_whitespace() || matches!(ch, '.' | '!' | '"' | '\'')
+        }) == "billing";
+        standalone_billing
+            || message.contains("insufficient_quota")
             || message.contains("key limit exceeded")
             || message.contains("spend limit")
             || message.contains("insufficient credits")
@@ -182,18 +195,25 @@ impl InferenceError {
             || message.contains("billing error")
             || message.contains("billing is not active")
             || message.contains("payment required")
-            || message
-                .split([':', '.', ';'])
-                .any(|reason| reason.trim() == "billing")
             || (!throttle
                 && (message.contains("quota")
                     || message.contains("credit")
                     || message.contains("billing")))
     }
 
+    pub(crate) fn normalize_error_code(error_type: &str) -> String {
+        error_type
+            .trim()
+            .split(|ch: char| ch.is_ascii_whitespace() || ch == '-' || ch == '_')
+            .filter(|part| !part.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect::<Vec<_>>()
+            .join("_")
+    }
+
     /// Map a structured provider stream error code/type to an HTTP status without scanning prose.
     pub fn sse_status_from_error_type(error_type: &str) -> Option<u16> {
-        let code = error_type.trim().to_ascii_lowercase();
+        let code = Self::normalize_error_code(error_type);
         if let Ok(num) = code.parse::<u16>()
             && (400..=599).contains(&num)
         {
@@ -206,10 +226,23 @@ impl InferenceError {
             | "unauthorized"
             | "unauthenticated" => Some(401),
             "insufficient_quota"
+            | "billing"
             | "billing_hard_limit"
             | "billing_hard_limit_reached"
+            | "billing_limit_exceeded"
             | "billing_error"
+            | "billing_is_not_active"
+            | "billing_not_active"
             | "payment_required"
+            | "insufficient_credits"
+            | "credits_exhausted"
+            | "no_credits_remaining"
+            | "credit_balance_is_too_low"
+            | "credit_balance_too_low"
+            | "exceeded_your_current_quota"
+            | "key_limit_exceeded"
+            | "spend_limit"
+            | "spend_limit_exceeded"
             | "openrouter_key_limit"
             | "openrouter_credits"
             | "openrouter_workspace_budget"
@@ -351,7 +384,7 @@ pub(crate) fn ranked_error_type(layers: &[(&Value, &[&str])]) -> Option<String> 
         .filter_map(|(value, _)| value.pointer("/metadata/limit_source")?.as_str())
         .map(|source| source.trim().to_ascii_lowercase())
         .find(|source| {
-            source == "openrouter_in_flight_budget"
+            InferenceError::normalize_error_code(source) == "openrouter_in_flight_budget"
                 || InferenceError::sse_status_from_error_type(source) == Some(402)
         })
     {
@@ -363,7 +396,7 @@ pub(crate) fn ranked_error_type(layers: &[(&Value, &[&str])]) -> Option<String> 
         for code in fields
             .iter()
             .copied()
-            .chain(["/metadata/error_type"])
+            .chain(["/error_type", "/metadata/error_type"])
             .filter_map(|path| specific_error_code(value.pointer(path)?))
         {
             match InferenceError::sse_status_from_error_type(&code) {
