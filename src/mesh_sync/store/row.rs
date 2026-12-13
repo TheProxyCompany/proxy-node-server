@@ -207,11 +207,22 @@ pub(super) fn write_row_if_newer(
         }
     }
     let local_cols = crate::mesh_sync::emit::device_local_columns(&op.table);
+    if super::subagent_archive::single_child(conn, op)?
+        && super::subagent_archive::keep_local_open(conn, &op.row_pk(), |id| {
+            host.is_conversation_closing(id)
+        })?
+    {
+        return Ok(false);
+    }
+    let scope = super::subagent_archive::archived_scope(conn, op)?;
     let sanitized;
-    let effective_op = if !local_cols.is_empty() {
+    let effective_op = if !local_cols.is_empty() || scope.is_some() {
         if let Mutation::Upsert { columns } = &op.mutation {
             let mut filtered = columns.clone();
             filtered.retain(|col| !local_cols.contains(&col.name.as_str()));
+            if let Some(scope) = scope {
+                scope.preserve(&mut filtered);
+            }
             if filtered
                 .iter()
                 .all(|col| op.key.iter().any(|key_field| key_field.col == col.name))

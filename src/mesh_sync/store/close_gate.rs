@@ -67,6 +67,7 @@ pub(super) fn prepare_direct_apply_close<H: RowSyncHost>(
         let conn = db.sqlite_conn();
         let resolved = super::row::resolve_row(conn, op.clone())?;
         if !is_potential_conversation_close(&resolved)
+            || super::subagent_archive::single_child(conn, &resolved)?
             || super::row::incoming_cdn_suppressed(conn, &resolved)?
             || !is_newer_than_applied(conn, &resolved, order_key)?
         {
@@ -98,6 +99,7 @@ pub(super) fn prepare_remote_apply_close<H: RowSyncHost>(
         };
         let materialized = super::row::resolve_row(conn, canonical)?;
         if !is_potential_conversation_close(&materialized)
+            || super::subagent_archive::single_child(conn, &materialized)?
             || super::row::incoming_cdn_suppressed(conn, &materialized)?
         {
             return Ok(RemoteCloseDecision::Proceed(None));
@@ -199,6 +201,7 @@ pub(super) fn prepare_replay_close<H: RowSyncHost>(
         };
         let materialized = super::row::resolve_row(conn, canonical)?;
         if !is_potential_conversation_close(&materialized)
+            || super::subagent_archive::single_child(conn, &materialized)?
             || super::row::incoming_cdn_suppressed(conn, &materialized)?
             || !is_newer_than_applied(conn, &materialized, order_key)?
         {
