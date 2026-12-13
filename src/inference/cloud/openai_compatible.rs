@@ -8,6 +8,7 @@ use crate::inference::{CredentialStore, InferenceError};
 
 const API_BASE: &str = "https://api.openai.com";
 const OPENROUTER: &str = "openrouter";
+const OPENROUTER_HOST: &str = "openrouter.ai";
 
 pub(super) fn resolve_api_key(
     credentials: &Arc<dyn CredentialStore>,
@@ -60,18 +61,34 @@ pub async fn list_models(
     Ok(models)
 }
 
+fn is_openrouter_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    host == OPENROUTER_HOST || host.ends_with(".openrouter.ai")
+}
+
+fn parse_endpoint(base: &str) -> Result<Url, InferenceError> {
+    let base = base.trim();
+    if !base.contains("://") && !base.starts_with('/') && !base.contains(['@', '\\']) {
+        let inferred = Url::parse(&format!("https://{base}"));
+        if let Some(url) = inferred
+            .ok()
+            .filter(|url| url.domain().is_some_and(is_openrouter_host))
+        {
+            return Ok(url);
+        }
+    }
+    Url::parse(base).map_err(|error| {
+        InferenceError::InvalidRequest(format!("Invalid provider endpoint: {error}"))
+    })
+}
+
 pub fn is_openrouter_route(base_url: Option<&str>, credential_provider: Option<&str>) -> bool {
     credential_provider
         .and_then(|provider| provider.trim().split('-').next())
         .is_some_and(|family| family.eq_ignore_ascii_case(OPENROUTER))
         || base_url
-            .and_then(|base| Url::parse(base).ok())
-            .is_some_and(|url| {
-                url.domain().is_some_and(|host| {
-                    let host = host.trim_end_matches('.');
-                    host == "openrouter.ai" || host.ends_with(".openrouter.ai")
-                })
-            })
+            .and_then(|base| parse_endpoint(base).ok())
+            .is_some_and(|url| url.domain().is_some_and(is_openrouter_host))
 }
 
 #[derive(Deserialize)]
@@ -150,7 +167,9 @@ fn validate_key_details(body: &Value, provider: &str) -> Result<(), InferenceErr
         .limit_remaining
         .is_some_and(|remaining| remaining.is_finite() && remaining <= 0.0)
     {
-        let balance = match (key.limit_reset, key.usage, key.limit) {
+        let reset = key.limit_reset.as_deref().map(str::trim);
+        let balance = match (reset, key.usage, key.limit) {
+            (Some(reset), _, _) if !reset.is_empty() => format!("$0.00 remaining; resets {reset}"),
             (None, Some(usage), Some(limit)) => format!("${usage:.2} of ${limit:.2} used"),
             _ => "$0.00 remaining".into(),
         };
@@ -192,9 +211,7 @@ pub(super) fn api_url(
     } else {
         API_BASE
     };
-    let mut url = Url::parse(base_url.unwrap_or(default)).map_err(|error| {
-        InferenceError::InvalidRequest(format!("Invalid provider endpoint: {error}"))
-    })?;
+    let mut url = parse_endpoint(base_url.unwrap_or(default))?;
     let raw = url.path().trim_end_matches('/');
     let prefix = if openrouter {
         let stripped = ENDPOINTS.iter().find_map(|suffix| raw.strip_suffix(suffix));
@@ -314,6 +331,8 @@ fn has_quota_or_billing_message(message: &str, throttle: bool) -> bool {
     let message = message.to_ascii_lowercase();
     message.contains("key limit exceeded")
         || message.contains("spend limit")
+        || message.contains("insufficient credits")
+        || message.contains("credits exhausted")
         || (!throttle
             && (message.contains("quota")
                 || message.contains("billing")
