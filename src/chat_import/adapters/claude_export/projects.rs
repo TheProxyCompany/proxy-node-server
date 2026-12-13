@@ -49,15 +49,6 @@ enum DocumentIdentity<'a> {
     Filename(&'a str),
 }
 
-impl Document {
-    fn identity(&self) -> Option<DocumentIdentity<'_>> {
-        self.uuid
-            .as_deref()
-            .map(DocumentIdentity::Uuid)
-            .or_else(|| self.filename.as_deref().map(DocumentIdentity::Filename))
-    }
-}
-
 #[derive(Clone, Copy)]
 struct DocumentNote<'a> {
     key: DocumentKey<'a>,
@@ -206,13 +197,21 @@ fn append_documents<'a>(snapshots: &'a [Snapshot], source: &mut SourceTurns) {
     let Some(first) = lists.next() else { return };
     let mut donors = HashMap::new();
     if snapshots.len() > 1 {
+        let mut record = |id: DocumentIdentity<'a>, rank, doc: &'a Document| {
+            let best = donors.entry(id).or_insert((rank, doc));
+            if rank > best.0 {
+                *best = (rank, doc);
+            }
+        };
         for snapshot in snapshots {
             for doc in snapshot.docs.iter().flatten() {
-                if let Some(id) = doc.identity().filter(|_| doc.content.is_some()) {
+                if doc.content.is_some() {
                     let rank = (doc.created.max(doc.updated), snapshot.project_rev);
-                    let best = donors.entry(id).or_insert((rank, doc));
-                    if rank > best.0 {
-                        *best = (rank, doc);
+                    if let Some(uuid) = doc.uuid.as_deref() {
+                        record(DocumentIdentity::Uuid(uuid), rank, doc);
+                    }
+                    if let Some(filename) = doc.filename.as_deref() {
+                        record(DocumentIdentity::Filename(filename), rank, doc);
                     }
                 }
             }
@@ -220,8 +219,15 @@ fn append_documents<'a>(snapshots: &'a [Snapshot], source: &mut SourceTurns) {
     }
     let note = |doc: &'a Document| {
         let donor = doc
-            .identity()
-            .and_then(|id| donors.get(&id))
+            .uuid
+            .as_deref()
+            .and_then(|uuid| donors.get(&DocumentIdentity::Uuid(uuid)))
+            .or_else(|| {
+                doc.filename
+                    .as_deref()
+                    .and_then(|name| donors.get(&DocumentIdentity::Filename(name)))
+                    .filter(|(_, candidate)| doc.uuid.is_none() || candidate.uuid.is_none())
+            })
             .map_or(doc, |(_, d)| *d);
         let content = doc.content.as_deref().or(donor.content.as_deref())?;
         let filename = doc
@@ -232,6 +238,7 @@ fn append_documents<'a>(snapshots: &'a [Snapshot], source: &mut SourceTurns) {
         let key = doc
             .uuid
             .as_deref()
+            .or(donor.uuid.as_deref())
             .map_or(DocumentKey::Content(filename, content), DocumentKey::Uuid);
         Some(DocumentNote {
             key,
