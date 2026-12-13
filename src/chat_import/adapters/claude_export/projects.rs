@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -10,6 +10,7 @@ use super::{
 #[derive(Default)]
 pub(super) struct Projects {
     identified: BTreeMap<String, Vec<Snapshot>>,
+    starters: HashSet<String>,
     anonymous: Vec<Snapshot>,
 }
 
@@ -50,10 +51,13 @@ fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
 
 impl Projects {
     pub(super) fn collect(&mut self, project: &Value, project_entry: bool, fallback: Duration) {
+        let uuid = text(project, "uuid");
         if project.get("is_starter_project").and_then(Value::as_bool) == Some(true) {
+            if let Some(uuid) = uuid {
+                self.starters.insert(uuid.to_owned());
+            }
             return;
         }
-        let uuid = text(project, "uuid");
         let scalar = |key| {
             project
                 .get(key)
@@ -68,7 +72,7 @@ impl Projects {
             || project.get("is_starter_project").is_some();
         if docs.is_none()
             && instructions.is_none()
-            && !(marked && uuid.is_some() && description.as_deref().is_some_and(|s| !s.is_empty()))
+            && !(marked && uuid.is_some() && description.is_some())
         {
             return;
         }
@@ -116,8 +120,10 @@ impl Projects {
     }
 
     pub(super) fn conversations(self) -> impl Iterator<Item = ImportedConversation> {
+        let starters = self.starters;
         self.identified
             .into_iter()
+            .filter(move |(uuid, _)| !starters.contains(uuid))
             .filter_map(|(uuid, snapshots)| conversation(Some(uuid), snapshots))
             .chain(
                 self.anonymous
