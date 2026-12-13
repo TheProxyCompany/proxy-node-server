@@ -341,7 +341,7 @@ fn classify_error(
     .any(|path| {
         body.pointer(path)
             .and_then(Value::as_str)
-            .is_some_and(|code| code.trim().eq_ignore_ascii_case("insufficient_quota"))
+            .is_some_and(|code| InferenceError::sse_status_from_error_type(code) == Some(402))
     });
     let openrouter_throttle = status == StatusCode::TOO_MANY_REQUESTS
         && (openrouter
@@ -384,8 +384,9 @@ fn has_quota_or_billing_message(message: &str, throttle: bool) -> bool {
         || message.contains("spend limit")
         || message.contains("insufficient credits")
         || message.contains("credits exhausted")
-        || (!throttle
-            && (message.contains("quota")
-                || message.contains("billing")
-                || message.contains("credit")))
+        || message.contains("no credits remaining")
+        || message.contains("credit balance is too low")
+        || message.contains("exceeded your current quota")
+        || message.contains("billing")
+        || (!throttle && (message.contains("quota") || message.contains("credit")))
 }
