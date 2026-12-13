@@ -119,18 +119,13 @@ struct Donors<'a> {
 impl<'a> Donors<'a> {
     fn collect(&mut self, snapshot: &'a Snapshot) {
         let mut occurrences = Occurrences::default();
-        let mut anonymous = HashMap::new();
         for doc in snapshot.docs.iter().flatten() {
             let donor = Donor::from_document(doc, snapshot.project_rev);
             let (file, body) = occurrences.keys(doc);
             if let Some(uuid) = doc.uuid.as_deref() {
                 self.by_uuid.entry(uuid).or_default().merge(donor);
-            } else if let Some((name, _)) = file {
-                let occurrence = next_occurrence(&mut anonymous, name);
-                self.by_anon_file_occ
-                    .entry((name, occurrence))
-                    .or_default()
-                    .merge(donor);
+            } else if let Some(file) = file {
+                self.by_anon_file_occ.entry(file).or_default().merge(donor);
             }
             if let Some(file) = file {
                 self.by_file_occ.entry(file).or_default().merge(donor);
@@ -174,6 +169,7 @@ impl<'a> Donors<'a> {
 #[derive(Clone, Copy)]
 struct DocumentNote<'a> {
     content_rank: Rank,
+    filename_rank: Rank,
     key: DocumentKey<'a>,
     filename: &'a str,
     content: &'a str,
@@ -187,19 +183,22 @@ impl<'a> DocumentNote<'a> {
         donor: Donor<'a>,
         revision: Option<Duration>,
     ) -> Option<Self> {
+        let row_rank = (doc.created.max(doc.updated), revision);
         let (content_rank, content) = doc
             .content
             .as_deref()
-            .map(|body| ((doc.created.max(doc.updated), revision), body))
+            .map(|body| (row_rank, body))
             .or(donor.content)?;
-        let filename = doc
+        let (filename_rank, filename) = doc
             .filename
             .as_deref()
-            .or_else(|| donor.filename.map(|(_, name)| name))
-            .unwrap_or("Untitled");
+            .map(|name| (row_rank, name))
+            .or(donor.filename)
+            .unwrap_or(((None, None), "Untitled"));
         let uuid = doc.uuid.as_deref().or_else(|| donor.uuid.map(|(_, id)| id));
         Some(Self {
             content_rank,
+            filename_rank,
             key: uuid.map_or(DocumentKey::Content(filename, content), DocumentKey::Uuid),
             filename,
             content,
@@ -376,7 +375,17 @@ fn append_documents<'a>(snapshots: &'a [Snapshot], source: &mut SourceTurns) {
                 .entry((doc.key, occurrence))
                 .or_insert(documents.len());
             if let Some(previous) = documents.get_mut(index) {
-                if (doc.content_rank, doc.content) > (previous.content_rank, previous.content) {
+                if (
+                    doc.content_rank,
+                    doc.content,
+                    doc.filename_rank,
+                    doc.filename,
+                ) > (
+                    previous.content_rank,
+                    previous.content,
+                    previous.filename_rank,
+                    previous.filename,
+                ) {
                     *previous = doc;
                 }
             } else {
