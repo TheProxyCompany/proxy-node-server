@@ -306,31 +306,56 @@ pub fn specific_error_code(value: &Value) -> Option<String> {
     error_key_value(value).filter(|code| !code.eq_ignore_ascii_case("error"))
 }
 
+pub(crate) const ERROR_CODE_FIELDS: &[&str] = &["/code", "/type", "/metadata/provider_code"];
+
+pub(crate) fn envelope_error_message(envelope: &Value) -> Option<&str> {
+    ["/error/message", "/message", "/error"]
+        .into_iter()
+        .filter_map(|path| envelope.pointer(path)?.as_str())
+        .map(str::trim)
+        .find(|message| !message.is_empty())
+}
+
+pub(crate) fn envelope_error_type(envelope: &Value, error_fields: &[&str]) -> Option<String> {
+    ranked_error_type(&[
+        (&envelope["error"], error_fields),
+        (envelope, ERROR_CODE_FIELDS),
+    ])
+}
+
 pub(crate) fn stream_error_type(error: &Value, fields: &[&str]) -> Option<String> {
-    if let Some(source) = error
-        .pointer("/metadata/limit_source")
-        .and_then(Value::as_str)
+    ranked_error_type(&[(error, fields)])
+}
+
+pub(crate) fn ranked_error_type(layers: &[(&Value, &[&str])]) -> Option<String> {
+    if let Some(source) = layers
+        .iter()
+        .filter_map(|(value, _)| value.pointer("/metadata/limit_source")?.as_str())
         .map(|source| source.trim().to_ascii_lowercase())
-        .filter(|source| {
+        .find(|source| {
             source == "openrouter_in_flight_budget"
                 || InferenceError::sse_status_from_error_type(source) == Some(402)
         })
     {
         return Some(source);
     }
+    let mut recognized = None;
     let mut first_code = None;
-    for code in fields
-        .iter()
-        .copied()
-        .chain(["/metadata/error_type"])
-        .filter_map(|path| error.pointer(path).and_then(specific_error_code))
-    {
-        if InferenceError::sse_status_from_error_type(&code) == Some(402) {
-            return Some(code);
+    for (value, fields) in layers {
+        for code in fields
+            .iter()
+            .copied()
+            .chain(["/metadata/error_type"])
+            .filter_map(|path| specific_error_code(value.pointer(path)?))
+        {
+            match InferenceError::sse_status_from_error_type(&code) {
+                Some(402) => return Some(code),
+                Some(_) => recognized.get_or_insert(code),
+                None => first_code.get_or_insert(code),
+            };
         }
-        first_code.get_or_insert(code);
     }
-    first_code
+    recognized.or(first_code)
 }
 
 impl From<reqwest::Error> for InferenceError {

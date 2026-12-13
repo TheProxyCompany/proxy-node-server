@@ -4,6 +4,7 @@ use reqwest::{Client, Response, StatusCode, Url};
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::inference::error::{ERROR_CODE_FIELDS, envelope_error_message, envelope_error_type};
 use crate::inference::{CredentialStore, InferenceError};
 
 const API_BASE: &str = "https://api.openai.com";
@@ -298,23 +299,8 @@ pub fn error_from_body(status: StatusCode, error_text: String, provider: &str) -
         return InferenceError::api_error_from_body(status.as_u16(), error_text);
     }
     let body: Value = serde_json::from_str(&error_text).unwrap_or_default();
-    let code = body
-        .get("error")
-        .and_then(|error| {
-            crate::inference::error::stream_error_type(
-                error,
-                &["/code", "/type", "/metadata/provider_code"],
-            )
-        })
-        .or_else(|| crate::inference::error::stream_error_type(&body, &["/code", "/type"]));
-    let message = body
-        .pointer("/error/message")
-        .and_then(Value::as_str)
-        .or_else(|| body["message"].as_str())
-        .or_else(|| body["error"].as_str())
-        .map(str::trim)
-        .filter(|msg| !msg.is_empty())
-        .unwrap_or(&error_text);
+    let code = envelope_error_type(&body, ERROR_CODE_FIELDS);
+    let message = envelope_error_message(&body).unwrap_or(&error_text);
     if code
         .as_deref()
         .is_some_and(|code| code.eq_ignore_ascii_case("openrouter_in_flight_budget"))

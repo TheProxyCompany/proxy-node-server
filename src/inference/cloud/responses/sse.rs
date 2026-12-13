@@ -1,4 +1,7 @@
 use super::*;
+use crate::inference::error::{
+    ERROR_CODE_FIELDS, envelope_error_message, envelope_error_type, ranked_error_type,
+};
 
 pub fn parse_sse_event(
     event_type: &str,
@@ -67,16 +70,14 @@ pub fn parse_sse_event(
                 }
                 Err(err) => return vec![Err(err)],
             }
-            if let Some(error) = json.pointer("/response/error") {
-                let error_type = crate::inference::error::stream_error_type(
-                    error,
-                    &["/code", "/type", "/metadata/provider_code"],
-                );
-                let message = error
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
+            let response = &json["response"];
+            if let Some(error) = response.get("error") {
+                let error_type = ranked_error_type(&[
+                    (error, ERROR_CODE_FIELDS),
+                    (response, ERROR_CODE_FIELDS),
+                    (&json, &["/code", "/metadata/provider_code"]),
+                ]);
+                let message = envelope_error_message(response);
                 if error_type.is_some() || message.is_some() {
                     events.push(Ok(ResponseEvent::Error(StreamErrorEvent {
                         sequence_number: next_sequence(sequence_number),
@@ -308,18 +309,10 @@ pub fn parse_sse_event(
             }
         }
         "error" => {
-            let message = json
-                .get("error")
-                .and_then(|e| e.get("message"))
-                .and_then(Value::as_str)
-                .or_else(|| json.get("message").and_then(Value::as_str))
+            let message = envelope_error_message(&json)
                 .unwrap_or("Unknown error")
                 .to_string();
-            let fields = &["/code", "/type", "/metadata/provider_code"];
-            let error_type = json
-                .get("error")
-                .and_then(|e| crate::inference::error::stream_error_type(e, fields))
-                .or_else(|| crate::inference::error::stream_error_type(&json, fields))
+            let error_type = envelope_error_type(&json, ERROR_CODE_FIELDS)
                 .unwrap_or_else(|| "stream_error".to_string());
             events.push(Ok(ResponseEvent::Error(StreamErrorEvent {
                 sequence_number: next_sequence(sequence_number),
