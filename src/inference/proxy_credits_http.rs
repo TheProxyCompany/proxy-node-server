@@ -26,9 +26,9 @@ pub async fn post_raw_responses_at_origin(
     origin: &str,
     request_id: &str,
     body: Vec<u8>,
-) -> Result<reqwest::Response, InferenceError> {
+) -> Result<(reqwest::Response, String), InferenceError> {
     let identity = resolve_billing_identity(context).await?;
-    send_signed_response(
+    let response = send_signed_response(
         http,
         &context.identity,
         origin,
@@ -41,7 +41,8 @@ pub async fn post_raw_responses_at_origin(
         request_id,
         body,
     )
-    .await
+    .await?;
+    Ok((response, identity.username.to_ascii_lowercase()))
 }
 
 pub async fn request_raw_at_origin(
@@ -265,7 +266,10 @@ pub(super) async fn compact_signed(
     let body: Value = response.json().await.map_err(|e| {
         InferenceError::StreamParse(format!("Failed to parse compact response: {e}"))
     })?;
-    super::responses::parse_compact_window(body)
+    let mut window = super::responses::parse_compact_window(body)?;
+    window.request_id = Some(request_id);
+    window.billing_address = Some(username.to_ascii_lowercase());
+    Ok(window)
 }
 
 fn retryable_admission_rejection(status: u16, body: &str) -> bool {

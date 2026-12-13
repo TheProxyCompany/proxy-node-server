@@ -225,7 +225,9 @@ pub async fn stream_at_origin(
         .into_inner()
         .unwrap_or_else(|error| error.into_inner())
     {
-        stream.metadata_handle().set_request_id(id);
+        stream
+            .metadata_handle()
+            .set_billing_request(id, signer.username.to_ascii_lowercase());
     }
     Ok(stream)
 }
@@ -311,7 +313,7 @@ pub async fn post_raw_responses_at_origin(
     origin: &str,
     request_id: &str,
     body: Vec<u8>,
-) -> Result<reqwest::Response, InferenceError> {
+) -> Result<(reqwest::Response, String), InferenceError> {
     http_transport::post_raw_responses_at_origin(context, http, origin, request_id, body).await
 }
 
@@ -320,6 +322,6 @@ pub async fn post_raw_responses(
     http: &Client,
     request_id: &str,
     body: Vec<u8>,
-) -> Result<reqwest::Response, InferenceError> {
+) -> Result<(reqwest::Response, String), InferenceError> {
     http_transport::post_raw_responses_at_origin(context, http, ORIGIN, request_id, body).await
 }

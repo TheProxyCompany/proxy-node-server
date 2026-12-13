@@ -17,6 +17,7 @@ pub use crate::inference::responses_wire::TurnUsageExtras;
 pub struct InferenceStreamTurnMetadata {
     pub auth_route: Option<String>,
     pub request_id: Option<String>,
+    pub billing_address: Option<String>,
     pub usage_extras: TurnUsageExtras,
 }
 
@@ -45,12 +46,18 @@ impl InferenceStreamMetadataHandle {
         self.lock().usage_extras.clone()
     }
 
-    pub fn set_request_id(&self, request_id: impl Into<String>) {
-        self.lock().request_id = Some(request_id.into());
+    pub(super) fn set_billing_request(&self, request_id: String, username: String) {
+        let mut metadata = self.lock();
+        metadata.request_id = Some(request_id);
+        metadata.billing_address = Some(username);
     }
 
-    pub fn request_id(&self) -> Option<String> {
-        self.lock().request_id.clone()
+    pub fn billing_request(&self) -> (Option<String>, Option<String>) {
+        let metadata = self.lock();
+        (
+            metadata.request_id.clone(),
+            metadata.billing_address.clone(),
+        )
     }
 }
 
