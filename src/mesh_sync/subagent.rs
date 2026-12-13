@@ -1,3 +1,5 @@
+use std::path::Path;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Subagent {
     HabitFiring,
@@ -54,6 +56,19 @@ pub fn habit_firing(child: &str) -> bool {
         .and_then(|s| s.rsplit_once('-'))
         .is_some_and(|(name, hash)| {
             slug(name) && hash.len() == 12 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+}
+
+pub fn is_habit_lane_path(path: &Path) -> bool {
+    path.ancestors()
+        .take_while(|dir| !dir.ends_with("children"))
+        .any(|dir| {
+            dir.ends_with("runtime/habits")
+                || (dir.ends_with("habits")
+                    && dir
+                        .parent()
+                        .and_then(Path::parent)
+                        .is_some_and(|root| root.ends_with("roots")))
         })
 }
 
@@ -158,11 +173,49 @@ impl Subagent {
         if !matches!(origin, (Some("direct"), Some("proxy" | "proxy-harness")))
             || id.starts_with("proxy.direct.")
             || id.starts_with("proxy.habit.")
+            || metadata["proxy-harness"]["path"]
+                .as_str()
+                .is_some_and(|path| is_habit_lane_path(Path::new(path)))
         {
             return Ok(None);
         }
-        let child = metadata["proxy-harness"]["childId"].as_str();
-        let classified = Self::identify(
+        let harness = &metadata["proxy-harness"];
+        let child = harness["childId"].as_str().filter(|value| *value != id);
+        let source_child = source.and_then(|value| value.rsplit_once('/').map(|(_, child)| child));
+        let agent = harness["agentId"]
+            .as_str()
+            .filter(|agent| !agent.is_empty());
+        for candidate in [child, source_child].into_iter().flatten() {
+            let Some(slug) = candidate.strip_prefix("habit-") else {
+                continue;
+            };
+            if harness["habitId"]
+                .as_str()
+                .is_some_and(|habit| habit == slug || habit == candidate)
+            {
+                return Ok(None);
+            }
+        }
+        if let Some(slug) = child
+            .or(source_child)
+            .and_then(|child| child.strip_prefix("habit-"))
+        {
+            let owner = agent.or_else(|| source?.split_once('/').map(|(agent, _)| agent));
+            let sql = "SELECT EXISTS(SELECT 1 FROM conversation_jobs WHERE id IN
+                ('job:' || ?1 || ':' || ?3, 'job:proxy.direct.' || ?2 || ':' || ?3))";
+            let standing = match conn.prepare_cached(sql) {
+                Ok(mut query) => query
+                    .query_row(rusqlite::params![parent, owner, slug], |row| {
+                        row.get::<_, bool>(0)
+                    })?,
+                Err(_) if !conn.table_exists(None, "conversation_jobs")? => false,
+                Err(error) => return Err(error),
+            };
+            if standing {
+                return Ok(None);
+            }
+        }
+        let mut classified = Self::identify(
             id,
             source,
             child,
@@ -179,8 +232,27 @@ impl Subagent {
             let mut query = conn.prepare_cached("SELECT legacy_id FROM external_row_id_aliases WHERE table_name='conversations' AND canonical_id=?1 AND legacy_id GLOB 'proxy-harness-child-*' ORDER BY legacy_id")?;
             let mut aliases = query.query([id])?;
             while let Some(alias) = aliases.next()? {
-                if let Some(firing) = native_habit(alias.get_ref(0)?.as_str()?) {
+                let legacy = alias.get_ref(0)?.as_str()?;
+                if let Some(key) = legacy
+                    .strip_prefix("proxy-harness-child-")
+                    .and_then(|key| key.strip_prefix(agent?))
+                    .and_then(|key| key.strip_prefix('-'))
+                    .filter(|key| !key.is_empty())
+                {
+                    return Ok(Some((
+                        if habit_firing(key) {
+                            Self::HabitFiring
+                        } else {
+                            Self::Spawned
+                        },
+                        key.to_owned(),
+                    )));
+                }
+                if let Some(firing) = native_habit(legacy) {
                     return Ok(Some((Self::HabitFiring, firing.to_owned())));
+                }
+                if parent.is_some() {
+                    classified.get_or_insert(Self::Spawned);
                 }
             }
         }
