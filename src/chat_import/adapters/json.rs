@@ -3,6 +3,32 @@ use std::fmt;
 use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, value::RawValue};
 
+pub(super) fn array_contains(bytes: &[u8], matches: impl Fn(&RawValue) -> bool) -> bool {
+    struct Elements<Predicate>(Predicate);
+
+    impl<'de, Predicate: Fn(&RawValue) -> bool> Visitor<'de> for Elements<Predicate> {
+        type Value = bool;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("an array of export records")
+        }
+
+        fn visit_seq<Sequence: SeqAccess<'de>>(
+            self,
+            mut items: Sequence,
+        ) -> Result<bool, Sequence::Error> {
+            let mut found = false;
+            while let Some(item) = items.next_element::<&RawValue>()? {
+                found = found || self.0(item);
+            }
+            Ok(found)
+        }
+    }
+
+    let mut source = serde_json::Deserializer::from_slice(bytes);
+    source.deserialize_seq(Elements(matches)).unwrap_or(false) && source.end().is_ok()
+}
+
 pub(super) fn parse(bytes: &[u8]) -> serde_json::Result<Value> {
     let mut source = serde_json::Deserializer::from_slice(bytes);
     let document = ExportValue {

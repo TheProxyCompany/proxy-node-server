@@ -9,14 +9,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 use super::SourceTurns;
-use super::zip::{read_bounded_file, read_zip_entries_from_path, sniff_zip_entries_from_path};
+use super::zip::{ZipProbe, read_bounded_file, read_zip_entries_from_path, zip_contains};
 use crate::chat_import::util::parse_timestamp;
 use crate::chat_import::{
     CLAUDE_EXPORT_ADAPTER_ID, ChatImportAdapter, ChatImportAdapterDescriptor, ChatImportSourceKind,
-    ImportedConversation, extract_value_text, normalize_role, read_sniff_head, stable_hash_hex,
-    util::file_mtime,
+    ImportedConversation, SNIFF_HEAD_BYTES, extract_value_text, normalize_role, read_sniff_head,
+    stable_hash_hex, util::file_mtime,
 };
 
 pub struct ClaudeExportAdapter;
@@ -49,14 +50,36 @@ impl ChatImportAdapter for ClaudeExportAdapter {
             });
         }
         if head.starts_with(b"PK\x03\x04") {
-            return u8::from(sniff_zip_entries_from_path(
+            let matched = zip_contains(path, is_export_name, ZipProbe::Head, |name, data| {
+                looks_like_conversation(data)
+                    || (data.len() < SNIFF_HEAD_BYTES && looks_like_project(name, data))
+            }) || zip_contains(
                 path,
-                is_export_name,
-                looks_like_claude_export,
-            )) * 96;
+                is_project_entry_name,
+                ZipProbe::Complete,
+                looks_like_project,
+            );
+            return u8::from(matched) * 96;
+        }
+        if looks_like_conversation(head) {
+            return 95;
         }
         let label = entry_label_for_path(path);
-        u8::from(looks_like_claude_export(&label, head)) * 95
+        if head.len() < SNIFF_HEAD_BYTES {
+            return u8::from(looks_like_project(&label, head)) * 95;
+        }
+        let candidate = !label.eq_ignore_ascii_case("conversations.json")
+            && (path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+                || matches!(
+                    head.iter().find(|byte| !byte.is_ascii_whitespace()),
+                    Some(b'{' | b'[')
+                ));
+        u8::from(
+            candidate
+                && read_bounded_file(path).is_ok_and(|bytes| looks_like_project(&label, &bytes)),
+        ) * 95
     }
 
     fn parse_conversations(&self, path: &Path) -> Result<Vec<ImportedConversation>, String> {
@@ -179,18 +202,56 @@ fn is_project_entry_name(name: &str) -> bool {
     })
 }
 
-fn looks_like_claude_export(name: &str, head: &[u8]) -> bool {
+fn looks_like_conversation(head: &[u8]) -> bool {
     let text = String::from_utf8_lossy(head);
-    let has = |key: &str| text.contains(&format!("\"{key}\""));
-    (has("chat_messages") && has("sender"))
-        || (has("uuid")
-            && (has("prompt_template")
-                || has("is_starter_project")
-                || (is_project_entry_name(name) && has("description")))
-            && (is_project_entry_name(name)
-                || has("docs")
-                || has("is_private")
-                || has("is_starter_project")))
+    text.contains("\"chat_messages\"") && text.contains("\"sender\"")
+}
+
+fn looks_like_project(name: &str, bytes: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Fields<'a> {
+        #[serde(borrow)]
+        uuid: Option<&'a RawValue>,
+        docs: Option<&'a RawValue>,
+        is_starter_project: Option<&'a RawValue>,
+        prompt_template: Option<&'a RawValue>,
+        is_private: Option<&'a RawValue>,
+        description: Option<&'a RawValue>,
+        projects: Option<&'a RawValue>,
+        conversations: Option<&'a RawValue>,
+    }
+    let project_entry = is_project_entry_name(name);
+    let is_str = |raw: Option<&RawValue>| raw.is_some_and(|v| v.get().starts_with('"'));
+    let is_bool = |raw: Option<&RawValue>| raw.is_some_and(|v| matches!(v.get(), "true" | "false"));
+    let matches = |fields: Fields<'_>| {
+        is_str(fields.uuid)
+            && (fields.docs.is_some_and(|docs| docs.get().starts_with('['))
+                || is_bool(fields.is_starter_project)
+                || (is_str(fields.prompt_template)
+                    && (project_entry || is_bool(fields.is_private)))
+                || (project_entry && is_str(fields.description)))
+    };
+    let array_matches = |bytes: &[u8]| {
+        super::json::array_contains(bytes, |item| {
+            serde_json::from_str::<Fields>(item.get()).is_ok_and(matches)
+        })
+    };
+    match bytes.iter().find(|byte| !byte.is_ascii_whitespace()) {
+        Some(b'[') => array_matches(bytes),
+        Some(b'{') => serde_json::from_slice::<Fields>(bytes).is_ok_and(|fields| {
+            let mut arrays = [fields.conversations, fields.projects]
+                .into_iter()
+                .flatten()
+                .filter(|items| items.get().starts_with('['))
+                .peekable();
+            if arrays.peek().is_some() {
+                arrays.any(|items| array_matches(items.get().as_bytes()))
+            } else {
+                matches(fields)
+            }
+        }),
+        _ => false,
+    }
 }
 
 fn dedupe_conversations(items: Vec<ImportedConversation>) -> Vec<ImportedConversation> {
@@ -224,12 +285,17 @@ fn parse_anthropic_json(
     let root = super::json::parse(bytes).map_err(|e| format!("parsing Claude export JSON: {e}"))?;
     let items: Vec<&Value> = match &root {
         Value::Array(arr) => arr.iter().collect(),
-        Value::Object(map) => map
-            .get("conversations")
-            .or_else(|| map.get("projects"))
-            .and_then(Value::as_array)
-            .map(|a| a.iter().collect())
-            .unwrap_or_else(|| vec![&root]),
+        Value::Object(map) => {
+            let arrays: Vec<&[Value]> = ["conversations", "projects"]
+                .into_iter()
+                .filter_map(|key| map.get(key).and_then(Value::as_array).map(Vec::as_slice))
+                .collect();
+            if arrays.is_empty() {
+                vec![&root]
+            } else {
+                arrays.into_iter().flat_map(|a| a.iter()).collect()
+            }
+        }
         _ => Vec::new(),
     };
 

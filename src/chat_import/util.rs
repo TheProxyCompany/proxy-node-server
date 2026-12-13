@@ -48,12 +48,11 @@ pub fn read_sniff_head(path: &Path) -> Result<Vec<u8>, String> {
     if path.is_dir() {
         return Ok(Vec::new());
     }
-    let mut file = File::open(path).map_err(|e| format!("opening {}: {e}", path.display()))?;
-    let mut buf = vec![0u8; SNIFF_HEAD_BYTES];
-    let n = file
-        .read(&mut buf)
+    let file = File::open(path).map_err(|e| format!("opening {}: {e}", path.display()))?;
+    let mut buf = Vec::new();
+    file.take(SNIFF_HEAD_BYTES as u64)
+        .read_to_end(&mut buf)
         .map_err(|e| format!("reading {}: {e}", path.display()))?;
-    buf.truncate(n);
     Ok(buf)
 }
 

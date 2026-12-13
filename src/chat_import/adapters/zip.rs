@@ -28,16 +28,25 @@ pub(super) fn read_bounded_file(path: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-pub(super) fn sniff_zip_entries_from_path(
+pub(super) enum ZipProbe {
+    Head,
+    Complete,
+}
+
+pub(super) fn zip_contains(
     path: &Path,
     accept: impl FnMut(&str) -> bool,
+    probe: ZipProbe,
     matches: impl Fn(&str, &[u8]) -> bool,
 ) -> bool {
     File::open(path)
         .and_then(|mut file| {
-            walk(&mut file, accept, true, |name, head| {
-                Ok(matches(name, &head))
-            })
+            walk(
+                &mut file,
+                accept,
+                matches!(probe, ZipProbe::Head),
+                |name, data| Ok(matches(name, &data)),
+            )
         })
         .unwrap_or(false)
 }

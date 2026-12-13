@@ -6,7 +6,7 @@ use std::path::Path;
 use serde_json::Value;
 
 use super::SourceTurns;
-use super::zip::{read_bounded_file, read_zip_entries_from_path, sniff_zip_entries_from_path};
+use super::zip::{ZipProbe, read_bounded_file, read_zip_entries_from_path, zip_contains};
 use crate::chat_import::util::parse_timestamp;
 use crate::chat_import::{
     CHATGPT_ADAPTER_ID, ChatImportAdapter, ChatImportAdapterDescriptor, ChatImportSourceKind,
@@ -43,7 +43,7 @@ impl ChatImportAdapter for ChatGptAdapter {
             };
         }
         if head.starts_with(b"PK\x03\x04") {
-            let matched = sniff_zip_entries_from_path(path, is_conv_json_name, |_, head| {
+            let matched = zip_contains(path, is_conv_json_name, ZipProbe::Head, |_, head| {
                 let text = String::from_utf8_lossy(head);
                 text.contains("\"mapping\"") || text.contains("\"current_node\"")
             });
