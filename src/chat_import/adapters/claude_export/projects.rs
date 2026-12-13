@@ -48,7 +48,6 @@ type RankedText<'a> = Option<(Rank, &'a str)>;
 
 #[derive(Default, Clone, Copy)]
 struct Donor<'a> {
-    earliest_rank: Option<Rank>,
     uuid: RankedText<'a>,
     filename: RankedText<'a>,
     content: RankedText<'a>,
@@ -65,7 +64,6 @@ impl<'a> Donor<'a> {
         let rank = (doc.created.max(doc.updated), project_rev);
         let membership = (project_rev, rank.0);
         Self {
-            earliest_rank: Some(membership),
             uuid: doc.uuid.as_deref().map(|id| (membership, id)),
             filename: doc.filename.as_deref().map(|name| (rank, name)),
             content: doc.content.as_deref().map(|body| (rank, body)),
@@ -75,7 +73,6 @@ impl<'a> Donor<'a> {
     }
 
     fn merge(&mut self, other: Self) {
-        self.earliest_rank = earliest(self.earliest_rank, other.earliest_rank);
         self.uuid = self.uuid.max(other.uuid);
         self.filename = self.filename.max(other.filename);
         self.content = self.content.max(other.content);
@@ -112,27 +109,52 @@ impl<'a> Occurrences<'a> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Owner<'a> {
+    Sole(&'a str),
+    Conflict,
+}
+
+impl<'a> Owner<'a> {
+    fn record(slot: &mut Option<Self>, uuid: &'a str) {
+        let owner = Self::Sole(uuid);
+        let conflict = slot.is_some_and(|previous| previous != owner);
+        *slot = Some(if conflict { Self::Conflict } else { owner });
+    }
+}
+
+#[derive(Default)]
+struct Position<'a> {
+    latest: RankedText<'a>,
+    owner: Option<Owner<'a>>,
+    owners: HashMap<Option<Duration>, Option<Owner<'a>>>,
+    anonymous: BTreeMap<Option<Duration>, Donor<'a>>,
+}
+
 #[derive(Default)]
 struct Donors<'a> {
     by_uuid: HashMap<&'a str, Donor<'a>>,
     uuid_by_file_body: HashMap<FileBody<'a>, RankedText<'a>>,
-    uuid_by_file_occ: HashMap<FileOccurrence<'a>, (RankedText<'a>, bool)>,
+    positions: HashMap<FileOccurrence<'a>, Position<'a>>,
+    uuid_in_rev: HashSet<(&'a str, Option<Duration>)>,
     by_anon_file_body: HashMap<FileBody<'a>, Donor<'a>>,
-    by_anon_file_occ: HashMap<FileOccurrence<'a>, Donor<'a>>,
 }
 
 impl<'a> Donors<'a> {
     fn collect(&mut self, snapshot: &'a Snapshot) {
         let mut occurrences = Occurrences::default();
+        let revision = snapshot.project_rev;
         for doc in snapshot.docs.iter().flatten() {
-            let donor = Donor::from_document(doc, snapshot.project_rev);
+            let donor = Donor::from_document(doc, revision);
             let (file, body) = occurrences.keys(doc);
             if let Some((_, uuid)) = donor.uuid {
+                self.uuid_in_rev.insert((uuid, revision));
                 self.by_uuid.entry(uuid).or_default().merge(donor);
                 if let Some(key) = file {
-                    let (latest, shared) = self.uuid_by_file_occ.entry(key).or_default();
-                    *shared |= latest.is_some_and(|(_, id)| id != uuid);
-                    *latest = (*latest).max(donor.uuid);
+                    let position = self.positions.entry(key).or_default();
+                    position.latest = position.latest.max(donor.uuid);
+                    Owner::record(&mut position.owner, uuid);
+                    Owner::record(position.owners.entry(revision).or_default(), uuid);
                 }
                 if let Some(key) = body {
                     let latest = self.uuid_by_file_body.entry(key).or_default();
@@ -140,7 +162,8 @@ impl<'a> Donors<'a> {
                 }
             } else {
                 if let Some(key) = file {
-                    self.by_anon_file_occ.entry(key).or_default().merge(donor);
+                    let position = self.positions.entry(key).or_default();
+                    position.anonymous.entry(revision).or_default().merge(donor);
                 }
                 if let Some(key) = body {
                     self.by_anon_file_body.entry(key).or_default().merge(donor);
@@ -156,41 +179,49 @@ impl<'a> Donors<'a> {
         revision: Option<Duration>,
     ) -> Option<DocumentNote<'a>> {
         let (file, body) = occurrences.keys(doc);
-        let (position, shared) = file
-            .and_then(|k| self.uuid_by_file_occ.get(&k))
-            .copied()
-            .unwrap_or_default();
+        let position = file.and_then(|key| self.positions.get(&key));
         let identity = match body {
             Some(k) => self.uuid_by_file_body.get(&k).copied().flatten(),
-            None => position,
+            None => position.and_then(|p| p.latest),
         };
-        let anonymous = file.and_then(|k| self.by_anon_file_occ.get(&k));
-        let compatible = |uuid: &str| {
-            let mut known = self.by_uuid[uuid];
+        let compatible = |uuid: Option<&'a str>| {
+            let mut known = uuid.map(|id| self.by_uuid[id]).unwrap_or_default();
             if known.content.is_none()
-                && let Some(fields) = anonymous
-                && let Some(((doc_rev, project_rev), _)) = fields.content
-                && (!shared || Some((project_rev, doc_rev)) >= known.earliest_rank)
+                && let Some(p) = position
             {
-                known.merge(*fields);
+                for (&rev, fields) in &p.anonymous {
+                    let matches = uuid.is_none_or(|id| {
+                        let owner = Some(Owner::Sole(id));
+                        match p.owners.get(&rev) {
+                            Some(exact) => *exact == owner,
+                            None => {
+                                (p.owner.is_none() || p.owner == owner)
+                                    && !self.uuid_in_rev.contains(&(id, rev))
+                            }
+                        }
+                    });
+                    if matches {
+                        known.merge(*fields);
+                    }
+                }
             }
             known
         };
-        let donor = if let Some(uuid) = doc.uuid.as_deref().or_else(|| identity.map(|(_, id)| id)) {
-            compatible(uuid)
-        } else if let Some((_, uuid)) = position
-            && self.by_uuid[uuid].content.is_none()
-            && let fields = compatible(uuid)
+        let id = doc.uuid.as_deref().or_else(|| identity.map(|(_, id)| id));
+        let donor = if doc.uuid.is_none()
+            && body.is_some()
+            && identity.is_none_or(|((rev, _), _)| rev != revision)
+            && let Some(Owner::Sole(id)) = position.and_then(|p| *p.owners.get(&revision)?)
+            && let fields = compatible(Some(id))
             && fields.content.map(|(_, text)| text) == doc.content.as_deref()
         {
             fields
+        } else if id.is_some() || body.is_none() {
+            compatible(id)
         } else {
-            match body {
-                Some(k) => self.by_anon_file_body.get(&k),
-                None => anonymous,
-            }
-            .copied()
-            .unwrap_or_default()
+            body.and_then(|k| self.by_anon_file_body.get(&k))
+                .copied()
+                .unwrap_or_default()
         };
         DocumentNote::from_fields(Donor::from_document(doc, revision), donor)
     }
@@ -251,12 +282,7 @@ impl Projects {
             }
             return;
         }
-        let scalar = |key| {
-            project
-                .get(key)
-                .and_then(Value::as_str)
-                .map(|s| s.trim().to_owned())
-        };
+        let scalar = |key| Some(project.get(key)?.as_str()?.trim().to_owned());
         let instructions = scalar("prompt_template");
         let description = scalar("description");
         let docs = project.get("docs").and_then(Value::as_array);
@@ -414,11 +440,7 @@ fn conversation(
         return None;
     }
     snapshots.sort_unstable_by(|left, right| right.cmp(left));
-    let fallback = snapshots
-        .iter()
-        .map(|s| s.fallback)
-        .max()
-        .unwrap_or_default();
+    let fallback = snapshots.iter().map(|s| s.fallback).max()?;
     let created = snapshots.iter().filter_map(|s| s.created).min();
     let updated = snapshots.iter().filter_map(|s| s.updated).max();
     let mut source = SourceTurns::default();
@@ -436,14 +458,8 @@ fn conversation(
     };
     let name = field(|s| s.name.as_deref()).filter(|s| !s.is_empty());
     for (label, body) in [
-        (
-            "Project description",
-            field(|snapshot| snapshot.description.as_deref()),
-        ),
-        (
-            "Project instructions",
-            field(|snapshot| snapshot.instructions.as_deref()),
-        ),
+        ("Project description", field(|s| s.description.as_deref())),
+        ("Project instructions", field(|s| s.instructions.as_deref())),
     ] {
         if let Some(body) = body.filter(|body| !body.is_empty()) {
             source.push("user".into(), format!("{label}\n\n{body}"), None, None);
