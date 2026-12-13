@@ -18,6 +18,12 @@ pub struct Item {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_on: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+}
+
+pub fn valid_phase(kind: &str, phase: &str) -> bool {
+    kind == "ACTION" && matches!(phase, "planned" | "doing" | "done" | "stopped")
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -70,6 +76,10 @@ impl Slice {
                 "GOAL" | "ACTION" | "ENTITY" | "CONCEPT" | "EVENT" | "CONDITION" | "PERSON"
             ) || item.name.is_empty()
                 || item.name.len() > 512
+                || item
+                    .phase
+                    .as_deref()
+                    .is_some_and(|phase| !valid_phase(&item.kind, phase))
                 || item.working_on.as_ref().is_some_and(|value| {
                     item.kind != "PERSON"
                         || value.is_empty()
