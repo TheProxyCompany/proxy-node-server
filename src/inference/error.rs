@@ -152,6 +152,14 @@ impl InferenceError {
         {
             return Self::BackendUnavailable(message);
         }
+        if normalized.contains("per minute")
+            || normalized.contains("per-minute")
+            || normalized.contains("requests per day")
+            || normalized.contains("daily request limit")
+            || normalized.contains("daily limit")
+        {
+            return Self::RateLimited { message };
+        }
         Self::Internal(message)
     }
 
