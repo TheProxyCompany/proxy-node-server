@@ -4,6 +4,8 @@
 //! Claude in their own voice (`description`, `prompt_template`); uploaded material (`docs[]`)
 //! becomes `note` turns so reference documents never write personal preferences.
 
+mod projects;
+
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -88,11 +90,17 @@ impl ChatImportAdapter for ClaudeExportAdapter {
             vec![path.to_owned()]
         };
         let mut out = Vec::new();
+        let mut projects = projects::Projects::default();
         let mut matched = false;
         for file in files {
             let fallback_ts = file_mtime(&file);
             let mut parse = |name: &str, bytes: &[u8]| {
-                out.extend(parse_anthropic_json(name, bytes, fallback_ts)?);
+                out.extend(parse_anthropic_json(
+                    name,
+                    bytes,
+                    fallback_ts,
+                    &mut projects,
+                )?);
                 Ok(())
             };
             if read_sniff_head(&file)?.starts_with(b"PK\x03\x04") {
@@ -109,6 +117,7 @@ impl ChatImportAdapter for ClaudeExportAdapter {
                 path.display()
             ));
         }
+        out.extend(projects.conversations());
         Ok(dedupe_conversations(out))
     }
 }
@@ -288,6 +297,7 @@ fn parse_anthropic_json(
     name: &str,
     bytes: &[u8],
     fallback_ts: std::time::Duration,
+    projects: &mut projects::Projects,
 ) -> Result<Vec<ImportedConversation>, String> {
     let root = super::json::parse(bytes).map_err(|e| format!("parsing Claude export JSON: {e}"))?;
     let array = |key: &str| root.get(key).and_then(Value::as_array).map(Vec::as_slice);
@@ -310,7 +320,7 @@ fn parse_anthropic_json(
         .flat_map(|(items, project)| items.iter().map(move |item| (item, project)))
     {
         let Some(msgs) = conv.get("chat_messages").and_then(Value::as_array) else {
-            out.extend(parse_project(conv, project, fallback_ts));
+            projects.collect(conv, project, fallback_ts);
             continue;
         };
         let mut source = SourceTurns::default();
@@ -371,100 +381,6 @@ fn parse_anthropic_json(
         ));
     }
     Ok(out)
-}
-
-fn parse_project(
-    project: &Value,
-    project_entry: bool,
-    fallback_ts: std::time::Duration,
-) -> Option<ImportedConversation> {
-    if project
-        .get("is_starter_project")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        return None;
-    }
-    let has_project_marker = project_entry
-        || project.get("is_private").is_some()
-        || project.get("is_starter_project").is_some();
-    if !project.get("prompt_template").is_some_and(|v| !v.is_null())
-        && !project.get("docs").is_some_and(Value::is_array)
-        && !(has_project_marker
-            && text(project, "uuid").is_some()
-            && text(project, "description").is_some())
-    {
-        return None;
-    }
-    fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
-        value
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    }
-    let parsed_created_at = parse_timestamp(project.get("created_at"));
-    let mut source = SourceTurns::default();
-    for (key, label) in [
-        ("description", "Project description"),
-        ("prompt_template", "Project instructions"),
-    ] {
-        if let Some(body) = text(project, key) {
-            source.push("user".into(), format!("{label}\n\n{body}"), None, None);
-        }
-    }
-    for doc in project
-        .get("docs")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let Some(content) = text(doc, "content") else {
-            continue;
-        };
-        let filename = ["file_name", "filename", "name"]
-            .into_iter()
-            .find_map(|key| text(doc, key))
-            .unwrap_or("Untitled");
-        source.push(
-            "note".into(),
-            format!("Project knowledge: {filename}\n\n{content}"),
-            parse_timestamp(doc.get("created_at")),
-            parse_timestamp(doc.get("updated_at")),
-        );
-    }
-    let (dates, turns) = source.resolve(
-        parsed_created_at,
-        parse_timestamp(project.get("updated_at")),
-        fallback_ts,
-    );
-    if turns.is_empty() {
-        return None;
-    }
-
-    let name = text(project, "name");
-    let source_id = match text(project, "uuid") {
-        Some(id) => format!("claude_export:project:{id}"),
-        None => format!(
-            "claude_export:project:{}",
-            stable_hash_hex(&format!(
-                "{}:{}:{}",
-                parsed_created_at.unwrap_or_default().as_secs(),
-                name.unwrap_or_default(),
-                turns[0].content
-            ))
-        ),
-    };
-    Some(ImportedConversation::from_dated_turns(
-        source_id,
-        CLAUDE_EXPORT_ADAPTER_ID,
-        Some(name.unwrap_or("Claude Project")),
-        "Claude Project",
-        "owner".to_string(),
-        dates,
-        vec!["owner".to_string()],
-        turns,
-    ))
 }
 
 pub(crate) fn extract_claude_msg_text(msg: &Value) -> String {
