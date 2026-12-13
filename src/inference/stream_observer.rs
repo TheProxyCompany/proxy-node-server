@@ -25,6 +25,7 @@ pub(crate) type CompletionObserver = Box<dyn FnOnce(StreamCompletionOutcome) + S
 #[derive(Default)]
 pub(crate) struct StreamCompletionTracker {
     observer: Option<CompletionObserver>,
+    pending_failure: Option<String>,
 }
 
 impl StreamCompletionTracker {
@@ -49,18 +50,16 @@ impl StreamCompletionTracker {
                     StreamCompletionOutcome::Failed(detail)
                 }
                 Some(ResponseEvent::ResponseFailed(failed)) => {
-                    let detail = failure_detail(failed, frame.wire.as_ref())
-                        .map(|(code, msg)| {
-                            if msg.is_empty() {
-                                code
-                            } else {
-                                format!("{code}: {msg}")
-                            }
-                        })
-                        .unwrap_or_else(|| {
-                            format!("Upstream response {} failed", failed.response.id)
-                        });
-                    StreamCompletionOutcome::Failed(detail)
+                    let Some((code, message)) = failure_detail(failed, frame.wire.as_ref()) else {
+                        self.pending_failure =
+                            Some(format!("Upstream response {} failed", failed.response.id));
+                        return;
+                    };
+                    StreamCompletionOutcome::Failed(if message.is_empty() {
+                        code
+                    } else {
+                        format!("{code}: {message}")
+                    })
                 }
                 Some(ResponseEvent::Error(err)) => {
                     let detail = if err.error.message.trim().is_empty() {
@@ -70,23 +69,34 @@ impl StreamCompletionTracker {
                     };
                     StreamCompletionOutcome::Failed(detail)
                 }
-                Some(ResponseEvent::Done) => {
-                    StreamCompletionOutcome::Failed(MISSING_TERMINAL.into())
-                }
+                Some(ResponseEvent::Done) => self.end_without_detail(),
                 _ => return,
             },
             Some(Err(err)) => StreamCompletionOutcome::Failed(err.to_string()),
-            None => StreamCompletionOutcome::Failed(MISSING_TERMINAL.into()),
+            None => self.end_without_detail(),
         };
         self.settle(outcome);
     }
 
+    fn end_without_detail(&mut self) -> StreamCompletionOutcome {
+        StreamCompletionOutcome::Failed(
+            self.pending_failure
+                .take()
+                .unwrap_or_else(|| MISSING_TERMINAL.into()),
+        )
+    }
+
     pub(crate) fn settle_on_drop(&mut self) {
-        self.settle(StreamCompletionOutcome::Disconnected);
+        let outcome = self.pending_failure.take().map_or(
+            StreamCompletionOutcome::Disconnected,
+            StreamCompletionOutcome::Failed,
+        );
+        self.settle(outcome);
     }
 
     fn settle(&mut self, outcome: StreamCompletionOutcome) {
         if let Some(observer) = self.observer.take() {
+            self.pending_failure = None;
             observer(outcome);
         }
     }

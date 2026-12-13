@@ -354,9 +354,15 @@ impl InferenceStream {
                 ResponseEvent::ResponseFailed(e) => {
                     terminal_status = Some(OutputStatus::Failed);
                     terminal_snapshot = Some(e.response);
+                    if failed_wire_error.is_some() || stream_error.is_some() {
+                        break;
+                    }
                 }
                 ResponseEvent::Error(e) => {
                     stream_error = Some(e);
+                    if terminal_status == Some(OutputStatus::Failed) {
+                        break;
+                    }
                 }
                 ResponseEvent::Done => break,
                 _ => {
