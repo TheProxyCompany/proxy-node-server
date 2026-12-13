@@ -196,16 +196,17 @@ pub(super) fn api_url(
         InferenceError::InvalidRequest(format!("Invalid provider endpoint: {error}"))
     })?;
     let raw = url.path().trim_end_matches('/');
-    let stripped = ENDPOINTS
-        .iter()
-        .find_map(|suffix| raw.strip_suffix(suffix))
-        .unwrap_or(raw);
-    let openrouter_host = is_openrouter_route(Some(url.as_str()), None);
-    let prefix = match stripped {
-        "" if openrouter && (raw.is_empty() || openrouter_host) => "/api/v1",
-        "/api" | "/v1beta" | "/api/v1beta" if openrouter => "/api/v1",
-        "" if raw.is_empty() => "/v1",
-        prefix => prefix,
+    let prefix = if openrouter {
+        let stripped = ENDPOINTS.iter().find_map(|suffix| raw.strip_suffix(suffix));
+        match stripped.unwrap_or(raw) {
+            "" if raw.is_empty() || is_openrouter_route(Some(url.as_str()), None) => "/api/v1",
+            "/api" | "/v1beta" | "/api/v1beta" => "/api/v1",
+            prefix => prefix,
+        }
+    } else if raw.is_empty() {
+        "/v1"
+    } else {
+        raw
     };
     url.set_path(&format!("{prefix}/{path}"));
     url.set_fragment(None);
