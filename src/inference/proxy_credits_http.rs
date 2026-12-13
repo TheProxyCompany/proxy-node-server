@@ -1,5 +1,14 @@
 use super::*;
 
+pub async fn post_raw_responses(
+    context: &RemoteOrchardContext<impl crate::mesh_sync::host::MeshPoolHost>,
+    http: &Client,
+    request_id: &str,
+    body: Vec<u8>,
+) -> Result<(reqwest::Response, String), InferenceError> {
+    post_raw_responses_with_sink(context, http, request_id, body, &PaidAttemptSink::default()).await
+}
+
 pub async fn request_raw(
     context: &RemoteOrchardContext<impl crate::mesh_sync::host::MeshPoolHost>,
     http: &Client,
@@ -27,7 +36,27 @@ pub async fn post_raw_responses_at_origin(
     request_id: &str,
     body: Vec<u8>,
 ) -> Result<(reqwest::Response, String), InferenceError> {
+    post_raw_responses_at_origin_with_sink(
+        context,
+        http,
+        origin,
+        request_id,
+        body,
+        &PaidAttemptSink::default(),
+    )
+    .await
+}
+
+pub async fn post_raw_responses_at_origin_with_sink(
+    context: &RemoteOrchardContext<impl crate::mesh_sync::host::MeshPoolHost>,
+    http: &Client,
+    origin: &str,
+    request_id: &str,
+    body: Vec<u8>,
+    sink: &PaidAttemptSink,
+) -> Result<(reqwest::Response, String), InferenceError> {
     let identity = resolve_billing_identity(context).await?;
+    sink.record(request_id, &identity.username);
     let response = send_signed_response(
         http,
         &context.identity,
@@ -81,8 +110,10 @@ async fn post_signed(
     device_id: &str,
     request_id: &str,
     payload: Value,
+    sink: &PaidAttemptSink,
 ) -> Result<reqwest::Response, InferenceError> {
     let body = serde_json::to_vec(&payload)?;
+    sink.record(request_id, username);
     send_signed_bytes(
         http,
         identity,
@@ -228,6 +259,7 @@ pub async fn stream_signed(
         device_id,
         &request_id,
         request,
+        &PaidAttemptSink::default(),
     )
     .await?;
     Ok(chat_completions::stream_response(response, model).await)
@@ -243,6 +275,7 @@ pub(super) async fn compact_signed(
     model: &str,
     input: Vec<Value>,
     instructions: Option<&str>,
+    sink: &PaidAttemptSink,
 ) -> Result<super::responses::CompactedWindow, InferenceError> {
     let request_id = uuid::Uuid::new_v4().to_string();
     let mut payload = json!({
@@ -261,6 +294,7 @@ pub(super) async fn compact_signed(
         device_id,
         &request_id,
         payload,
+        sink,
     )
     .await?;
     let body: Value = response.json().await.map_err(|e| {
