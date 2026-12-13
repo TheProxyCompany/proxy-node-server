@@ -2,8 +2,24 @@ use super::{Connection, SqliteError};
 use crate::OpId;
 
 pub(super) fn upgrade(conn: &Connection) -> Result<(), SqliteError> {
+    if pending_migration(conn)?.is_none() {
+        let invalid_floor: bool = conn.query_row(
+            "SELECT compacted_through_seq, (SELECT relay_seq FROM oplog_db.oplog_arrivals
+             ORDER BY relay_seq DESC LIMIT 1) FROM oplog_db.mesh_relay_state WHERE singleton = 1",
+            [],
+            |row| Ok(row.get::<_, i64>(0)? > row.get::<_, Option<i64>>(1)?.unwrap_or(0)),
+        )?;
+        if !invalid_floor {
+            return Ok(());
+        }
+    }
     conn.execute_batch("SAVEPOINT upgrade_pending_rows")?;
-    let result = migrate(conn);
+    let result = (|| {
+        if let Some((has_oplog_fk, version)) = pending_migration(conn)? {
+            migrate(conn, has_oplog_fk, version)?;
+        }
+        repair_relay_floor(conn)
+    })();
     if result.is_err() {
         conn.execute_batch("ROLLBACK TO upgrade_pending_rows")?;
     }
@@ -11,7 +27,7 @@ pub(super) fn upgrade(conn: &Connection) -> Result<(), SqliteError> {
     result
 }
 
-fn migrate(conn: &Connection) -> Result<(), SqliteError> {
+fn pending_migration(conn: &Connection) -> Result<Option<(bool, i64)>, SqliteError> {
     let has_oplog_fk: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_list('external_row_pending_ops', 'oplog_db') WHERE \"table\" = 'oplog')",
         [],
@@ -25,9 +41,11 @@ fn migrate(conn: &Connection) -> Result<(), SqliteError> {
         [],
         |row| row.get(0),
     )?;
-    if !has_oplog_fk && version >= 1 && !has_legacy_logged_pending {
-        return Ok(());
-    }
+    Ok((has_oplog_fk || version < 1 || has_legacy_logged_pending)
+        .then_some((has_oplog_fk, version)))
+}
+
+fn migrate(conn: &Connection, has_oplog_fk: bool, version: i64) -> Result<(), SqliteError> {
     if has_oplog_fk {
         conn.execute_batch(
             "CREATE TEMP TABLE previous_pending AS SELECT op_id, queued_at FROM oplog_db.external_row_pending_ops;
@@ -61,7 +79,6 @@ fn migrate(conn: &Connection) -> Result<(), SqliteError> {
         }
     }
     conn.execute_batch("DROP TABLE temp.retracting_ops")?;
-    repair_relay_floor(conn)?;
     if version < 1 {
         conn.pragma_update(Some("oplog_db"), "user_version", 1)?;
     }
