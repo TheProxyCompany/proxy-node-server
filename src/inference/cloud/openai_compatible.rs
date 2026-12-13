@@ -105,6 +105,8 @@ struct KeyDetails {
 #[derive(Deserialize)]
 struct KeyBudget {
     remaining_usd: Option<f64>,
+    scope: Option<String>,
+    reset_interval: Option<String>,
 }
 
 pub async fn validate_openrouter_key(
@@ -163,33 +165,40 @@ fn validate_key_details(body: &Value, provider: &str) -> Result<(), InferenceErr
             format!("OpenRouter {kind} keys cannot be used for inference"),
         ));
     }
-    if key
-        .limit_remaining
-        .is_some_and(|remaining| remaining.is_finite() && remaining <= 0.0)
-    {
-        let reset = key.limit_reset.as_deref().map(str::trim);
-        let balance = match (reset, key.usage, key.limit) {
-            (Some(reset), _, _) if !reset.is_empty() => format!("$0.00 remaining; resets {reset}"),
-            (None, Some(usage), Some(limit)) => format!("${usage:.2} of ${limit:.2} used"),
-            _ => "$0.00 remaining".into(),
-        };
-        return Err(InferenceError::InsufficientQuota {
-            provider: provider.into(),
-            message: format!("OpenRouter key limit exceeded ({balance})"),
-        });
-    }
-    if key
+    let exhausted = |remaining: f64| remaining <= 0.0;
+    let effective = key
         .effective_budget
-        .and_then(|budget| budget.remaining_usd)
-        .is_some_and(|remaining| remaining.is_finite() && remaining <= 0.0)
-    {
-        return Err(InferenceError::InsufficientQuota {
-            provider: provider.into(),
-            message: "OpenRouter budget exhausted ($0.00 remaining)".into(),
-        });
-    }
-
-    Ok(())
+        .as_ref()
+        .filter(|budget| budget.remaining_usd.is_some_and(exhausted));
+    let (reason, reset, lifetime_usage) = match effective {
+        Some(budget) if budget.scope.as_deref() != Some("key_limit") => {
+            let reason = match budget.scope.as_deref() {
+                Some("workspace") => "workspace budget exhausted",
+                Some(
+                    "workspace_default_member" | "workspace_default_key" | "member" | "api_key",
+                ) => "guardrail budget exhausted",
+                _ => "budget exhausted",
+            };
+            (reason, budget.reset_interval.as_deref(), None)
+        }
+        _ if effective.is_some() || key.limit_remaining.is_some_and(exhausted) => (
+            "key limit exceeded",
+            effective
+                .and_then(|budget| budget.reset_interval.as_deref())
+                .or(key.limit_reset.as_deref()),
+            key.usage.zip(key.limit),
+        ),
+        _ => return Ok(()),
+    };
+    let balance = match (reset.map(str::trim), lifetime_usage) {
+        (Some(reset), _) if !reset.is_empty() => format!("$0.00 remaining; resets {reset}"),
+        (None, Some((usage, limit))) => format!("${usage:.2} of ${limit:.2} used"),
+        _ => "$0.00 remaining".into(),
+    };
+    Err(InferenceError::InsufficientQuota {
+        provider: provider.into(),
+        message: format!("OpenRouter {reason} ({balance})"),
+    })
 }
 
 pub(super) fn api_url(
