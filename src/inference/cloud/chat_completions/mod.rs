@@ -6,11 +6,11 @@
 pub mod build;
 mod metadata;
 pub mod stream;
+pub(crate) use metadata::{google_extra_content, signature, valid_thought_signature_str};
 pub use metadata::{
     google_tool_extra_content, google_tool_metadata, is_gemini_model, targets_gemini,
     valid_thought_signature,
 };
-pub(crate) use metadata::{signature, valid_thought_signature_str};
 #[path = "../chat_completions_types.rs"]
 pub(crate) mod types;
 

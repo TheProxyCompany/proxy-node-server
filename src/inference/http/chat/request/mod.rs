@@ -353,16 +353,28 @@ impl ChatMessage {
             if role != Role::Assistant {
                 return Err("Thinking history requires an assistant message".into());
             }
-            let blocks = extra["anthropic"]["thinking"]
-                .as_array()
-                .ok_or("Unsupported chat extra_content")?;
-            for block in blocks {
-                anthropic_reasoning::validate_block(block, true)
-                    .map_err(|error| error.to_string())?;
+            if extra.get("google").is_some() {
+                if extra.as_object().is_none_or(|fields| fields.len() != 1) {
+                    return Err("Unsupported chat extra_content".into());
+                }
+                let block = google_tool_metadata(&extra["google"])
+                    .ok_or("Invalid Google thought signature")?;
                 content.push(ContentBlock::ProviderReasoning {
-                    provider: "anthropic".into(),
-                    block: block.clone(),
+                    provider: "google".into(),
+                    block,
                 });
+            } else {
+                let blocks = extra["anthropic"]["thinking"]
+                    .as_array()
+                    .ok_or("Unsupported chat extra_content")?;
+                for block in blocks {
+                    anthropic_reasoning::validate_block(block, true)
+                        .map_err(|error| error.to_string())?;
+                    content.push(ContentBlock::ProviderReasoning {
+                        provider: "anthropic".into(),
+                        block: block.clone(),
+                    });
+                }
             }
         }
         if let Some(message_content) = &self.content {

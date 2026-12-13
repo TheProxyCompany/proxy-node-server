@@ -55,6 +55,17 @@ pub fn provider_reasoning_blocks(
                 block,
             }),
     );
+    if let Some(block) = metadata.and_then(cloud::chat_completions::google_tool_metadata) {
+        if !blocks.is_empty() {
+            return Err(InferenceError::StreamParse(
+                "Mixed provider reasoning metadata".into(),
+            ));
+        }
+        blocks.push(ContentBlock::ProviderReasoning {
+            provider: "google".into(),
+            block,
+        });
+    }
     Ok(blocks)
 }
 

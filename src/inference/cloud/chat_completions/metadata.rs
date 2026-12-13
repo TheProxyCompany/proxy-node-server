@@ -81,7 +81,7 @@ pub fn google_tool_metadata(call: &Value) -> Option<Value> {
     signature(call).map(|s| serde_json::json!({"thoughtSignature": s}))
 }
 
-pub(super) fn google_extra_content(metadata: Option<&Value>) -> Option<Value> {
+pub(crate) fn google_extra_content(metadata: Option<&Value>) -> Option<Value> {
     metadata
         .and_then(signature)
         .map(|s| serde_json::json!({"google": {"thought_signature": s}}))

@@ -310,8 +310,16 @@ pub(crate) fn build_request_with_reasoning(
         } else {
             Vec::new()
         };
-        let extra_content =
-            (!thinking.is_empty()).then(|| serde_json::json!({"anthropic":{"thinking":thinking}}));
+        let extra_content = if gemini && msg.role == Role::Assistant {
+            msg.content.iter().rev().find_map(|b| match b {
+                ContentBlock::ProviderReasoning { provider, block } if provider == "google" => {
+                    google_extra_content(Some(block))
+                }
+                _ => None,
+            })
+        } else {
+            (!thinking.is_empty()).then(|| serde_json::json!({"anthropic":{"thinking":thinking}}))
+        };
         let details = if msg.role == Role::Assistant && allow_openrouter_reasoning {
             openrouter_reasoning::history_details(&msg.content)
         } else {

@@ -368,7 +368,8 @@ pub(super) fn append_assistant_history(
                             .is_none_or(|(a, b)| a == b)
                         && !(previous.reasoning_content.is_some()
                             && message.reasoning_content.is_some())
-                        && (previous.reasoning_content.is_some()
+                        && (message.content.iter().any(|block| matches!(block, ContentBlock::ProviderReasoning { provider, .. } if provider == "google"))
+                            || previous.reasoning_content.is_some()
                             || previous.content.iter().any(|block| {
                                 matches!(block, ContentBlock::ProviderReasoning { .. })
                             }))

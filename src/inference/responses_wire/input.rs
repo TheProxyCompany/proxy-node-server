@@ -380,15 +380,24 @@ impl ResponsesRequest {
                             messages.push(message);
                         }
                         ResponseInputItem::Reasoning {
-                            summary, content, ..
+                            summary,
+                            content,
+                            provider_metadata,
+                            ..
                         } => {
                             // Reasoning opens a model turn: after an answer or a call it
                             // belongs to the next one.
-                            if messages.last().is_some_and(|m| {
-                                m["content"] != ""
-                                    || m.contains_key("tool_calls")
-                                    || m.contains_key("reasoning_content")
-                            }) {
+                            let google =
+                                crate::inference::cloud::chat_completions::google_extra_content(
+                                    provider_metadata.as_ref(),
+                                );
+                            if google.is_none()
+                                && messages.last().is_some_and(|m| {
+                                    m["content"] != ""
+                                        || m.contains_key("tool_calls")
+                                        || m.contains_key("reasoning_content")
+                                })
+                            {
                                 open_turn = false;
                             }
 
@@ -399,6 +408,10 @@ impl ResponsesRequest {
                                 .filter_map(|part| part.get("text").and_then(Value::as_str))
                                 .collect::<Vec<_>>()
                                 .join("\n");
+                            if let Some(extra) = google {
+                                turn(&mut messages, &mut open_turn)
+                                    .insert("extra_content".into(), extra);
+                            }
                             if !text.is_empty() {
                                 turn(&mut messages, &mut open_turn)
                                     .insert("reasoning_content".to_string(), Value::String(text));
