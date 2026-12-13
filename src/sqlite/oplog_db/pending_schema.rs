@@ -35,14 +35,7 @@ fn pending_migration(conn: &Connection) -> Result<Option<(bool, i64)>, SqliteErr
     )?;
     let version: i64 =
         conn.pragma_query_value(Some("oplog_db"), "user_version", |row| row.get(0))?;
-    let has_legacy_logged_pending: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM oplog_db.external_row_pending_ops AS pending
-         CROSS JOIN oplog_db.oplog AS oplog ON oplog.op_id = pending.op_id)",
-        [],
-        |row| row.get(0),
-    )?;
-    Ok((has_oplog_fk || version < 1 || has_legacy_logged_pending)
-        .then_some((has_oplog_fk, version)))
+    Ok((has_oplog_fk || version < 2).then_some((has_oplog_fk, version)))
 }
 
 fn migrate(conn: &Connection, has_oplog_fk: bool, version: i64) -> Result<(), SqliteError> {
@@ -79,8 +72,8 @@ fn migrate(conn: &Connection, has_oplog_fk: bool, version: i64) -> Result<(), Sq
         }
     }
     conn.execute_batch("DROP TABLE temp.retracting_ops")?;
-    if version < 1 {
-        conn.pragma_update(Some("oplog_db"), "user_version", 1)?;
+    if version < 2 {
+        conn.pragma_update(Some("oplog_db"), "user_version", 2)?;
     }
     Ok(())
 }
