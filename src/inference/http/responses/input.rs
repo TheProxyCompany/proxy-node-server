@@ -158,10 +158,41 @@ pub(super) fn responses_input_to_messages(
                     }
                 }
 
+                let mut has_google_alias = false;
+                if let Some(extra) = item.get("extra_content").filter(|v| !v.is_null()) {
+                    parsed.blocks.extend(
+                        crate::inference::http::chat::request::normalize::parse_extra_content(
+                            canonical_role,
+                            extra,
+                        )?,
+                    );
+                } else if canonical_role == Role::Assistant
+                    && let Some(block) =
+                        crate::inference::cloud::chat_completions::google_tool_metadata(item)
+                {
+                    has_google_alias = true;
+                    parsed.blocks.push(ContentBlock::ProviderReasoning {
+                        provider: "google".into(),
+                        block,
+                    });
+                }
+
                 let mut native = item.clone();
                 if let Some(obj) = native.as_object_mut() {
-                    obj.remove("cache_control");
-                    obj.remove("name");
+                    for key in [
+                        "cache_control",
+                        "name",
+                        "extra_content",
+                        "thoughtSignature",
+                        "thought_signature",
+                        "provider_metadata",
+                        "google",
+                    ] {
+                        obj.remove(key);
+                    }
+                    if has_google_alias {
+                        obj.remove("metadata");
+                    }
                     obj.insert("type".to_string(), json!("message"));
                     obj.insert("role".to_string(), json!(raw_role));
                     obj.insert("content".to_string(), parsed.native_value);

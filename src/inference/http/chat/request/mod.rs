@@ -4,7 +4,7 @@ pub mod normalize;
 use std::collections::HashSet;
 
 use crate::inference::anthropic_reasoning;
-use crate::inference::cloud::chat_completions::google_tool_metadata;
+use crate::inference::cloud::chat_completions::{google_tool_metadata, message_google_metadata};
 use crate::inference::http::ReadyModel;
 use crate::inference::{
     ContentBlock, ImageSource, InferenceRequest, Message, Role, Tool, ToolChoice,
@@ -253,12 +253,20 @@ where
 
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct ChatMessage {
-    #[serde(flatten)]
-    signature_aliases: Value,
     #[serde(default)]
     pub(crate) reasoning_details: Option<Vec<Value>>,
     #[serde(default)]
     pub(crate) extra_content: Option<Value>,
+    #[serde(default)]
+    metadata: Option<Value>,
+    #[serde(default)]
+    provider_metadata: Option<Value>,
+    #[serde(default)]
+    google: Option<Value>,
+    #[serde(default, rename = "thoughtSignature")]
+    thought_signature_camel: Option<Value>,
+    #[serde(default)]
+    thought_signature: Option<Value>,
     #[serde(default)]
     pub(crate) role: Option<String>,
     #[serde(default)]
@@ -358,35 +366,16 @@ impl ChatMessage {
             }
         }
         if let Some(extra) = &self.extra_content {
-            if role != Role::Assistant {
-                return Err("Thinking history requires an assistant message".into());
-            }
-            if extra.as_object().is_none_or(|fields| fields.len() != 1) {
-                return Err("Unsupported chat extra_content".into());
-            }
-            if extra.get("google").is_some() {
-                let block =
-                    google_tool_metadata(extra).ok_or("Invalid Google thought signature")?;
-                content.push(ContentBlock::ProviderReasoning {
-                    provider: "google".into(),
-                    block,
-                });
-            } else {
-                let blocks = extra["anthropic"]["thinking"]
-                    .as_array()
-                    .ok_or("Unsupported chat extra_content")?;
-                for block in blocks {
-                    anthropic_reasoning::validate_block(block, true)
-                        .map_err(|error| error.to_string())?;
-                    content.push(ContentBlock::ProviderReasoning {
-                        provider: "anthropic".into(),
-                        block: block.clone(),
-                    });
-                }
-            }
+            content.extend(normalize::parse_extra_content(role, extra)?);
         } else if role == Role::Assistant
             && self.reasoning_details.is_none()
-            && let Some(block) = google_tool_metadata(&self.signature_aliases)
+            && let Some(block) = message_google_metadata(
+                self.metadata.as_ref(),
+                self.provider_metadata.as_ref(),
+                self.google.as_ref(),
+                self.thought_signature_camel.as_ref(),
+                self.thought_signature.as_ref(),
+            )
         {
             content.push(ContentBlock::ProviderReasoning {
                 provider: "google".into(),

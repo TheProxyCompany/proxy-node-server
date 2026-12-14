@@ -35,21 +35,29 @@ pub fn targets_gemini(request: &InferenceRequest) -> bool {
 }
 
 pub(super) fn targets_xai(request: &InferenceRequest) -> bool {
-    if let Some(provider) = request.model.auth_provider.as_deref()
-        && !provider.eq_ignore_ascii_case("proxy-credits")
-    {
-        return provider.eq_ignore_ascii_case("xai") || provider.eq_ignore_ascii_case("x-ai");
-    }
-    request
+    if request
         .model
         .endpoint
         .as_deref()
         .and_then(|s| reqwest::Url::parse(s).ok())
         .is_some_and(|u| u.host_str() == Some("api.x.ai"))
-        || model_matches(request, |model| {
-            let slug = model_slug(model);
-            slug.starts_with("grok-") || slug.starts_with("x-ai/") || slug.starts_with("xai/")
-        })
+    {
+        return true;
+    }
+    if let Some(provider) = request
+        .model
+        .auth_provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        && !provider.eq_ignore_ascii_case("proxy-credits")
+    {
+        return provider.eq_ignore_ascii_case("xai") || provider.eq_ignore_ascii_case("x-ai");
+    }
+    model_matches(request, |model| {
+        let slug = model_slug(model);
+        slug.starts_with("grok-") || slug.starts_with("x-ai/") || slug.starts_with("xai/")
+    })
 }
 
 pub(crate) fn valid_thought_signature_str(s: &str) -> Option<&str> {
@@ -83,6 +91,37 @@ pub(crate) fn signature(call: &Value) -> Option<&str> {
 
 pub fn google_tool_metadata(call: &Value) -> Option<Value> {
     signature(call).map(|s| serde_json::json!({"thoughtSignature": s}))
+}
+
+pub(crate) fn message_google_metadata(
+    metadata: Option<&Value>,
+    provider_metadata: Option<&Value>,
+    google: Option<&Value>,
+    thought_signature_camel: Option<&Value>,
+    thought_signature: Option<&Value>,
+) -> Option<Value> {
+    fn from_container(c: Option<&Value>) -> Option<&str> {
+        let c = c?;
+        [
+            &c["thoughtSignature"],
+            &c["google"]["thought_signature"],
+            &c["google"]["thoughtSignature"],
+            &c["thought_signature"],
+        ]
+        .into_iter()
+        .find_map(valid_thought_signature)
+    }
+    from_container(metadata)
+        .or_else(|| from_container(provider_metadata))
+        .or_else(|| thought_signature_camel.and_then(valid_thought_signature))
+        .or_else(|| thought_signature.and_then(valid_thought_signature))
+        .or_else(|| {
+            let g = google?;
+            [&g["thought_signature"], &g["thoughtSignature"]]
+                .into_iter()
+                .find_map(valid_thought_signature)
+        })
+        .map(|s| serde_json::json!({"thoughtSignature": s}))
 }
 
 pub(crate) fn google_extra_content(metadata: Option<&Value>) -> Option<Value> {

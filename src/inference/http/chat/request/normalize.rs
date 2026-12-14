@@ -403,6 +403,34 @@ pub(crate) fn validate_range<T: PartialOrd + std::fmt::Display>(
     Ok(())
 }
 
+pub(crate) fn parse_extra_content(role: Role, extra: &Value) -> Result<Vec<ContentBlock>, String> {
+    if role != Role::Assistant {
+        return Err("Thinking history requires an assistant message".into());
+    }
+    if extra.as_object().is_none_or(|fields| fields.len() != 1) {
+        return Err("Unsupported chat extra_content".into());
+    }
+    if extra.get("google").is_some() {
+        let block = google_tool_metadata(extra).ok_or("Invalid Google thought signature")?;
+        return Ok(vec![ContentBlock::ProviderReasoning {
+            provider: "google".into(),
+            block,
+        }]);
+    }
+    let blocks = extra["anthropic"]["thinking"]
+        .as_array()
+        .ok_or("Unsupported chat extra_content")?;
+    let mut out = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        anthropic_reasoning::validate_block(block, true).map_err(|error| error.to_string())?;
+        out.push(ContentBlock::ProviderReasoning {
+            provider: "anthropic".into(),
+            block: block.clone(),
+        });
+    }
+    Ok(out)
+}
+
 pub(crate) fn dedupe_stop_sequences(values: Vec<String>) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut unique = Vec::new();

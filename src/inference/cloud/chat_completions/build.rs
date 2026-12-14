@@ -192,22 +192,26 @@ pub(crate) fn build_request_with_reasoning(
             for (tool_use_id, content, cache_control) in tool_results {
                 messages.push(OpenAIMessage {
                     role: "tool".into(),
-                    name: (!xai).then(|| {
-                        name.or_else(|| {
-                            tool_name_by_id
-                                .get(tool_use_id.as_str())
-                                .map(String::as_str)
+                    name: (!xai)
+                        .then(|| {
+                            name.or_else(|| {
+                                tool_name_by_id
+                                    .get(tool_use_id.as_str())
+                                    .map(String::as_str)
+                            })
+                            .or_else(|| {
+                                (!is_proxy_credits_route).then(|| {
+                                    tool_use_id
+                                        .split_once(':')
+                                        .map(|(prefix, _)| prefix.trim())
+                                        .map(|s| s.strip_prefix("functions.").unwrap_or(s))
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or("unnamed_tool")
+                                })
+                            })
+                            .map(str::to_owned)
                         })
-                        .or_else(|| {
-                            tool_use_id
-                                .split_once(':')
-                                .map(|(prefix, _)| prefix.trim())
-                                .map(|s| s.strip_prefix("functions.").unwrap_or(s))
-                                .filter(|s| !s.is_empty())
-                        })
-                        .unwrap_or("unnamed_tool")
-                        .to_owned()
-                    }),
+                        .flatten(),
                     content: Some(OpenAIContent::Text(content.clone())),
                     tool_call_id: Some(tool_use_id.clone()),
                     cache_control: cache_control.clone().filter(|_| carry_cache_marks),
