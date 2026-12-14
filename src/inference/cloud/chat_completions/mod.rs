@@ -13,7 +13,7 @@ use types::*;
 
 use crate::inference::anthropic_reasoning::{self, ThinkingStreamState};
 use crate::inference::cloud::openai_compatible;
-use crate::inference::cloud::spawn_sse_parser;
+use crate::inference::cloud::spawn_sse_parser_until_eof;
 use crate::inference::cloud::{
     ProviderChunk, ProviderFinishReason, ProviderUsage, adapt_provider_stream,
 };
@@ -83,8 +83,9 @@ pub async fn stream_response(response: reqwest::Response, model: String) -> Infe
         anthropic: anthropic_reasoning::is_anthropic_model(&model),
         ..Default::default()
     };
-    let provider_rx = spawn_sse_parser(response, move |event_type, data| {
-        parse_sse_event_with_state(event_type, data, &mut parse_state)
+    let provider_rx = spawn_sse_parser_until_eof(response, move |frame| match frame {
+        Some((kind, data)) => parse_sse_event_with_state(kind, data, &mut parse_state),
+        None => stream::finish_stream(&mut parse_state),
     })
     .await;
     adapt_provider_stream(model, provider_rx)

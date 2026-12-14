@@ -1,7 +1,7 @@
 #![allow(unused_imports)]
 use super::*;
 
-/// Per-stream parser state; `pending_finish` defers `Done` until the trailing usage chunk or `[DONE]`.
+/// Trailing usage may follow the finish reason before the stream ends.
 #[derive(Default)]
 pub(crate) struct StreamParseState {
     pub(crate) started: bool,
@@ -46,6 +46,22 @@ pub(crate) fn extract_reasoning_text(delta: &Value) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
+pub(super) fn finish_stream(
+    state: &mut StreamParseState,
+) -> Vec<Result<ProviderChunk, InferenceError>> {
+    let mut events = Vec::new();
+    if let Err(error) = finish_reasoning_streams(state, &mut events) {
+        return vec![Err(error)];
+    }
+    if let Some(finish_reason) = state.pending_finish.take() {
+        events.push(Ok(ProviderChunk::Done {
+            usage: state.usage.clone(),
+            finish_reason,
+        }));
+    }
+    events
+}
+
 pub(crate) fn parse_sse_event_with_state(
     _event_type: &str,
     data: &str,
@@ -54,16 +70,7 @@ pub(crate) fn parse_sse_event_with_state(
     let mut events = Vec::new();
 
     if data == "[DONE]" {
-        if let Err(error) = finish_reasoning_streams(state, &mut events) {
-            return vec![Err(error)];
-        }
-        if let Some(finish_reason) = state.pending_finish.take() {
-            events.push(Ok(ProviderChunk::Done {
-                usage: state.usage.clone(),
-                finish_reason,
-            }));
-        }
-        return events;
+        return finish_stream(state);
     }
 
     let json: Value = match serde_json::from_str(data) {
@@ -102,17 +109,10 @@ pub(crate) fn parse_sse_event_with_state(
         None => return events,
     };
     let Some(choice) = choices.first() else {
-        if let Err(error) = finish_reasoning_streams(state, &mut events) {
-            return vec![Err(error)];
-        }
         if usage.is_some() {
-            events.push(Ok(ProviderChunk::Done {
-                usage: state.usage.clone(),
-                finish_reason: state
-                    .pending_finish
-                    .take()
-                    .unwrap_or(ProviderFinishReason::Stop),
-            }));
+            state
+                .pending_finish
+                .get_or_insert(ProviderFinishReason::Stop);
         }
         return events;
     };
@@ -253,16 +253,7 @@ pub(crate) fn parse_sse_event_with_state(
             _ => ProviderFinishReason::Stop,
         };
 
-        match usage {
-            Some(_) => events.push(Ok(ProviderChunk::Done {
-                usage: state.usage.clone(),
-                finish_reason,
-            })),
-            // `usage` is null/absent on the finish chunk: real usage follows
-            // in a trailing empty-`choices` chunk (or never - flushed at
-            // [DONE]). Hold the finish reason until then.
-            None => state.pending_finish = Some(finish_reason),
-        }
+        state.pending_finish = Some(finish_reason);
     }
 
     events

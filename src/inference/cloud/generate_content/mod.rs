@@ -13,7 +13,7 @@
 pub mod build;
 pub mod sse;
 
-use crate::inference::cloud::spawn_sse_parser;
+use crate::inference::cloud::spawn_sse_parser_until_eof;
 use crate::inference::cloud::{
     ProviderChunk, ProviderFinishReason, ProviderUsage, adapt_provider_stream,
 };
@@ -315,8 +315,9 @@ pub async fn stream_proxy_credits(
 
 async fn stream_response(response: reqwest::Response, model: String) -> InferenceStream {
     let mut state = sse::GeminiStreamState::default();
-    let provider_rx = spawn_sse_parser(response, move |kind, data| {
-        sse::parse_sse_event(kind, data, &mut state)
+    let provider_rx = spawn_sse_parser_until_eof(response, move |frame| match frame {
+        Some((kind, data)) => sse::parse_sse_event(kind, data, &mut state),
+        None => state.finish(),
     })
     .await;
     adapt_provider_stream(model, provider_rx)

@@ -6,6 +6,7 @@ use serde_json::Value;
 pub struct GeminiStreamState {
     pub usage: ProviderUsage,
     pub tool_use_prompt_tokens: u64,
+    pending_finish: Option<ProviderFinishReason>,
 }
 
 /// Parse Gemini SSE event into provider chunks.
@@ -140,16 +141,26 @@ pub(crate) fn parse_sse_event(
             _ => ProviderFinishReason::Stop,
         };
 
-        events.push(Ok(ProviderChunk::Done {
-            usage: state.usage.clone(),
-            finish_reason: reason,
-        }));
+        state.pending_finish = Some(reason);
     }
 
     events
 }
 
 impl GeminiStreamState {
+    pub(super) fn finish(&mut self) -> Vec<Result<ProviderChunk, InferenceError>> {
+        self.pending_finish
+            .take()
+            .map(|finish_reason| {
+                Ok(ProviderChunk::Done {
+                    usage: std::mem::take(&mut self.usage),
+                    finish_reason,
+                })
+            })
+            .into_iter()
+            .collect()
+    }
+
     fn total_components(&self) -> (u64, u64, u64, u64) {
         (
             self.usage.input_tokens,

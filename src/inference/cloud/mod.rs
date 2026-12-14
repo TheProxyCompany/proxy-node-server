@@ -43,6 +43,21 @@ where
     F: FnMut(&str, &str) -> Vec<Result<T, InferenceError>> + Send + 'static,
     T: Send + 'static,
 {
+    spawn_sse_parser_until_eof(response, move |frame| match frame {
+        Some((kind, data)) => parser(kind, data),
+        None => Vec::new(),
+    })
+    .await
+}
+
+async fn spawn_sse_parser_until_eof<F, T>(
+    response: Response,
+    mut parser: F,
+) -> mpsc::UnboundedReceiver<Result<T, InferenceError>>
+where
+    F: FnMut(Option<(&str, &str)>) -> Vec<Result<T, InferenceError>> + Send + 'static,
+    T: Send + 'static,
+{
     let (tx, rx) = mpsc::unbounded_channel();
 
     tokio::spawn(async move {
@@ -64,7 +79,7 @@ where
                 Ok(bytes) => bytes,
                 Err(e) => {
                     let _ = tx.send(Err(InferenceError::Network(e.to_string())));
-                    break;
+                    return;
                 }
             };
 
@@ -79,12 +94,17 @@ where
                     current_event_type = Some(event_data.trim().to_string());
                 } else if let Some(data) = line.strip_prefix("data:") {
                     let event_type = current_event_type.as_deref().unwrap_or("");
-                    for result in parser(event_type, data.trim_start()) {
+                    for result in parser(Some((event_type, data.trim_start()))) {
                         if tx.send(result).is_err() {
                             return;
                         }
                     }
                 }
+            }
+        }
+        for result in parser(None) {
+            if tx.send(result).is_err() {
+                return;
             }
         }
     });

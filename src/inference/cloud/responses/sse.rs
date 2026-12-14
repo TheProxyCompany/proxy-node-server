@@ -360,37 +360,7 @@ pub(super) fn parse_with_wire(
     events
 }
 
-pub fn capture_usage_extras(metadata: &InferenceStreamMetadataHandle, json: &Value) {
-    let payload = json.get("response").unwrap_or(json);
-    let usage = payload.get("usage");
-    let cost_usd = usage
-        .and_then(|value| value.get("cost"))
-        .and_then(parse_f64_value)
-        .or_else(|| {
-            usage.and_then(|value| {
-                value
-                    .get("cost_details")
-                    .and_then(|details| details.get("upstream_inference_cost"))
-                    .and_then(parse_f64_value)
-            })
-        });
-    let cache_creation_input_tokens = usage
-        .and_then(|value| value.get("input_tokens_details"))
-        .and_then(|details| {
-            details
-                .get("cache_creation_input_tokens")
-                .or_else(|| details.get("cache_creation_tokens"))
-        })
-        .and_then(parse_u32_or_f64_value)
-        .unwrap_or(0);
-
-    metadata.set_usage_extras(TurnUsageExtras {
-        cache_creation_input_tokens,
-        cost_usd,
-        model_context_window: None,
-        ..TurnUsageExtras::default()
-    });
-}
+pub use super::usage::capture_usage_extras;
 
 pub fn parse_response_snapshot(json: &Value) -> Result<ResponseSnapshot, InferenceError> {
     let mut payload = json.get("response").unwrap_or(json).clone();
