@@ -365,8 +365,18 @@ pub(crate) fn tool_call_to_block(tool_call: &Value) -> Result<Option<ContentBloc
             .to_string(),
         name: name.to_string(),
         input: parse_json_string(arguments.as_str()),
-        provider_metadata: google_tool_metadata(tool_call),
+        provider_metadata: tool_call_metadata(tool_call)?,
     }))
+}
+
+pub(crate) fn tool_call_metadata(call: &Value) -> Result<Option<Value>, String> {
+    if let Some(fields) = call["extra_content"].as_object()
+        && fields.contains_key("google")
+        && fields.len() != 1
+    {
+        return Err("Unsupported chat extra_content".into());
+    }
+    Ok(google_tool_metadata(call))
 }
 
 pub(crate) fn parse_json_string(raw: &str) -> Value {

@@ -262,9 +262,7 @@ pub(super) fn responses_input_to_messages(
                             name: provider_name,
                             input: parsed_input,
                             provider_metadata:
-                                crate::inference::cloud::chat_completions::google_tool_metadata(
-                                    item,
-                                ),
+                                crate::inference::http::chat::request::normalize::tool_call_metadata(item)?,
                         }],
                     },
                 );
