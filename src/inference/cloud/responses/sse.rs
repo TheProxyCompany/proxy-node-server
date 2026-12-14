@@ -6,6 +6,16 @@ pub fn parse_sse_event(
     sequence_number: &mut u64,
     metadata: &InferenceStreamMetadataHandle,
 ) -> Vec<Result<ResponseEvent, InferenceError>> {
+    parse_with_wire(event_type, data, sequence_number, metadata, |_| {})
+}
+
+pub(super) fn parse_with_wire(
+    event_type: &str,
+    data: &str,
+    sequence_number: &mut u64,
+    metadata: &InferenceStreamMetadataHandle,
+    prepare_wire: impl FnOnce(&mut Value),
+) -> Vec<Result<ResponseEvent, InferenceError>> {
     if data.is_empty() {
         return Vec::new();
     }
@@ -13,11 +23,12 @@ pub fn parse_sse_event(
         return vec![Ok(ResponseEvent::Done)];
     }
 
-    let json: Value = match serde_json::from_str(data) {
+    let mut json: Value = match serde_json::from_str(data) {
         Ok(v) => v,
         Err(e) => return vec![Err(InferenceError::StreamParse(e.to_string()))],
     };
 
+    prepare_wire(&mut json);
     let mut events = Vec::new();
     let type_from_body = json
         .get("type")

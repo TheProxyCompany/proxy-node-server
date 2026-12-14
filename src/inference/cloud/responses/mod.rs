@@ -95,15 +95,21 @@ async fn finish_responses_stream(
             if data.is_empty() {
                 return vec![];
             }
+            let mut wire = None;
             let mut events =
-                parse_sse_event(kind, data, &mut sequence_number, &parser_metadata).into_iter();
+                sse::parse_with_wire(kind, data, &mut sequence_number, &parser_metadata, |json| {
+                    if omit_unreported_cached_tokens(json) {
+                        wire = Some(json.to_string());
+                    }
+                })
+                .into_iter();
             let event = match events.next().transpose() {
                 Ok(e) => e,
                 Err(e) => return vec![Err(e)],
             };
             let mut frames = vec![Ok(ResponseFrame {
                 event,
-                wire: Some((kind.to_string(), data.to_string())),
+                wire: Some((kind.to_string(), wire.unwrap_or_else(|| data.to_owned()))),
             })];
             frames.extend(events.map(|event| event.map(Into::into)));
             frames
@@ -118,6 +124,31 @@ async fn finish_responses_stream(
     Ok(InferenceStream::from_channel_with_metadata(
         events_rx, metadata,
     ))
+}
+
+fn omit_unreported_cached_tokens(event: &mut Value) -> bool {
+    let Some(usage) = event
+        .get_mut("response")
+        .and_then(|response| response.get_mut("usage"))
+        .and_then(Value::as_object_mut)
+    else {
+        return false;
+    };
+    match usage.get_mut("input_tokens_details") {
+        Some(Value::Null) => {}
+        Some(Value::Object(details)) => {
+            let null_count = details.get("cached_tokens").is_some_and(Value::is_null);
+            if null_count {
+                details.remove("cached_tokens");
+            }
+            if !details.is_empty() {
+                return null_count;
+            }
+        }
+        _ => return false,
+    }
+    usage.remove("input_tokens_details");
+    true
 }
 
 /// Render messages into Responses API input items.

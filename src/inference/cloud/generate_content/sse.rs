@@ -2,10 +2,17 @@ use crate::inference::InferenceError;
 use crate::inference::cloud::{ProviderChunk, ProviderFinishReason, ProviderUsage};
 use serde_json::Value;
 
+#[derive(Default)]
+pub struct GeminiStreamState {
+    pub usage: ProviderUsage,
+    pub tool_use_prompt_tokens: u64,
+}
+
 /// Parse Gemini SSE event into provider chunks.
-pub fn parse_sse_event(
+pub(crate) fn parse_sse_event(
     _event_type: &str,
     data: &str,
+    state: &mut GeminiStreamState,
 ) -> Vec<Result<ProviderChunk, InferenceError>> {
     let mut events = Vec::new();
 
@@ -38,6 +45,10 @@ pub fn parse_sse_event(
         return events;
     }
 
+    if let Some(usage) = json.get("usageMetadata").filter(|value| value.is_object()) {
+        state.merge_usage_metadata(usage);
+    }
+
     let Some(candidates) = json["candidates"].as_array() else {
         return events;
     };
@@ -46,10 +57,10 @@ pub fn parse_sse_event(
     }
 
     let candidate = &candidates[0];
-    let content = &candidate["content"];
-    let Some(parts) = content["parts"].as_array() else {
-        return events;
-    };
+    let parts = candidate["content"]["parts"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
 
     for (idx, part) in parts.iter().enumerate() {
         if let Some(text) = part["text"].as_str()
@@ -130,10 +141,7 @@ pub fn parse_sse_event(
         };
 
         events.push(Ok(ProviderChunk::Done {
-            usage: json
-                .get("usageMetadata")
-                .map(parse_usage_metadata)
-                .unwrap_or_default(),
+            usage: state.usage.clone(),
             finish_reason: reason,
         }));
     }
@@ -141,14 +149,42 @@ pub fn parse_sse_event(
     events
 }
 
-pub fn parse_usage_metadata(usage: &Value) -> ProviderUsage {
-    ProviderUsage {
-        input_tokens: usage["promptTokenCount"].as_u64().unwrap_or(0),
-        output_tokens: usage["candidatesTokenCount"].as_u64().unwrap_or(0),
-        total_tokens: usage["totalTokenCount"].as_u64(),
-        cache_read_input_tokens: usage["cachedContentTokenCount"].as_u64().unwrap_or(0),
-        cache_creation_input_tokens: 0,
-        reasoning_tokens: usage["thoughtsTokenCount"].as_u64().unwrap_or(0),
-        cost_usd: None,
+impl GeminiStreamState {
+    fn total_components(&self) -> (u64, u64, u64, u64) {
+        (
+            self.usage.input_tokens,
+            self.usage.output_tokens,
+            self.usage.reasoning_tokens,
+            self.tool_use_prompt_tokens,
+        )
+    }
+
+    fn merge_usage_metadata(&mut self, usage: &Value) {
+        let previous = self.total_components();
+        let current = &mut self.usage;
+        current.input_tokens = usage["promptTokenCount"]
+            .as_u64()
+            .unwrap_or(current.input_tokens);
+        current.output_tokens = usage["candidatesTokenCount"]
+            .as_u64()
+            .unwrap_or(current.output_tokens);
+        current.reasoning_tokens = usage["thoughtsTokenCount"]
+            .as_u64()
+            .unwrap_or(current.reasoning_tokens);
+        current.cache_read_input_tokens = usage["cachedContentTokenCount"]
+            .as_u64()
+            .or(current.cache_read_input_tokens);
+        self.tool_use_prompt_tokens = usage["toolUsePromptTokenCount"]
+            .as_u64()
+            .unwrap_or(self.tool_use_prompt_tokens);
+
+        let changed = self.total_components() != previous;
+        self.usage.reconcile_total_tokens(
+            usage["totalTokenCount"].as_u64(),
+            changed,
+            self.usage
+                .reasoning_tokens
+                .saturating_add(self.tool_use_prompt_tokens),
+        );
     }
 }

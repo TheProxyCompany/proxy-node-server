@@ -177,7 +177,7 @@ pub(crate) fn normalized_usage(usage: &ProviderUsage) -> ProviderUsage {
     let mut usage = usage.clone();
     usage.input_tokens = usage
         .input_tokens
-        .saturating_add(usage.cache_read_input_tokens);
+        .saturating_add(usage.cache_read_input_tokens.unwrap_or(0));
     usage.total_tokens = Some(usage.input_tokens.saturating_add(usage.output_tokens));
     usage
 }
@@ -208,7 +208,7 @@ pub(crate) fn merge_usage(current: &mut ProviderUsage, usage: Option<&Value>) {
         .unwrap_or(current.cache_creation_input_tokens);
     current.cache_read_input_tokens = usage["cache_read_input_tokens"]
         .as_u64()
-        .unwrap_or(current.cache_read_input_tokens);
+        .or(current.cache_read_input_tokens);
 }
 
 // Anthropic API types

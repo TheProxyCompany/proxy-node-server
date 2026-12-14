@@ -181,10 +181,9 @@ impl ChatCompletionUsage {
         let next = Self::from_response(usage);
         self.input_tokens += next.input_tokens;
         self.output_tokens += next.output_tokens;
-        self.cached_tokens = self
-            .cached_tokens
-            .zip(next.cached_tokens)
-            .map(|(left, right)| left + right);
+        if let Some(cached) = next.cached_tokens {
+            *self.cached_tokens.get_or_insert(0) += cached;
+        }
         self.reasoning_tokens = self
             .reasoning_tokens
             .zip(next.reasoning_tokens)

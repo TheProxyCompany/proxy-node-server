@@ -146,10 +146,29 @@ pub struct ProviderUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub total_tokens: Option<u64>,
-    pub cache_read_input_tokens: u64,
+    pub cache_read_input_tokens: Option<u64>,
     pub cache_creation_input_tokens: u64,
     pub reasoning_tokens: u64,
     pub cost_usd: Option<f64>,
+}
+
+impl ProviderUsage {
+    pub(crate) fn reconcile_total_tokens(
+        &mut self,
+        explicit_total: Option<u64>,
+        components_changed: bool,
+        extra_total_tokens: u64,
+    ) {
+        if let Some(total) = explicit_total {
+            self.total_tokens = Some(total);
+        } else if components_changed || self.total_tokens.is_none() {
+            self.total_tokens = Some(
+                self.input_tokens
+                    .saturating_add(self.output_tokens)
+                    .saturating_add(extra_total_tokens),
+            );
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
