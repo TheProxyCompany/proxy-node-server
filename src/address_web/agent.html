@@ -294,19 +294,25 @@
     }).then(function () {
       if (epoch !== at) return;
       $("draft").value = "";
-      poll();
     }).catch(function (error) {
       if (at !== epoch) return;
       deliveryError = "Could not confirm delivery: " + error.message;
       chatStatus(statusNote);
     }).then(function () {
-      if (at === epoch) $("send").disabled = false;
+      if (at !== epoch) return;
+      $("send").disabled = false;
+      if (thread) poll();
     });
   }
 
   // Keep a position even for hidden items: an edit can make one visible.
   function renderItem(item, edited) {
     var row = rows.get(item.id);
+    if (row && (row.sequenceNumber !== item.sequence_number || row.sequenceId !== item.sequence_item_id)) {
+      row.remove();
+      rows.delete(item.id);
+      row = null;
+    }
     if (!row) {
       var list = $("messages"), previous = list.lastChild;
       if (edited && (!previous || advanced(item.sequence_number, item.sequence_item_id, previous.sequenceNumber, previous.sequenceId))) return;
@@ -372,7 +378,7 @@
       } else afterEdit = Number.isSafeInteger(page.edit_cursor) ? page.edit_cursor : 0;
       // Finish the edit drain before unseen rows can become rewind anchors.
       if (moreEdits) continue;
-      if (tail && (!list.lastChild || list.lastChild.sequenceId !== id)) continue;
+      if (tail && (!list.lastChild || list.lastChild.sequenceId !== id || list.lastChild.sequenceNumber !== after)) continue;
       if (page.latest_cursor < after) { rows.clear(); deferred.clear(); list.replaceChildren(); afterEdit = null; continue; }
       for (var late of deferred.values()) renderItem(late, true);
       deferred.clear();
