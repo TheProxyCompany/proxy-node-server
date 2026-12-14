@@ -55,16 +55,16 @@
   var thread = null;
   var polling = null;
   var epoch = 0, opening, inflight;
-  var after, afterId, afterEdit, continuation, rows, itemRows;
+  var afterEdit, rows, deliveryError, statusNote;
+  var offlineNote = "Your Proxy is offline. Open Proxy on that Mac; this page keeps trying.";
 
   function resetChat() {
     epoch++;
     clearTimeout(polling);
     opening = inflight = null;
-    after = afterEdit = 0;
-    afterId = continuation = null;
+    afterEdit = 0;
+    deliveryError = statusNote = "";
     rows = new Map();
-    itemRows = new Map();
     $("messages").replaceChildren();
     $("draft").value = "";
     $("send").disabled = false;
@@ -75,6 +75,10 @@
   function write(area, key, value) { try { area.setItem(key, value); } catch (e) {} }
   function remove(area, key) { try { area.removeItem(key); } catch (e) {} }
   function note(id, text) { $(id).textContent = text || ""; }
+  function chatStatus(text) {
+    statusNote = text;
+    note("chat-note", deliveryError || statusNote);
+  }
   function show(section) {
     $("signin").hidden = section !== "signin";
     $("chat").hidden = section !== "chat";
@@ -229,12 +233,12 @@
       var refused = response.status === 401 || response.status === 403;
       var offline = response.status === 502 || response.status === 503;
       if (readOnly && (refused || offline) && !retried) {
-        note("chat-note", "Reconnecting…");
+        chatStatus("Reconnecting…");
         return later(1500).then(function () {
           if (epoch !== at) throw new Error("signed out");
           return api(path, init, true);
         }).then(function (data) {
-          if (epoch === at) note("chat-note", "");
+          if (epoch === at) chatStatus("");
           return data;
         });
       }
@@ -245,7 +249,7 @@
       }
       if (offline) {
         if (!readOnly) throw new Error("The request may have gone through. Check the conversation before sending again.");
-        note("chat-note", "Your Proxy is offline. Open Proxy on that Mac; this page keeps trying.");
+        chatStatus(offlineNote);
         throw new Error("your Proxy is offline");
       }
       return response.json().then(function (body) {
@@ -261,7 +265,7 @@
     device = read(localStorage, keys.device);
     thread = read(sessionStorage, keys.thread);
     show("chat");
-    note("chat-note", "");
+    chatStatus("");
     $("draft").focus();
     if (thread) poll();
   }
@@ -288,6 +292,8 @@
   function send(text) {
     if ($("send").disabled) return;
     var at = epoch;
+    deliveryError = "";
+    chatStatus(statusNote);
     $("send").disabled = true;
     ensureThread().then(function (id) {
       if (epoch !== at) return;
@@ -301,7 +307,9 @@
       $("draft").value = "";
       poll();
     }).catch(function (error) {
-      if (at === epoch && error.message !== "signed out") note("chat-note", "Could not confirm delivery: " + error.message);
+      if (at !== epoch) return;
+      deliveryError = "Could not confirm delivery: " + error.message;
+      chatStatus(statusNote);
     }).then(function () {
       if (at === epoch) $("send").disabled = false;
     });
@@ -309,8 +317,7 @@
 
   // Keep a position even for hidden items: an edit can make one visible.
   function renderItem(item, edited) {
-    var key = item.sequence_item_id || item.id;
-    var row = (edited && itemRows.get(item.id)) || rows.get(key);
+    var row = rows.get(item.id);
     if (!row) {
       if (edited) return; // Its forward page will carry the current value.
       row = document.createTextNode("");
@@ -335,44 +342,43 @@
       row.replaceWith(placeholder);
       row = placeholder;
     }
-    rows.set(key, row);
-    itemRows.set(item.id, row);
+    row.sequenceNumber = item.sequence_number;
+    row.sequenceId = item.sequence_item_id;
+    rows.set(item.id, row);
   }
 
   async function refresh(at) {
-    // A capped pass can end far beyond a streaming row. Finish that scan
-    // before returning to the committed cursor to re-read the streaming row.
-    var held = continuation !== null;
-    var step = held ? continuation.after : after;
-    var stepId = held ? continuation.id : afterId;
     var path = "/threads/" + thread + "/messages?";
+    var list = $("messages");
     for (var pages = 0; pages < 100; pages++) {
-      var query = new URLSearchParams({ limit: 200, after: step });
-      if (stepId) query.set("after_id", stepId);
-      query.set("after_edit", afterEdit);
+      var tail = list.lastChild;
+      var after = tail ? tail.sequenceNumber : 0, id = tail && tail.sequenceId;
+      var query = new URLSearchParams({ limit: 200, after: after, after_edit: afterEdit });
+      if (id) query.set("after_id", id);
       var page = await api(path + query);
       if (at !== epoch) return;
-      continuation = null;
-      var batch = page.items;
-      for (var item of batch) {
-        renderItem(item, false);
-        if (item.status === "in_progress") held = true;
-        if (!held) {
-          after = item.sequence_number;
-          afterId = item.sequence_item_id || null;
-        }
+      var edits = page.edits;
+      for (var edit of edits.items) renderItem(edit, true);
+      for (var removed of edits.deleted || []) {
+        var row = rows.get(removed);
+        if (row) row.remove();
+        rows.delete(removed);
       }
-      if (page.edits) {
-        for (var edit of page.edits.items) renderItem(edit, true);
-        afterEdit = page.edits.cursor;
+      var moreEdits = edits.has_more && edits.cursor > afterEdit;
+      afterEdit = edits.cursor;
+      // The surviving DOM tail is the next cursor, including across failed reads.
+      if (tail && (!list.lastChild || list.lastChild.sequenceId !== id)) continue;
+      if (page.latest_cursor < after) {
+        rows.clear();
+        list.replaceChildren();
+        continue;
       }
-      if (batch.length) window.scrollTo(0, document.body.scrollHeight);
-      if (!page.has_more || !batch.length) return;
-      var next = page.next_cursor, id = page.next_cursor_id;
-      if (!Number.isSafeInteger(next) || !(next > step || (next === step && id && (!stepId || id > stepId)))) return;
-      step = next;
-      stepId = id;
-      if (held) continuation = { after: next, id: id };
+      if (moreEdits) continue;
+      for (var item of page.items) renderItem(item, false);
+      if (page.items.length) window.scrollTo(0, document.body.scrollHeight);
+      if (!page.has_more || !page.items.length) return;
+      var next = page.next_cursor, nextId = page.next_cursor_id;
+      if (!Number.isSafeInteger(next) || !(next > after || (next === after && nextId && (!id || nextId > id)))) return;
     }
   }
 
@@ -390,13 +396,15 @@
           state.dirty = false;
           await refresh(at);
           if (at !== epoch) return;
+          chatStatus("");
           if (state.dirty) continue;
           var queue = await api("/threads/" + thread + "/queue-idle");
           if (at !== epoch) return;
           delay = queue.idle ? 6000 : 1500;
-          note("chat-note", queue.idle ? "" : agent.name + " is thinking…");
+          chatStatus(queue.idle ? "" : agent.name + " is thinking…");
         } while (state.dirty);
       } catch (error) {
+        if (at === epoch && error instanceof TypeError) chatStatus(offlineNote);
         delay = state.dirty ? 0 : 6000;
       } finally {
         if (inflight === state) {
