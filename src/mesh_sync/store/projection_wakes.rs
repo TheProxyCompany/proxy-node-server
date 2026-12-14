@@ -128,10 +128,12 @@ pub(crate) fn enqueue_replay_ops(
                  op_id, envelope, origin, attempts, state, retry_at,
                  last_error, queued_at, updated_at
              )
-             SELECT op_id, envelope, origin, 0, 'pending', 0,
+             SELECT pending.op_id, COALESCE(pending.envelope, oplog.envelope),
+                    COALESCE(oplog.origin, pending.origin), COALESCE(pending.replay_floor, 0), 'pending', 0,
                     NULL, datetime('now'), datetime('now')
-             FROM oplog_db.oplog
-             WHERE op_id IN ({placeholders})
+             FROM oplog_db.external_row_pending_ops pending
+             LEFT JOIN oplog_db.oplog oplog ON oplog.op_id = pending.op_id
+             WHERE pending.op_id IN ({placeholders}) AND COALESCE(pending.envelope, oplog.envelope) IS NOT NULL
              ON CONFLICT(op_id) DO UPDATE SET
                  retry_at = 0,
                  updated_at = datetime('now')
@@ -161,6 +163,10 @@ pub(crate) fn enqueue_replay_ops(
                 "DELETE FROM oplog_db.external_row_pending_dependencies
                  WHERE op_id IN ({placeholders})
                    AND NOT EXISTS (
+                       SELECT 1 FROM oplog_db.external_row_pending_ops p
+                       WHERE p.op_id = oplog_db.external_row_pending_dependencies.op_id AND p.envelope IS NOT NULL
+                   )
+                   AND NOT EXISTS (
                        SELECT 1 FROM oplog_db.oplog
                        WHERE oplog_db.oplog.op_id = oplog_db.external_row_pending_dependencies.op_id
                    )
@@ -179,7 +185,7 @@ pub(crate) fn enqueue_replay_ops(
 
             let prune_ops = format!(
                 "DELETE FROM oplog_db.external_row_pending_ops
-                 WHERE op_id IN ({placeholders})
+                 WHERE op_id IN ({placeholders}) AND envelope IS NULL
                    AND NOT EXISTS (
                        SELECT 1 FROM oplog_db.oplog
                        WHERE oplog_db.oplog.op_id = oplog_db.external_row_pending_ops.op_id
@@ -218,6 +224,7 @@ pub fn has_pending_background_work(conn: &rusqlite::Connection) -> Result<bool, 
     conn.query_row(
         "SELECT
              EXISTS(SELECT 1 FROM oplog_db.proxydb_projection_queue LIMIT 1)
+             OR EXISTS(SELECT 1 FROM oplog_db.external_row_pending_ops WHERE replay_floor IS NOT NULL)
              OR EXISTS(SELECT 1 FROM external_row_pending_wakes LIMIT 1)
              OR EXISTS(
                  SELECT 1
@@ -248,7 +255,8 @@ pub fn has_pending_background_work(conn: &rusqlite::Connection) -> Result<bool, 
 pub fn has_pending_row_projection_work(conn: &rusqlite::Connection) -> Result<bool, SqliteError> {
     conn.query_row(
         "SELECT
-             EXISTS(
+             EXISTS(SELECT 1 FROM oplog_db.external_row_pending_ops WHERE replay_floor IS NOT NULL)
+             OR EXISTS(
                  SELECT 1
                  FROM external_row_replay_queue
                       INDEXED BY idx_external_row_replay_state
