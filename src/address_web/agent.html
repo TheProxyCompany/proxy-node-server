@@ -41,7 +41,7 @@
     device: "proxy.web.device",
     client: "proxy.web.client:" + location.pathname,
     pkce: "proxy.web.pkce",
-    thread: "proxy.web.thread:" + location.pathname
+    thread: "proxy.web.direct-thread:" + location.pathname
   };
   var bearer = null;
   // Route the bearer back to the Mac that minted it.
