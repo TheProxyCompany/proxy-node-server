@@ -136,6 +136,29 @@ pub(crate) fn image_source_to_openai_part(
     }
 }
 
+fn resolved_tool_name(
+    name: Option<&str>,
+    tool_use_id: &str,
+    tool_name_by_id: &HashMap<&str, String>,
+    is_proxy_credits_route: bool,
+) -> Option<String> {
+    if let Some(name) = name {
+        return Some(name.to_owned());
+    }
+    if let Some(name) = tool_name_by_id.get(tool_use_id) {
+        return Some(name.clone());
+    }
+    if is_proxy_credits_route {
+        return None;
+    }
+    let prefix = tool_use_id
+        .split_once(':')
+        .map_or("", |(name, _)| name.trim());
+    Some(non_empty_tool_name(
+        prefix.strip_prefix("functions.").unwrap_or(prefix),
+    ))
+}
+
 pub(crate) fn build_request_with_reasoning(
     request: &InferenceRequest,
     is_openrouter_route: bool,
@@ -192,26 +215,16 @@ pub(crate) fn build_request_with_reasoning(
             for (tool_use_id, content, cache_control) in tool_results {
                 messages.push(OpenAIMessage {
                     role: "tool".into(),
-                    name: (!xai)
-                        .then(|| {
-                            name.or_else(|| {
-                                tool_name_by_id
-                                    .get(tool_use_id.as_str())
-                                    .map(String::as_str)
-                            })
-                            .or_else(|| {
-                                (!is_proxy_credits_route).then(|| {
-                                    tool_use_id
-                                        .split_once(':')
-                                        .map(|(prefix, _)| prefix.trim())
-                                        .map(|s| s.strip_prefix("functions.").unwrap_or(s))
-                                        .filter(|s| !s.is_empty())
-                                        .unwrap_or("unnamed_tool")
-                                })
-                            })
-                            .map(str::to_owned)
-                        })
-                        .flatten(),
+                    name: if xai {
+                        None
+                    } else {
+                        resolved_tool_name(
+                            name,
+                            tool_use_id,
+                            &tool_name_by_id,
+                            is_proxy_credits_route,
+                        )
+                    },
                     content: Some(OpenAIContent::Text(content.clone())),
                     tool_call_id: Some(tool_use_id.clone()),
                     cache_control: cache_control.clone().filter(|_| carry_cache_marks),
