@@ -127,6 +127,9 @@ pub fn attach_oplog_db(conn: &Connection, path: &Path) -> rusqlite::Result<()> {
         &format!("ATTACH DATABASE ?1 AS {OPLOG_DB_SCHEMA}"),
         [target.as_ref()],
     )?;
+    if conn.is_readonly(OPLOG_DB_SCHEMA)? {
+        return Ok(());
+    }
     let is_fresh_empty = conn
         .query_row(&format!("PRAGMA {OPLOG_DB_SCHEMA}.page_count"), [], |row| {
             row.get::<_, i64>(0)
