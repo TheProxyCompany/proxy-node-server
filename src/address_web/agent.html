@@ -62,7 +62,7 @@
     epoch++;
     clearTimeout(polling);
     opening = inflight = null;
-    afterEdit = 0;
+    afterEdit = null;
     deliveryError = statusNote = "";
     rows = new Map();
     $("messages").replaceChildren();
@@ -347,38 +347,41 @@
     rows.set(item.id, row);
   }
 
+  function advanced(next, nextId, after, id) {
+    return Number.isSafeInteger(next) && (next > after || (next === after && !!nextId && (!id || nextId > id)));
+  }
+
   async function refresh(at) {
     var path = "/threads/" + thread + "/messages?";
     var list = $("messages");
     for (var pages = 0; pages < 100; pages++) {
       var tail = list.lastChild;
       var after = tail ? tail.sequenceNumber : 0, id = tail && tail.sequenceId;
-      var query = new URLSearchParams({ limit: 200, after: after, after_edit: afterEdit });
+      var query = new URLSearchParams({ limit: 200, after: after });
       if (id) query.set("after_id", id);
+      if (afterEdit !== null) query.set("after_edit", afterEdit);
       var page = await api(path + query);
       if (at !== epoch) return;
-      var edits = page.edits;
-      for (var edit of edits.items) renderItem(edit, true);
-      for (var removed of edits.deleted || []) {
-        var row = rows.get(removed);
-        if (row) row.remove();
-        rows.delete(removed);
-      }
-      var moreEdits = edits.has_more && edits.cursor > afterEdit;
-      afterEdit = edits.cursor;
+      var edits = page.edits, moreEdits = false;
+      if (edits) {
+        for (var edit of edits.items) renderItem(edit, true);
+        for (var removed of edits.deleted || []) {
+          var row = rows.get(removed);
+          if (row) row.remove();
+          rows.delete(removed);
+        }
+        moreEdits = edits.has_more && edits.cursor > afterEdit;
+        afterEdit = edits.cursor;
+      } else afterEdit = Number.isSafeInteger(page.edit_cursor) ? page.edit_cursor : 0;
       // The surviving DOM tail is the next cursor, including across failed reads.
       if (tail && (!list.lastChild || list.lastChild.sequenceId !== id)) continue;
-      if (page.latest_cursor < after) {
-        rows.clear();
-        list.replaceChildren();
-        continue;
-      }
+      if (page.latest_cursor < after) { rows.clear(); list.replaceChildren(); afterEdit = null; continue; }
       if (moreEdits) continue;
       for (var item of page.items) renderItem(item, false);
       if (page.items.length) window.scrollTo(0, document.body.scrollHeight);
       if (!page.has_more || !page.items.length) return;
-      var next = page.next_cursor, nextId = page.next_cursor_id;
-      if (!Number.isSafeInteger(next) || !(next > after || (next === after && nextId && (!id || nextId > id)))) return;
+      var moved = list.lastChild;
+      if (!advanced(page.next_cursor, page.next_cursor_id, after, id) || !moved || !advanced(moved.sequenceNumber, moved.sequenceId, after, id)) return;
     }
   }
 
