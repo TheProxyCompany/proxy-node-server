@@ -386,6 +386,11 @@ pub(super) fn append_assistant_history(
     messages: &mut Vec<Message>,
     message: Message,
 ) -> (usize, usize) {
+    let has_text = |msg: &Message| {
+        msg.content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::Text { .. }))
+    };
     if message.role == Role::Assistant
         && let Some((idx, previous)) =
             messages
@@ -394,6 +399,7 @@ pub(super) fn append_assistant_history(
                 .next_back()
                 .filter(|(_, previous)| {
                     previous.role == Role::Assistant
+                        && !(has_text(&message) && has_text(previous))
                         && previous
                             .name
                             .as_ref()
