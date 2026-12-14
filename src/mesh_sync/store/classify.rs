@@ -1,3 +1,4 @@
+pub(super) use crate::sqlite::oplog_db::retract_logged_op;
 pub use crate::sqlite::quarantine::RemoteOpClassification;
 use crate::sqlite::quarantine::{
     classify_remote_ops as classify_ops, encode_verified_remote_ops, record_verified_ops,
@@ -80,28 +81,39 @@ pub fn record_verified_remote_ops_conn(
 
 pub(super) fn queue_pending_op(
     conn: &rusqlite::Connection,
-    op_id: &OpId,
+    signed: &SignedOp,
     decoded: &ProxyDbOp,
-) -> Result<(), SqliteError> {
-    conn.prepare_cached(
-        "INSERT OR IGNORE INTO oplog_db.external_row_pending_ops (op_id, queued_at)
-         VALUES (?1, datetime('now'))",
-    )
-    .and_then(|mut stmt| stmt.execute(params![op_id.as_bytes().as_slice()]))
-    .map_err(|error| SqliteError::Other(format!("queue pending external op: {error}")))?;
-    mark_unapplied(conn, op_id)?;
-    record_pending_dependencies(conn, op_id, decoded)?;
-    Ok(())
-}
-
-pub(super) fn mark_unapplied(conn: &rusqlite::Connection, op_id: &OpId) -> Result<(), SqliteError> {
-    conn.prepare_cached("UPDATE oplog_db.oplog SET applied = 0 WHERE op_id = ?1")
-        .and_then(|mut stmt| stmt.execute(params![op_id.as_bytes().as_slice()]))
-        .map_err(|error| {
-            SqliteError::Other(format!("mark pending external op unapplied: {error}"))
-        })?;
-    oplog::demote_head(conn, op_id)?;
-    Ok(())
+    origin: i64,
+    replay_floor: Option<i64>,
+) -> Result<bool, SqliteError> {
+    let envelope = signed
+        .to_bytes()
+        .map_err(|error| SqliteError::Other(error.to_string()))?;
+    let id = signed.id.as_bytes().as_slice();
+    let inserted = conn.prepare_cached(
+        "INSERT INTO oplog_db.external_row_pending_ops (op_id, envelope, origin, replay_floor, queued_at)
+         VALUES (?1, ?2, ?3, ?4, datetime('now')) ON CONFLICT(op_id) DO NOTHING",
+    )?.execute(params![id, &envelope, origin, replay_floor])?;
+    if inserted == 0
+        && !conn.query_row(
+            "SELECT COALESCE(p.envelope, o.envelope) = ?2 FROM oplog_db.external_row_pending_ops p
+         LEFT JOIN oplog_db.oplog o ON o.op_id = p.op_id WHERE p.op_id = ?1",
+            params![id, &envelope],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Err(SqliteError::Other("pending row envelope mismatch".into()));
+    }
+    if inserted == 0
+        && let Some(floor) = replay_floor
+    {
+        conn.execute("UPDATE oplog_db.external_row_pending_ops SET replay_floor = ?2 WHERE op_id = ?1 AND envelope IS NOT NULL AND replay_floor IS NULL", params![id, floor])?;
+    }
+    record_pending_dependencies(conn, &signed.id, decoded)?;
+    if oplog::contains(conn, &signed.id)? {
+        retract_logged_op(conn, &signed.id)?;
+    }
+    Ok(inserted != 0)
 }
 
 pub(super) fn delete_pending_op(
