@@ -1,14 +1,14 @@
 //! Client for speaking to another person's `<name>.proxy.ing` address over OAuth 2.1 + PKCE
 //! and the `/client/v1/*` thread/agent routes using `grand-central`'s TLS-enabled `reqwest`.
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use serde_json::{json, Value};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 pub use crate::address_client::{
-    base_url_is_allowed, is_loopback, AskProgress, Asked, Avatar, ClientError, IssuedToken,
-    Redirect, RemoteItem, AVATAR_TINTABLE_HEADER, MAX_AVATAR_BYTES,
+    AVATAR_TINTABLE_HEADER, AskProgress, Asked, Avatar, ClientError, IssuedToken, MAX_AVATAR_BYTES,
+    Redirect, RemoteItem, base_url_is_allowed, is_loopback,
 };
 
 const READ_AT_MOST: usize = 64 * 1024;
@@ -334,27 +334,31 @@ pub async fn send_message(
     client_data(status, &body).map(|_| ())
 }
 
+pub struct PassiveMessage<'a> {
+    pub author_display_name: &'a str,
+    pub role: &'a str,
+    pub content: &'a str,
+    pub message_id: &'a str,
+    pub agent_id: Option<&'a str>,
+    pub author_kind: Option<&'a str>,
+}
+
 pub async fn send_passive_message(
     base_url: &str,
     token: &str,
     thread_id: &str,
-    author_display_name: &str,
-    role: &str,
-    content: &str,
-    message_id: &str,
-    agent_id: Option<&str>,
-    author_kind: Option<&str>,
+    message: PassiveMessage<'_>,
 ) -> Result<(), ClientError> {
     let mut payload = json!({
         "passive": true,
-        "passive_content": content,
-        "author_display_name": author_display_name,
-        "role": role,
+        "passive_content": message.content,
+        "author_display_name": message.author_display_name,
+        "role": message.role,
     });
     for (key, value) in [
-        ("party_message_id", Some(message_id)),
-        ("agent_id", agent_id),
-        ("author_kind", author_kind),
+        ("party_message_id", Some(message.message_id)),
+        ("agent_id", message.agent_id),
+        ("author_kind", message.author_kind),
     ] {
         if let Some(value) = value.map(str::trim).filter(|s| !s.is_empty()) {
             payload[key] = json!(value);
