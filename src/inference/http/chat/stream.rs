@@ -1,5 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
+use futures::{StreamExt, stream::select_all};
 
 pub(crate) async fn stream_chat_responses(
     state: Arc<InferenceHttpState>,
@@ -59,29 +60,14 @@ pub(crate) async fn stream_chat_responses(
             }
         };
 
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        for (index, mut inference_stream, mut disconnect_guard) in indexed_streams {
-            let tx = tx.clone();
-            tokio::spawn(async move {
-                loop {
-                    let result = tokio::select! {
-                        biased;
-                        _ = tx.closed() => return,
-                        event = inference_stream.next() => match event {
-                            Some(event) => event,
-                            None => {
-                                disconnect_guard.disarm();
-                                return;
-                            },
-                        },
-                    };
-                    if tx.send((index, result)).is_err() {
-                        return;
-                    }
+        let mut events = select_all(indexed_streams.into_iter().map(|(index, mut source, mut disconnect_guard)| {
+            stream! {
+                while let Some(result) = source.next().await {
+                    yield (index, result);
                 }
-            });
-        }
-        drop(tx);
+                disconnect_guard.disarm();
+            }.boxed()
+        }));
 
         let mut role_sent = HashSet::new();
         let mut thinking_items = HashSet::new();
@@ -91,7 +77,7 @@ pub(crate) async fn stream_chat_responses(
         let mut terminal_usage = std::collections::BTreeMap::<usize, Option<crate::inference::responses_wire::ResponseUsage>>::new();
         let mut pending_failures = std::collections::BTreeSet::new();
         let mut reported_errors = HashSet::new();
-        while let Some((index, result)) = rx.recv().await {
+        while let Some((index, result)) = events.next().await {
             let event = match result {
                 Ok(event) => event,
                 Err(error) => {

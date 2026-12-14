@@ -17,6 +17,7 @@ pub mod responses_wire;
 pub mod routing_types;
 pub mod seat_usage;
 pub mod stream;
+pub mod stream_observer;
 pub mod types;
 pub mod vision;
 
@@ -28,6 +29,7 @@ pub use responses_wire::{
 };
 pub use routing_types::{FailoverPolicy, RouteAttempt, RouteKind, is_local_provider};
 pub use stream::{CancelFn, InferenceStream};
+pub use stream_observer::StreamCompletionOutcome;
 pub use types::*;
 pub use vision::{VisionDescription, VisionPoint, VisionPoints};
 

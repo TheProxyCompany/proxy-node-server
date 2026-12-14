@@ -211,6 +211,8 @@ pub struct ResponseCompletedEvent {
 pub struct ResponseFailedEvent {
     pub sequence_number: u64,
     pub response: ResponseSnapshot,
+    #[serde(skip)]
+    pub error: Option<StreamErrorDetail>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -57,39 +57,28 @@ pub fn parse_sse_event(
             Err(err) => return vec![Err(err)],
         },
         "response.failed" => {
+            let error = crate::inference::stream_observer::extract_error_object_detail(&json).map(
+                |(error_type, message)| StreamErrorDetail {
+                    error_type,
+                    message,
+                },
+            );
             match parse_response_snapshot(&json) {
                 Ok(response) => {
                     capture_usage_extras(metadata, &json);
                     events.push(Ok(ResponseEvent::ResponseFailed(ResponseFailedEvent {
                         sequence_number: next_sequence(sequence_number),
                         response,
+                        error: error.clone(),
                     })));
                 }
                 Err(err) => return vec![Err(err)],
             }
-            if let Some(error) = json.pointer("/response/error") {
-                let error_type = error
-                    .get("code")
-                    .and_then(crate::inference::error::specific_error_code)
-                    .or_else(|| {
-                        error
-                            .get("type")
-                            .and_then(crate::inference::error::specific_error_code)
-                    });
-                let message = error
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                if error_type.is_some() || message.is_some() {
-                    events.push(Ok(ResponseEvent::Error(StreamErrorEvent {
-                        sequence_number: next_sequence(sequence_number),
-                        error: StreamErrorDetail {
-                            error_type: error_type.unwrap_or_else(|| "response_failed".to_string()),
-                            message: message.unwrap_or("Upstream response failed").to_string(),
-                        },
-                    })));
-                }
+            if let Some(error) = error {
+                events.push(Ok(ResponseEvent::Error(StreamErrorEvent {
+                    sequence_number: next_sequence(sequence_number),
+                    error,
+                })));
             }
         }
         "response.incomplete" => match parse_response_snapshot(&json) {

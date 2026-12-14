@@ -83,16 +83,18 @@ impl ResponseEventAdapter {
         let mut events = self.finalize_all_items();
         self.status = OutputStatus::Failed;
         self.completed_at = Some(Utc::now().timestamp());
+        let error = StreamErrorDetail {
+            message,
+            error_type: error_type.to_string(),
+        };
         events.push(ResponseEvent::ResponseFailed(ResponseFailedEvent {
             sequence_number: self.next_sequence_number(),
             response: self.snapshot(),
+            error: Some(error.clone()),
         }));
         events.push(ResponseEvent::Error(StreamErrorEvent {
             sequence_number: self.next_sequence_number(),
-            error: StreamErrorDetail {
-                message,
-                error_type: error_type.to_string(),
-            },
+            error,
         }));
         events.push(ResponseEvent::Done);
         self.terminal_emitted = true;

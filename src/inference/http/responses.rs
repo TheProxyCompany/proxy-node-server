@@ -428,6 +428,11 @@ pub(super) async fn handle_response_request(
             record_terminal_accounting(seat_token.as_deref(), &outcome);
 
             if let Some(mut payload) = native {
+                if payload["error"].is_null()
+                    && let Some(error) = &response.error
+                {
+                    payload["error"] = json!(error);
+                }
                 let choice = build_responses_choice(&response, &payload["output"]);
                 payload["choices"] = json!([choice]);
                 return Json(payload).into_response();
