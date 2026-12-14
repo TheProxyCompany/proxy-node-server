@@ -193,18 +193,15 @@ pub(super) async fn handle_model_action(
         .to_string();
 
     if !is_stream {
-        return match state.backend.complete(inference_request).await {
-            Ok(response) => {
-                if let (Some(token), Some(usage)) = (seat_token.as_deref(), response.usage.as_ref())
-                {
-                    crate::inference::http::chat::record_seat_usage(token, usage);
-                }
-                Json(build_generate_content_response(
-                    &response_model_name,
-                    &response,
-                ))
-                .into_response()
-            }
+        return match state
+            .complete_for_seat(inference_request, seat_token.as_deref())
+            .await
+        {
+            Ok(response) => Json(build_generate_content_response(
+                &response_model_name,
+                &response,
+            ))
+            .into_response(),
             Err(error) => {
                 if let Some(token) = seat_token.as_deref() {
                     crate::inference::seat_usage::record_error(token, &error.to_string());

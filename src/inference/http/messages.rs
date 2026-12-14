@@ -153,17 +153,15 @@ pub(crate) async fn handle_message_request(
         };
         return super::json::boxed_sse(output).into_response();
     }
-    match state.backend.complete(request).await {
-        Ok(response) => {
-            if let (Some(token), Some(usage)) = (seat_token.as_deref(), response.usage.as_ref()) {
-                super::chat::record_seat_usage(token, usage);
-            }
-            Json(message_response(
-                name,
-                &serde_json::to_value(response).unwrap_or(Value::Null),
-            ))
-            .into_response()
-        }
+    match state
+        .complete_for_seat(request, seat_token.as_deref())
+        .await
+    {
+        Ok(response) => Json(message_response(
+            name,
+            &serde_json::to_value(response).unwrap_or(Value::Null),
+        ))
+        .into_response(),
         Err(error) => {
             if let Some(token) = seat_token.as_deref() {
                 crate::inference::seat_usage::record_error(token, &error.to_string());
@@ -422,5 +420,20 @@ fn message_response(model: &str, response: &Value) -> Value {
     let tools = content.iter().any(|c| c["type"] == "tool_use");
     json!({"id":response["id"], "type":"message", "role":"assistant", "model":model, "content":content,
         "stop_reason":if tools {"tool_use"} else if response["status"] == "incomplete" {"max_tokens"} else {"end_turn"}, "stop_sequence":null,
-        "usage":{"input_tokens":response["usage"]["input_tokens"].as_u64().unwrap_or(0), "output_tokens":response["usage"]["output_tokens"].as_u64().unwrap_or(0)}})
+        "usage":message_usage(&response["usage"])})
+}
+
+fn message_usage(usage: &Value) -> Value {
+    let cached = usage
+        .pointer("/input_tokens_details/cached_tokens")
+        .and_then(Value::as_u64);
+    let input = usage["input_tokens"].as_u64().unwrap_or(0);
+    let mut value = json!({
+        "input_tokens": input.saturating_sub(cached.unwrap_or(0)),
+        "output_tokens": usage["output_tokens"].as_u64().unwrap_or(0),
+    });
+    if let Some(cached) = cached {
+        value["cache_read_input_tokens"] = json!(cached);
+    }
+    value
 }

@@ -29,6 +29,26 @@ pub struct InferenceHttpState {
 }
 
 impl InferenceHttpState {
+    async fn complete_for_seat(
+        &self,
+        request: super::InferenceRequest,
+        seat_token: Option<&str>,
+    ) -> Result<super::ResponseObject, BackendError> {
+        let response = self.backend.complete(request).await?;
+        if let (Some(token), Some(usage)) = (seat_token, response.usage.as_ref()) {
+            chat::record_seat_usage(token, usage);
+        }
+        if response.status == super::OutputStatus::Failed {
+            return Err(match response.error {
+                Some(error) => {
+                    super::InferenceError::from_stream_error(&error.code, error.message).into()
+                }
+                None => BackendError::BackendUnavailable("Upstream inference failed".into()),
+            });
+        }
+        Ok(response)
+    }
+
     pub fn new(backend: Arc<dyn InferenceHttpBackend>) -> Self {
         Self { backend }
     }

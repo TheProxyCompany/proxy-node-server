@@ -1,7 +1,7 @@
 #![allow(unused_imports)]
 use super::*;
 
-/// Per-stream parser state; `pending_finish` defers `Done` until the trailing usage chunk or `[DONE]`.
+/// Trailing usage may follow the finish reason before the stream ends.
 #[derive(Default)]
 pub(crate) struct StreamParseState {
     pub(crate) started: bool,
@@ -10,6 +10,7 @@ pub(crate) struct StreamParseState {
     pub(crate) thinking: ThinkingStreamState,
     pub(crate) openrouter_reasoning: ReasoningDetailsStreamState,
     pub(crate) tool_ids_by_index: HashMap<u64, String>,
+    pub(crate) usage: ProviderUsage,
     pub(crate) pending_finish: Option<ProviderFinishReason>,
 }
 
@@ -45,6 +46,22 @@ pub(crate) fn extract_reasoning_text(delta: &Value) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
+pub(super) fn finish_stream(
+    state: &mut StreamParseState,
+) -> Vec<Result<ProviderChunk, InferenceError>> {
+    let mut events = Vec::new();
+    if let Err(error) = finish_reasoning_streams(state, &mut events) {
+        return vec![Err(error)];
+    }
+    if let Some(finish_reason) = state.pending_finish.take() {
+        events.push(Ok(ProviderChunk::Done {
+            usage: state.usage.clone(),
+            finish_reason,
+        }));
+    }
+    events
+}
+
 pub(crate) fn parse_sse_event_with_state(
     _event_type: &str,
     data: &str,
@@ -53,16 +70,7 @@ pub(crate) fn parse_sse_event_with_state(
     let mut events = Vec::new();
 
     if data == "[DONE]" {
-        if let Err(error) = finish_reasoning_streams(state, &mut events) {
-            return vec![Err(error)];
-        }
-        if let Some(finish_reason) = state.pending_finish.take() {
-            events.push(Ok(ProviderChunk::Done {
-                usage: ProviderUsage::default(),
-                finish_reason,
-            }));
-        }
-        return events;
+        return finish_stream(state);
     }
 
     let json: Value = match serde_json::from_str(data) {
@@ -91,30 +99,28 @@ pub(crate) fn parse_sse_event_with_state(
         return events;
     }
 
-    let Some(choices) = json["choices"].as_array() else {
+    let usage = json.get("usage").filter(|value| value.is_object());
+    if let Some(usage) = usage {
+        merge_usage(&mut state.usage, usage);
+    }
+    let choices = match json["choices"].as_array() {
+        Some(choices) => choices.as_slice(),
+        None if state.pending_finish.is_some() && usage.is_some() => &[],
+        None => return events,
+    };
+    let Some(choice) = choices.first() else {
+        if usage.is_some() {
+            state
+                .pending_finish
+                .get_or_insert(ProviderFinishReason::Stop);
+        }
         return events;
     };
-    if choices.is_empty() {
-        if let Err(error) = finish_reasoning_streams(state, &mut events) {
-            return vec![Err(error)];
-        }
-        if let Some(usage) = json.get("usage").filter(|value| value.is_object()) {
-            events.push(Ok(ProviderChunk::Done {
-                usage: parse_usage(usage),
-                finish_reason: state
-                    .pending_finish
-                    .take()
-                    .unwrap_or(ProviderFinishReason::Stop),
-            }));
-        }
-        return events;
-    }
 
     if !state.started {
         state.started = true;
         events.push(Ok(ProviderChunk::Started));
     }
-    let choice = &choices[0];
     let delta = choice
         .get("delta")
         .or_else(|| choice.get("message"))
@@ -247,41 +253,36 @@ pub(crate) fn parse_sse_event_with_state(
             _ => ProviderFinishReason::Stop,
         };
 
-        match json.get("usage").filter(|value| value.is_object()) {
-            Some(usage) => events.push(Ok(ProviderChunk::Done {
-                usage: parse_usage(usage),
-                finish_reason,
-            })),
-            // `usage` is null/absent on the finish chunk: real usage follows
-            // in a trailing empty-`choices` chunk (or never - flushed at
-            // [DONE]). Hold the finish reason until then.
-            None => state.pending_finish = Some(finish_reason),
-        }
+        state.pending_finish = Some(finish_reason);
     }
 
     events
 }
 
-pub(crate) fn parse_usage(usage: &Value) -> ProviderUsage {
-    ProviderUsage {
-        input_tokens: usage["prompt_tokens"].as_u64().unwrap_or(0),
-        output_tokens: usage["completion_tokens"].as_u64().unwrap_or(0),
-        total_tokens: usage["total_tokens"].as_u64(),
-        cache_read_input_tokens: usage["prompt_tokens_details"]["cached_tokens"]
-            .as_u64()
-            .unwrap_or(0),
-        cache_creation_input_tokens: usage["prompt_tokens_details"]
-            .get("cache_creation_input_tokens")
-            .and_then(parse_f64_or_u64_value)
-            .unwrap_or(0),
-        reasoning_tokens: usage["completion_tokens_details"]["reasoning_tokens"]
-            .as_u64()
-            .unwrap_or(0),
-        cost_usd: usage
-            .get("cost")
-            .and_then(parse_f64_value)
-            .or_else(|| usage["cost_details"]["upstream_inference_cost"].as_f64()),
-    }
+fn merge_usage(current: &mut ProviderUsage, usage: &Value) {
+    let prompt_details = &usage["prompt_tokens_details"];
+    let prev_input = current.input_tokens;
+    let prev_output = current.output_tokens;
+    current.input_tokens = usage["prompt_tokens"]
+        .as_u64()
+        .unwrap_or(current.input_tokens);
+    current.output_tokens = usage["completion_tokens"]
+        .as_u64()
+        .unwrap_or(current.output_tokens);
+    let counts_changed = current.input_tokens != prev_input || current.output_tokens != prev_output;
+    current.reconcile_total_tokens(usage["total_tokens"].as_u64(), counts_changed, 0);
+    current.cache_read_input_tokens = prompt_details["cached_tokens"]
+        .as_u64()
+        .or(current.cache_read_input_tokens);
+    current.cache_creation_input_tokens =
+        parse_f64_or_u64_value(&prompt_details["cache_creation_input_tokens"])
+            .unwrap_or(current.cache_creation_input_tokens);
+    current.reasoning_tokens = usage["completion_tokens_details"]["reasoning_tokens"]
+        .as_u64()
+        .unwrap_or(current.reasoning_tokens);
+    current.cost_usd = parse_f64_value(&usage["cost"])
+        .or_else(|| usage["cost_details"]["upstream_inference_cost"].as_f64())
+        .or(current.cost_usd);
 }
 
 pub(crate) fn parse_f64_value(value: &Value) -> Option<f64> {

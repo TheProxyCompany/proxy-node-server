@@ -13,7 +13,7 @@
 pub mod build;
 pub mod sse;
 
-use crate::inference::cloud::spawn_sse_parser;
+use crate::inference::cloud::spawn_sse_parser_until_eof;
 use crate::inference::cloud::{
     ProviderChunk, ProviderFinishReason, ProviderUsage, adapt_provider_stream,
 };
@@ -259,9 +259,7 @@ pub async fn stream(
         }
     };
 
-    let model = request.model.name.clone();
-    let provider_rx = spawn_sse_parser(response, parse_sse_event).await;
-    Ok(adapt_provider_stream(model, provider_rx))
+    Ok(stream_response(response, request.model.name).await)
 }
 
 pub async fn stream_proxy_credits(
@@ -312,9 +310,17 @@ pub async fn stream_proxy_credits(
         }
     };
 
-    let model = request.model.name.clone();
-    let provider_rx = spawn_sse_parser(response, parse_sse_event).await;
-    Ok(adapt_provider_stream(model, provider_rx))
+    Ok(stream_response(response, request.model.name).await)
+}
+
+async fn stream_response(response: reqwest::Response, model: String) -> InferenceStream {
+    let mut state = sse::GeminiStreamState::default();
+    let provider_rx = spawn_sse_parser_until_eof(response, move |frame| match frame {
+        Some((kind, data)) => sse::parse_sse_event(kind, data, &mut state),
+        None => state.finish(),
+    })
+    .await;
+    adapt_provider_stream(model, provider_rx)
 }
 
 pub const TRAILING_MODEL_CONTINUATION_TEXT: &str = "Continue.";

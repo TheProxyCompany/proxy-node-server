@@ -130,7 +130,7 @@ impl MessagesStream {
                 }
             }
             "response.completed" | "response.incomplete" => {
-                out.push(json!({"type":"message_delta","delta":{"stop_reason":if self.has_tools {"tool_use"} else if event["type"]=="response.incomplete" {"max_tokens"} else {"end_turn"},"stop_sequence":null},"usage":{"input_tokens":event["response"]["usage"]["input_tokens"].as_u64().unwrap_or(0),"output_tokens":event["response"]["usage"]["output_tokens"].as_u64().unwrap_or(0)}}));
+                out.push(json!({"type":"message_delta","delta":{"stop_reason":if self.has_tools {"tool_use"} else if event["type"]=="response.incomplete" {"max_tokens"} else {"end_turn"},"stop_sequence":null},"usage":super::message_usage(&event["response"]["usage"])}));
                 out.push(json!({"type":"message_stop"}));
             }
             "response.failed" => {

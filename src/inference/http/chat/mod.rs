@@ -155,6 +155,7 @@ pub(crate) struct ChatCompletionChunkChoice {
 
 #[derive(Debug, Clone)]
 pub(crate) struct ChatCompletionUsage {
+    pub(crate) total_tokens: u64,
     pub(crate) input_tokens: u64,
     pub(crate) output_tokens: u64,
     pub(crate) cached_tokens: Option<u64>,
@@ -164,6 +165,7 @@ pub(crate) struct ChatCompletionUsage {
 impl ChatCompletionUsage {
     pub(crate) fn from_response(usage: &crate::inference::responses_wire::ResponseUsage) -> Self {
         Self {
+            total_tokens: u64::from(usage.total_tokens),
             input_tokens: u64::from(usage.input_tokens),
             output_tokens: u64::from(usage.output_tokens),
             cached_tokens: usage
@@ -179,12 +181,12 @@ impl ChatCompletionUsage {
 
     pub(crate) fn add(&mut self, usage: &crate::inference::responses_wire::ResponseUsage) {
         let next = Self::from_response(usage);
+        self.total_tokens += next.total_tokens;
         self.input_tokens += next.input_tokens;
         self.output_tokens += next.output_tokens;
-        self.cached_tokens = self
-            .cached_tokens
-            .zip(next.cached_tokens)
-            .map(|(left, right)| left + right);
+        if let Some(cached) = next.cached_tokens {
+            *self.cached_tokens.get_or_insert(0) += cached;
+        }
         self.reasoning_tokens = self
             .reasoning_tokens
             .zip(next.reasoning_tokens)
@@ -199,7 +201,7 @@ impl Serialize for ChatCompletionUsage {
             "output_tokens": self.output_tokens,
             "prompt_tokens": self.input_tokens,
             "completion_tokens": self.output_tokens,
-            "total_tokens": self.input_tokens + self.output_tokens,
+            "total_tokens": self.total_tokens,
         });
         if let Some(cached) = self.cached_tokens {
             value["prompt_tokens_details"] = json!({"cached_tokens":cached});

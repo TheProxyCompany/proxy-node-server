@@ -28,9 +28,9 @@ impl ResponseEventAdapter {
             input_tokens: to_u32_saturating(input_tokens),
             output_tokens: to_u32_saturating(output_tokens),
             total_tokens: to_u32_saturating(total_tokens),
-            input_tokens_details: (usage.cache_read_input_tokens > 0).then(|| {
+            input_tokens_details: usage.cache_read_input_tokens.map(|cached| {
                 crate::inference::responses_wire::InputTokensDetails {
-                    cached_tokens: to_u32_saturating(usage.cache_read_input_tokens),
+                    cached_tokens: to_u32_saturating(cached),
                 }
             }),
             output_tokens_details: (usage.reasoning_tokens > 0).then(|| {
