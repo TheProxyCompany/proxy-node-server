@@ -95,9 +95,9 @@ impl<H: RowSyncHost> NodeRowStore<H> {
         op: &SignedOp,
         deadline: Option<std::time::Instant>,
     ) -> Result<bool, SqliteError> {
-        let transaction_deadline =
-            deadline.unwrap_or_else(|| std::time::Instant::now() + self.transaction_budget);
-        remaining_maintenance_time(transaction_deadline)?;
+        if let Some(deadline) = deadline {
+            remaining_maintenance_time(deadline)?;
+        }
         if remote_op_is_complete(self.db.sqlite_conn(), &op.id)? {
             return Ok(false);
         }
@@ -108,7 +108,7 @@ impl<H: RowSyncHost> NodeRowStore<H> {
             op,
             &signed_decoded,
             order_key,
-            transaction_deadline,
+            self.transaction_budget,
         )? {
             super::close_gate::RemoteCloseDecision::Proceed(prepared) => prepared,
             super::close_gate::RemoteCloseDecision::StagedPending(inserted) => return Ok(inserted),
@@ -127,7 +127,10 @@ impl<H: RowSyncHost> NodeRowStore<H> {
             }
             Ok(result)
         };
-        let transaction_timeout = remaining_maintenance_time(transaction_deadline)?;
+        let transaction_timeout = match deadline {
+            Some(deadline) if prepared_close.is_none() => remaining_maintenance_time(deadline)?,
+            _ => self.transaction_budget,
+        };
         let (inserted, applied, materialized) = self.db.with_immediate_transaction_timeout(
             "mesh_apply_remote",
             transaction_timeout,
