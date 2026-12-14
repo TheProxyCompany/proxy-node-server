@@ -35,8 +35,6 @@
 <script>
 (function () {
   var agent = { id: document.body.dataset.agentId, name: document.body.dataset.agentName };
-  // This page is the client's redirect: the address sends the person back
-  // here with the code once they have let it in.
   var page = location.origin + location.pathname;
   var keys = {
     bearer: "proxy.web.bearer",
@@ -319,9 +317,13 @@
   function renderItem(item, edited) {
     var row = rows.get(item.id);
     if (!row) {
-      if (edited) return; // Its forward page will carry the current value.
+      var list = $("messages"), previous = list.lastChild;
+      if (edited && (!previous || advanced(item.sequence_number, item.sequence_item_id, previous.sequenceNumber, previous.sequenceId))) return;
+      while (previous && advanced(previous.sequenceNumber, previous.sequenceId, item.sequence_number, item.sequence_item_id)) {
+        previous = previous.previousSibling;
+      }
       row = document.createTextNode("");
-      $("messages").appendChild(row);
+      list.insertBefore(row, previous ? previous.nextSibling : list.firstChild);
     }
     var said = (item.item_type === "message" || item.item_type === undefined) &&
       (item.role === "user" || item.role === "assistant") &&
