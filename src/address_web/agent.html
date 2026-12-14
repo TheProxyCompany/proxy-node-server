@@ -44,16 +44,12 @@
     thread: "proxy.web.thread:" + location.pathname
   };
   var bearer = null;
-  // The Mac that minted the bearer, the only one that admits it. The router
-  // names it on the token answer, and every client API call is pinned to it
-  // with x-proxy-target-device, so on an address with more than one Mac a
-  // call never reaches another Mac and its 401. Absent when the page is
-  // reached without the router.
+  // Route the bearer back to the Mac that minted it.
   var device = null;
   var thread = null;
   var polling = null;
   var epoch = 0, opening, inflight;
-  var afterEdit, rows, deliveryError, statusNote;
+  var afterEdit, rows, deferred, deliveryError, statusNote;
   var offlineNote = "Your Proxy is offline. Open Proxy on that Mac; this page keeps trying.";
 
   function resetChat() {
@@ -63,6 +59,7 @@
     afterEdit = null;
     deliveryError = statusNote = "";
     rows = new Map();
+    deferred = new Map();
     $("messages").replaceChildren();
     $("draft").value = "";
     $("send").disabled = false;
@@ -87,8 +84,6 @@
       return body;
     });
   }
-
-  // --- Sign in with your Proxy: the address's own OAuth flow, in this browser ---
 
   function base64url(bytes) {
     var text = "";
@@ -210,8 +205,6 @@
     }
   }
 
-  // --- The chat: the client API at this address, with the bearer ---
-
   function pinned(headers) {
     if (device) headers["x-proxy-target-device"] = device;
     return headers;
@@ -268,8 +261,6 @@
     if (thread) poll();
   }
 
-  // Each visit is a direct thread with the agent, opened on the first
-  // message, that the app shows.
   function ensureThread() {
     if (thread) return Promise.resolve(thread);
     if (opening) return opening;
@@ -366,19 +357,25 @@
       if (at !== epoch) return;
       var edits = page.edits, moreEdits = false;
       if (edits) {
-        for (var edit of edits.items) renderItem(edit, true);
         for (var removed of edits.deleted || []) {
           var row = rows.get(removed);
           if (row) row.remove();
           rows.delete(removed);
+          deferred.delete(removed);
+        }
+        for (var edit of edits.items) {
+          if (rows.has(edit.id)) renderItem(edit, true);
+          else deferred.set(edit.id, edit);
         }
         moreEdits = edits.has_more && edits.cursor > afterEdit;
         afterEdit = edits.cursor;
       } else afterEdit = Number.isSafeInteger(page.edit_cursor) ? page.edit_cursor : 0;
-      // The surviving DOM tail is the next cursor, including across failed reads.
-      if (tail && (!list.lastChild || list.lastChild.sequenceId !== id)) continue;
-      if (page.latest_cursor < after) { rows.clear(); list.replaceChildren(); afterEdit = null; continue; }
+      // Finish the edit drain before unseen rows can become rewind anchors.
       if (moreEdits) continue;
+      if (tail && (!list.lastChild || list.lastChild.sequenceId !== id)) continue;
+      if (page.latest_cursor < after) { rows.clear(); deferred.clear(); list.replaceChildren(); afterEdit = null; continue; }
+      for (var late of deferred.values()) renderItem(late, true);
+      deferred.clear();
       for (var item of page.items) renderItem(item, false);
       if (page.items.length) window.scrollTo(0, document.body.scrollHeight);
       if (!page.has_more || !page.items.length) return;
