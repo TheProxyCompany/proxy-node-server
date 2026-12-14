@@ -40,6 +40,12 @@ pub(super) fn responses_input_to_messages(
         match kind {
             "message" => {
                 let raw_role = string("role")?.trim().to_ascii_lowercase();
+                let speaker_name = item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
                 if raw_role == "tool" {
                     let call_id = string("tool_call_id")?;
                     let parsed = parse_tool_output(
@@ -63,7 +69,7 @@ pub(super) fn responses_input_to_messages(
                         &mut messages,
                         Message {
                             role: Role::User,
-                            name: None,
+                            name: speaker_name,
                             reasoning_content: None,
                             content: parsed.blocks,
                         },
@@ -83,7 +89,9 @@ pub(super) fn responses_input_to_messages(
                 }
 
                 let canonical_role = parse_role(&raw_role)?;
-                let has_chat_only_structure = item.get("tool_calls").is_some()
+                let has_chat_only_structure = (canonical_role == Role::Assistant
+                    && crate::inference::cloud::chat_completions::signature(item).is_some())
+                    || item.get("tool_calls").is_some()
                     || [
                         "reasoning_details",
                         "extra_content",
@@ -149,12 +157,6 @@ pub(super) fn responses_input_to_messages(
                         *cache_control = Some(top_cache.clone());
                     }
                 }
-                let speaker_name = item
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
 
                 let mut native = item.clone();
                 if let Some(obj) = native.as_object_mut() {

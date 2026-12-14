@@ -253,6 +253,8 @@ where
 
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct ChatMessage {
+    #[serde(flatten)]
+    signature_aliases: Value,
     #[serde(default)]
     pub(crate) reasoning_details: Option<Vec<Value>>,
     #[serde(default)]
@@ -286,6 +288,12 @@ impl ChatMessage {
             .trim()
             .to_ascii_lowercase();
 
+        let name = self
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         if normalized_role == "tool" {
             let call_id = self
                 .tool_call_id
@@ -316,7 +324,7 @@ impl ChatMessage {
             content.extend(images);
             return Ok(Message {
                 role: Role::User,
-                name: None,
+                name,
                 reasoning_content: None,
                 content,
             });
@@ -353,12 +361,12 @@ impl ChatMessage {
             if role != Role::Assistant {
                 return Err("Thinking history requires an assistant message".into());
             }
+            if extra.as_object().is_none_or(|fields| fields.len() != 1) {
+                return Err("Unsupported chat extra_content".into());
+            }
             if extra.get("google").is_some() {
-                if extra.as_object().is_none_or(|fields| fields.len() != 1) {
-                    return Err("Unsupported chat extra_content".into());
-                }
-                let block = google_tool_metadata(&extra["google"])
-                    .ok_or("Invalid Google thought signature")?;
+                let block =
+                    google_tool_metadata(extra).ok_or("Invalid Google thought signature")?;
                 content.push(ContentBlock::ProviderReasoning {
                     provider: "google".into(),
                     block,
@@ -376,6 +384,14 @@ impl ChatMessage {
                     });
                 }
             }
+        } else if role == Role::Assistant
+            && self.reasoning_details.is_none()
+            && let Some(block) = google_tool_metadata(&self.signature_aliases)
+        {
+            content.push(ContentBlock::ProviderReasoning {
+                provider: "google".into(),
+                block,
+            });
         }
         if let Some(message_content) = &self.content {
             content.extend(message_content.blocks()?);
@@ -405,7 +421,7 @@ impl ChatMessage {
 
         Ok(Message {
             role,
-            name: self.name.clone().filter(|s| !s.is_empty()),
+            name,
             reasoning_content: self
                 .reasoning_content
                 .clone()

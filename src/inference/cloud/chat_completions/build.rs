@@ -29,7 +29,7 @@ pub fn merged_request_body_with_reasoning(
     request: &InferenceRequest,
     is_openrouter_route: bool,
     allow_openrouter_reasoning: bool,
-    carry_cache_marks: bool,
+    is_proxy_credits_route: bool,
 ) -> Result<Value, InferenceError> {
     crate::inference::reject_native_responses_items(&request.messages, "Chat Completions")
         .map_err(InferenceError::InvalidRequest)?;
@@ -67,7 +67,7 @@ pub fn merged_request_body_with_reasoning(
         request,
         is_openrouter_route,
         allow_openrouter_reasoning,
-        carry_cache_marks,
+        is_proxy_credits_route,
     );
     let mut body = serde_json::to_value(typed)
         .map_err(|e| InferenceError::StreamParse(format!("serialize request body: {e}")))?;
@@ -140,15 +140,15 @@ pub(crate) fn build_request_with_reasoning(
     request: &InferenceRequest,
     is_openrouter_route: bool,
     allow_openrouter_reasoning: bool,
-    carry_cache_marks: bool,
+    is_proxy_credits_route: bool,
 ) -> OpenAIRequest {
-    let xai = targets_xai(request);
+    let xai = !is_openrouter_route && !is_proxy_credits_route && targets_xai(request);
     let mut messages: Vec<OpenAIMessage> = Vec::new();
     let gemini = targets_gemini(request);
     let openrouter_video = is_openrouter_route && gemini;
     // The caller's prompt-cache marks mean something only to Anthropic models.
     let carry_cache_marks =
-        carry_cache_marks && anthropic_reasoning::is_anthropic_model(&request.model.name);
+        is_proxy_credits_route && anthropic_reasoning::is_anthropic_model(&request.model.name);
 
     // Kimi-class chat models require every `tool` message to carry a resolvable name.
     let mut tool_name_by_id: HashMap<&str, String> = HashMap::new();
@@ -164,6 +164,7 @@ pub(crate) fn build_request_with_reasoning(
     // Add conversation messages
     let mut pending_tool_images: Vec<OpenAIContentPart> = Vec::new();
     for msg in &request.messages {
+        let name = msg.name.as_deref().map(str::trim).filter(|s| !s.is_empty());
         let role = match msg.role {
             Role::User => "user",
             Role::Assistant => "assistant",
@@ -192,17 +193,20 @@ pub(crate) fn build_request_with_reasoning(
                 messages.push(OpenAIMessage {
                     role: "tool".into(),
                     name: (!xai).then(|| {
-                        tool_name_by_id
-                            .get(tool_use_id.as_str())
-                            .cloned()
-                            .or_else(|| {
-                                tool_use_id
-                                    .split_once(':')
-                                    .map(|(prefix, _)| prefix.trim())
-                                    .filter(|s| !s.is_empty())
-                                    .map(str::to_owned)
-                            })
-                            .unwrap_or_else(|| "unnamed_tool".to_string())
+                        name.or_else(|| {
+                            tool_name_by_id
+                                .get(tool_use_id.as_str())
+                                .map(String::as_str)
+                        })
+                        .or_else(|| {
+                            tool_use_id
+                                .split_once(':')
+                                .map(|(prefix, _)| prefix.trim())
+                                .map(|s| s.strip_prefix("functions.").unwrap_or(s))
+                                .filter(|s| !s.is_empty())
+                        })
+                        .unwrap_or("unnamed_tool")
+                        .to_owned()
                     }),
                     content: Some(OpenAIContent::Text(content.clone())),
                     tool_call_id: Some(tool_use_id.clone()),
@@ -347,15 +351,9 @@ pub(crate) fn build_request_with_reasoning(
 
         messages.push(OpenAIMessage {
             role: role.into(),
-            name: (msg.role == Role::User)
-                .then(|| {
-                    msg.name
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|name| !name.is_empty())
-                        .map(str::to_owned)
-                })
-                .flatten(),
+            name: name
+                .filter(|_| !xai || msg.role == Role::User)
+                .map(str::to_owned),
             reasoning_content,
             reasoning_details,
             extra_content,

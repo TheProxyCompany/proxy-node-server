@@ -35,20 +35,21 @@ pub fn targets_gemini(request: &InferenceRequest) -> bool {
 }
 
 pub(super) fn targets_xai(request: &InferenceRequest) -> bool {
-    model_matches(request, |model| {
-        let slug = model_slug(model);
-        slug.starts_with("grok-") || slug.starts_with("x-ai/") || slug.starts_with("xai/")
-    }) || request
+    if let Some(provider) = request.model.auth_provider.as_deref()
+        && !provider.eq_ignore_ascii_case("proxy-credits")
+    {
+        return provider.eq_ignore_ascii_case("xai") || provider.eq_ignore_ascii_case("x-ai");
+    }
+    request
         .model
-        .auth_provider
+        .endpoint
         .as_deref()
-        .is_some_and(|p| p.eq_ignore_ascii_case("xai") || p.eq_ignore_ascii_case("x-ai"))
-        || request
-            .model
-            .endpoint
-            .as_deref()
-            .and_then(|s| reqwest::Url::parse(s).ok())
-            .is_some_and(|u| u.host_str() == Some("api.x.ai"))
+        .and_then(|s| reqwest::Url::parse(s).ok())
+        .is_some_and(|u| u.host_str() == Some("api.x.ai"))
+        || model_matches(request, |model| {
+            let slug = model_slug(model);
+            slug.starts_with("grok-") || slug.starts_with("x-ai/") || slug.starts_with("xai/")
+        })
 }
 
 pub(crate) fn valid_thought_signature_str(s: &str) -> Option<&str> {
@@ -62,11 +63,14 @@ pub fn valid_thought_signature(value: &Value) -> Option<&str> {
 pub(crate) fn signature(call: &Value) -> Option<&str> {
     [
         &call["extra_content"]["google"]["thought_signature"],
+        &call["extra_content"]["google"]["thoughtSignature"],
         &call["metadata"]["thoughtSignature"],
         &call["metadata"]["google"]["thought_signature"],
+        &call["metadata"]["google"]["thoughtSignature"],
         &call["metadata"]["thought_signature"],
         &call["provider_metadata"]["thoughtSignature"],
         &call["provider_metadata"]["google"]["thought_signature"],
+        &call["provider_metadata"]["google"]["thoughtSignature"],
         &call["provider_metadata"]["thought_signature"],
         &call["thoughtSignature"],
         &call["thought_signature"],
