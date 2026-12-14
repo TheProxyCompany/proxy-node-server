@@ -54,6 +54,21 @@
   var device = null;
   var thread = null;
   var polling = null;
+  var epoch = 0, opening, inflight;
+  var after, afterId, afterEdit, continuation, rows, itemRows;
+
+  function resetChat() {
+    epoch++;
+    clearTimeout(polling);
+    opening = inflight = null;
+    after = afterEdit = 0;
+    afterId = continuation = null;
+    rows = new Map();
+    itemRows = new Map();
+    $("messages").replaceChildren();
+    $("draft").value = "";
+    $("send").disabled = false;
+  }
 
   function $(id) { return document.getElementById(id); }
   function read(area, key) { try { return area.getItem(key); } catch (e) { return null; } }
@@ -175,8 +190,7 @@
     remove(localStorage, keys.device);
     remove(sessionStorage, keys.thread);
     thread = null;
-    if (polling) clearTimeout(polling);
-    $("messages").textContent = "";
+    resetChat();
     note("signin-note", "");
     $("signin-button").disabled = false;
     show("signin");
@@ -205,17 +219,22 @@
   // Retry reads once on refusal or an offline Mac. A failed write may
   // already have been accepted, so sending it again could run a turn twice.
   function api(path, init, retried) {
+    var at = epoch;
     init = init || {};
     var method = (init.method || "GET").toUpperCase();
     var readOnly = method === "GET" || method === "HEAD";
     init.headers = pinned(Object.assign({ authorization: "Bearer " + bearer, accept: "application/json" }, init.headers || {}));
     return fetch("/client/v1" + path, init).then(function (response) {
+      if (epoch !== at) throw new Error("signed out");
       var refused = response.status === 401 || response.status === 403;
       var offline = response.status === 502 || response.status === 503;
       if (readOnly && (refused || offline) && !retried) {
         note("chat-note", "Reconnecting…");
-        return later(1500).then(function () { return api(path, init, true); }).then(function (data) {
-          note("chat-note", "");
+        return later(1500).then(function () {
+          if (epoch !== at) throw new Error("signed out");
+          return api(path, init, true);
+        }).then(function (data) {
+          if (epoch === at) note("chat-note", "");
           return data;
         });
       }
@@ -237,6 +256,7 @@
   }
 
   function openChat() {
+    resetChat();
     bearer = read(localStorage, keys.bearer);
     device = read(localStorage, keys.device);
     thread = read(sessionStorage, keys.thread);
@@ -250,72 +270,142 @@
   // message, that the app shows.
   function ensureThread() {
     if (thread) return Promise.resolve(thread);
-    return api("/threads", {
+    if (opening) return opening;
+    var at = epoch;
+    opening = api("/threads", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ title: agent.name + " on the web", participant: { agent_id: agent.id }, worksite: "none" })
+      body: JSON.stringify({ kind: "direct", title: agent.name + " on the web", participant: { agent_id: agent.id }, worksite: "none" })
     }).then(function (opened) {
+      if (at !== epoch || !bearer) throw new Error("signed out");
       thread = opened.id;
       write(sessionStorage, keys.thread, thread);
       return thread;
-    });
+    }).finally(function () { if (at === epoch) opening = null; });
+    return opening;
   }
 
   function send(text) {
+    if ($("send").disabled) return;
+    var at = epoch;
     $("send").disabled = true;
     ensureThread().then(function (id) {
+      if (epoch !== at) return;
       return api("/threads/" + id + "/messages", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ content: text })
       });
     }).then(function () {
+      if (epoch !== at) return;
       $("draft").value = "";
       poll();
     }).catch(function (error) {
-      if (error.message !== "signed out") note("chat-note", "Could not confirm delivery: " + error.message);
+      if (at === epoch && error.message !== "signed out") note("chat-note", "Could not confirm delivery: " + error.message);
     }).then(function () {
-      $("send").disabled = false;
+      if (at === epoch) $("send").disabled = false;
     });
   }
 
-  function refresh() {
-    return api("/threads/" + thread + "/messages?limit=200").then(function (page) {
-      render(Array.isArray(page.items) ? page.items : []);
-    });
+  // Keep a position even for hidden items: an edit can make one visible.
+  function renderItem(item, edited) {
+    var key = item.sequence_item_id || item.id;
+    var row = (edited && itemRows.get(item.id)) || rows.get(key);
+    if (!row) {
+      if (edited) return; // Its forward page will carry the current value.
+      row = document.createTextNode("");
+      $("messages").appendChild(row);
+    }
+    var said = (item.item_type === "message" || item.item_type === undefined) &&
+      (item.role === "user" || item.role === "assistant") &&
+      typeof item.content === "string" && item.content.trim();
+    if (said) {
+      if (row.nodeType !== 1) {
+        var entry = document.createElement("li");
+        entry.append(document.createElement("span"), document.createElement("p"));
+        entry.firstChild.className = "who";
+        row.replaceWith(entry);
+        row = entry;
+      }
+      row.className = item.role;
+      row.firstChild.textContent = item.role === "user" ? "You" : (item.author_display_name || agent.name);
+      row.lastChild.textContent = said;
+    } else if (row.nodeType === 1) {
+      var placeholder = document.createTextNode("");
+      row.replaceWith(placeholder);
+      row = placeholder;
+    }
+    rows.set(key, row);
+    itemRows.set(item.id, row);
   }
 
-  // Quick while the agent is working, slow once the thread is idle.
-  function poll() {
-    if (polling) clearTimeout(polling);
+  async function refresh(at) {
+    // A capped pass can end far beyond a streaming row. Finish that scan
+    // before returning to the committed cursor to re-read the streaming row.
+    var held = continuation !== null;
+    var step = held ? continuation.after : after;
+    var stepId = held ? continuation.id : afterId;
+    var path = "/threads/" + thread + "/messages?";
+    for (var pages = 0; pages < 100; pages++) {
+      var query = new URLSearchParams({ limit: 200, after: step });
+      if (stepId) query.set("after_id", stepId);
+      query.set("after_edit", afterEdit);
+      var page = await api(path + query);
+      if (at !== epoch) return;
+      continuation = null;
+      var batch = page.items;
+      for (var item of batch) {
+        renderItem(item, false);
+        if (item.status === "in_progress") held = true;
+        if (!held) {
+          after = item.sequence_number;
+          afterId = item.sequence_item_id || null;
+        }
+      }
+      if (page.edits) {
+        for (var edit of page.edits.items) renderItem(edit, true);
+        afterEdit = page.edits.cursor;
+      }
+      if (batch.length) window.scrollTo(0, document.body.scrollHeight);
+      if (!page.has_more || !batch.length) return;
+      var next = page.next_cursor, id = page.next_cursor_id;
+      if (!Number.isSafeInteger(next) || !(next > step || (next === step && id && (!stepId || id > stepId)))) return;
+      step = next;
+      stepId = id;
+      if (held) continuation = { after: next, id: id };
+    }
+  }
+
+  // A send during a read needs another pass before the timer starts.
+  async function poll() {
+    clearTimeout(polling);
     if (!thread || !bearer) return;
-    Promise.all([refresh(), api("/threads/" + thread + "/queue-idle")]).then(function (both) {
-      var idle = both[1].idle === true;
-      note("chat-note", idle ? "" : agent.name + " is thinking…");
-      polling = setTimeout(poll, idle ? 6000 : 1500);
-    }).catch(function (error) {
-      if (error.message !== "signed out") polling = setTimeout(poll, 6000);
-    });
-  }
-
-  function render(items) {
-    var list = $("messages");
-    list.textContent = "";
-    items.forEach(function (item) {
-      var said = (item.item_type === "message" || item.item_type === undefined) && typeof item.content === "string" && item.content.trim();
-      if (!said || (item.role !== "user" && item.role !== "assistant")) return;
-      var entry = document.createElement("li");
-      entry.className = item.role;
-      var who = document.createElement("span");
-      who.className = "who";
-      who.textContent = item.role === "user" ? "You" : (item.author_display_name || agent.name);
-      var text = document.createElement("p");
-      text.textContent = item.content.trim();
-      entry.appendChild(who);
-      entry.appendChild(text);
-      list.appendChild(entry);
-    });
-    if (items.length) window.scrollTo(0, document.body.scrollHeight);
+    if (inflight) { inflight.dirty = true; return inflight.promise; }
+    var at = epoch, state = { dirty: false };
+    inflight = state;
+    state.promise = (async function () {
+      var delay = 6000;
+      try {
+        do {
+          state.dirty = false;
+          await refresh(at);
+          if (at !== epoch) return;
+          if (state.dirty) continue;
+          var queue = await api("/threads/" + thread + "/queue-idle");
+          if (at !== epoch) return;
+          delay = queue.idle ? 6000 : 1500;
+          note("chat-note", queue.idle ? "" : agent.name + " is thinking…");
+        } while (state.dirty);
+      } catch (error) {
+        delay = state.dirty ? 0 : 6000;
+      } finally {
+        if (inflight === state) {
+          inflight = null;
+          polling = setTimeout(poll, delay);
+        }
+      }
+    })();
+    return state.promise;
   }
 
   $("signin-button").addEventListener("click", signIn);
