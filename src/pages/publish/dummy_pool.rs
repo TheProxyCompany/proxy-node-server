@@ -1,3 +1,4 @@
+use crate::mesh_sync::host::DeviceAdmissionState;
 use crate::sqlite::SqliteError;
 
 #[derive(Clone)]
@@ -26,6 +27,9 @@ impl crate::mesh_sync::host::MeshDbHost for DummyPagesPool {
         unreachable!()
     }
     fn publish_mesh_head(&self) {}
+    fn device_admission_state(&self, _: &str) -> Result<Option<DeviceAdmissionState>, SqliteError> {
+        Ok(None)
+    }
     fn device_key_is_trusted(&self, _: &str) -> Result<bool, SqliteError> {
         Ok(false)
     }
