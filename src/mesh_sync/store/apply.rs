@@ -5,12 +5,12 @@ use crate::mesh_sync::op::{ProxyDbOpExt as _, ScalarSqlExt as _};
 use super::classify::{
     classify_remote_ops, pending_op_exists, queue_pending_op, remote_op_is_complete,
 };
-use super::projection::{enqueue_pending_wakes, record_projection_pending};
+use super::projection::enqueue_pending_wakes;
 use super::row::{FkSuspendGuard, thread_conversation_id};
 use super::{
     LIVE_APPLY_WORK_QUANTUM, LegacyPendingBatch, Mutation, NodeRowStore, ORIGIN_REMOTE, ProxyDbOp,
-    RowSyncHost, SLOW_REMOTE_REPLAY_ATTEMPT_FLOOR, SLOW_REMOTE_STAGE_BUDGET, SqliteError,
-    external_row_ids, oplog, remaining_maintenance_time,
+    RowSyncHost, SLOW_REMOTE_REPLAY_ATTEMPT_FLOOR, SLOW_REMOTE_STAGE_BUDGET, SqliteError, oplog,
+    remaining_maintenance_time,
 };
 
 use super::apply_pending::{apply_remote_op_in_txn, pending_ops_after};
@@ -29,6 +29,9 @@ impl<H: RowSyncHost> NodeRowStore<H> {
             return Ok(false);
         }
         let decoded = ProxyDbOp::decode(&op.body.payload)?;
+        if !super::row::admits(&self.db, &decoded)? {
+            return Ok(false);
+        }
         let envelope_bytes = op
             .to_bytes()
             .map_err(|error| SqliteError::Other(format!("encode slow remote envelope: {error}")))?
@@ -47,9 +50,10 @@ impl<H: RowSyncHost> NodeRowStore<H> {
                 if remote_op_is_complete(conn, &op.id)? {
                     return Ok(false);
                 }
-                let canonical = external_row_ids::canonicalize_remote_op(conn, &decoded)?
-                    .map(|item| crate::mesh_sync::natural_keys::resolve(conn, item))
-                    .transpose()?;
+                if !super::row::admits(&self.db, &decoded)? {
+                    return Ok(false);
+                }
+                let canonical = super::row::preview_row(conn, &decoded)?;
                 let (target_table, target_pk) = canonical
                     .as_ref()
                     .map(|item| (item.table.as_str(), item.row_pk()))
@@ -66,15 +70,13 @@ impl<H: RowSyncHost> NodeRowStore<H> {
                 {
                     return Ok(false);
                 }
-                let inserted = oplog::append(conn, op, &decoded.table, &row_pk, ORIGIN_REMOTE)?;
-                queue_pending_op(conn, &op.id, &decoded)?;
-                record_projection_pending(
+                queue_pending_op(
                     conn,
                     op,
+                    &decoded,
                     ORIGIN_REMOTE,
-                    SLOW_REMOTE_REPLAY_ATTEMPT_FLOOR,
-                )?;
-                Ok(inserted)
+                    Some(SLOW_REMOTE_REPLAY_ATTEMPT_FLOOR),
+                )
             },
         )?;
         tracing::warn!(
@@ -113,7 +115,7 @@ impl<H: RowSyncHost> NodeRowStore<H> {
         };
         let fk = FkSuspendGuard::for_mutation(self.db.sqlite_conn(), &signed_decoded.mutation)?;
         let apply = || {
-            let result = apply_remote_op_in_txn(&self.db, op, &signed_decoded, order_key, false)?;
+            let result = apply_remote_op_in_txn(&self.db, op, &signed_decoded, false)?;
             if let Some(materialized) = result.2.as_ref() {
                 let mut identities = vec![
                     (signed_decoded.table.clone(), signed_decoded.row_pk()),
@@ -198,7 +200,7 @@ impl<H: RowSyncHost> NodeRowStore<H> {
             if let Some(deadline) = transaction_deadline {
                 remaining_maintenance_time(deadline)?;
             }
-            decoded.push((op, ProxyDbOp::decode(&op.body.payload)?, op.order_key()));
+            decoded.push((op, ProxyDbOp::decode(&op.body.payload)?));
         }
         let mut inserted_total = 0;
         let mut idx = 0;
@@ -206,7 +208,7 @@ impl<H: RowSyncHost> NodeRowStore<H> {
             let is_isolated = !matches!(decoded[idx].1.mutation, Mutation::Upsert { .. })
                 || super::close_gate::is_potential_conversation_close(&decoded[idx].1);
             if is_isolated {
-                let (op, _, _) = decoded[idx];
+                let (op, _) = decoded[idx];
                 idx += 1;
                 if self.apply_remote_no_drain_with_deadline(op, transaction_deadline)? {
                     inserted_total += 1;
@@ -239,9 +241,9 @@ impl<H: RowSyncHost> NodeRowStore<H> {
                 let mut consumed = 0;
                 let apply_chunk = || {
                     let mut inserted_in_chunk = 0;
-                    for (op, signed_decoded, order_key) in &run[sub..] {
+                    for (op, signed_decoded) in &run[sub..] {
                         let (inserted, applied, materialized) =
-                            apply_remote_op_in_txn(&self.db, op, signed_decoded, *order_key, true)?;
+                            apply_remote_op_in_txn(&self.db, op, signed_decoded, true)?;
                         consumed += 1;
                         if inserted {
                             inserted_in_chunk += 1;
