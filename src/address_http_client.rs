@@ -1,14 +1,14 @@
 //! Client for speaking to another person's `<name>.proxy.ing` address over OAuth 2.1 + PKCE
 //! and the `/client/v1/*` thread/agent routes using `grand-central`'s TLS-enabled `reqwest`.
 
-use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use serde_json::{Value, json};
+use base64::Engine as _;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 pub use crate::address_client::{
-    AVATAR_TINTABLE_HEADER, AskProgress, Asked, Avatar, ClientError, IssuedToken, MAX_AVATAR_BYTES,
-    Redirect, RemoteItem, base_url_is_allowed, is_loopback,
+    base_url_is_allowed, is_loopback, AskProgress, Asked, Avatar, ClientError, IssuedToken,
+    Redirect, RemoteItem, AVATAR_TINTABLE_HEADER, MAX_AVATAR_BYTES,
 };
 
 const READ_AT_MOST: usize = 64 * 1024;
@@ -280,16 +280,21 @@ pub async fn create_thread(
     party_title: &str,
     agent: &str,
     message: &str,
+    party_prompt: Option<&impl serde::Serialize>,
 ) -> Result<String, ClientError> {
+    let mut payload = json!({
+        "title": title,
+        "party_title": party_title,
+        "kind": "direct",
+        "participant": {"agent_id": agent},
+        "message": message,
+        "worksite": "none",
+    });
+    if let Some(prompt) = party_prompt {
+        payload["party_prompt"] = json!(prompt);
+    }
     let (status, body) = send(bearer(
-        request(reqwest::Method::POST, base_url, "/client/v1/threads")?.json(&json!({
-            "title": title,
-            "party_title": party_title,
-            "kind": "direct",
-            "participant": {"agent_id": agent},
-            "message": message,
-            "worksite": "none",
-        })),
+        request(reqwest::Method::POST, base_url, "/client/v1/threads")?.json(&payload),
         token,
     ))
     .await?;
@@ -306,10 +311,14 @@ pub async fn send_message(
     thread_id: &str,
     content: &str,
     party_title: Option<&str>,
+    party_prompt: Option<&impl serde::Serialize>,
 ) -> Result<(), ClientError> {
     let mut payload = json!({"content": content});
     if let Some(title) = party_title {
         payload["party_title"] = json!(title);
+    }
+    if let Some(prompt) = party_prompt {
+        payload["party_prompt"] = json!(prompt);
     }
     let encoded = pct_encode(thread_id);
     let (status, body) = send(bearer(
@@ -332,13 +341,25 @@ pub async fn send_passive_message(
     author_display_name: &str,
     role: &str,
     content: &str,
+    message_id: &str,
+    agent_id: Option<&str>,
+    author_kind: Option<&str>,
 ) -> Result<(), ClientError> {
-    let payload = json!({
+    let mut payload = json!({
         "passive": true,
         "passive_content": content,
         "author_display_name": author_display_name,
         "role": role,
     });
+    for (key, value) in [
+        ("party_message_id", Some(message_id)),
+        ("agent_id", agent_id),
+        ("author_kind", author_kind),
+    ] {
+        if let Some(value) = value.map(str::trim).filter(|s| !s.is_empty()) {
+            payload[key] = json!(value);
+        }
+    }
     let encoded = pct_encode(thread_id);
     let (status, body) = send(bearer(
         request(
