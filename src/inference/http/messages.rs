@@ -153,17 +153,15 @@ pub(crate) async fn handle_message_request(
         };
         return super::json::boxed_sse(output).into_response();
     }
-    match state.backend.complete(request).await {
-        Ok(response) => {
-            if let (Some(token), Some(usage)) = (seat_token.as_deref(), response.usage.as_ref()) {
-                super::chat::record_seat_usage(token, usage);
-            }
-            Json(message_response(
-                name,
-                &serde_json::to_value(response).unwrap_or(Value::Null),
-            ))
-            .into_response()
-        }
+    match state
+        .complete_for_seat(request, seat_token.as_deref())
+        .await
+    {
+        Ok(response) => Json(message_response(
+            name,
+            &serde_json::to_value(response).unwrap_or(Value::Null),
+        ))
+        .into_response(),
         Err(error) => {
             if let Some(token) = seat_token.as_deref() {
                 crate::inference::seat_usage::record_error(token, &error.to_string());
