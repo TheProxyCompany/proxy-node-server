@@ -21,9 +21,9 @@ const COMPACT_PATH: &str = "/v1/responses/compact";
 #[path = "proxy_credits_models.rs"]
 mod models;
 pub use models::{
-    bypasses_proxy_credits_first, can_route_via_proxy_credits_flag, is_excluded_from_proxy_credits,
-    is_local_auth_provider, paid_api_format, paid_model, qualified_model,
-    strip_openrouter_tier_suffix, with_registry_openrouter_selection, with_registry_selection,
+    bypasses_proxy_credits_first, can_route_via_proxy_credits_flag, is_local_auth_provider,
+    paid_api_format, paid_model, qualified_model, strip_openrouter_tier_suffix,
+    with_registry_openrouter_selection, with_registry_selection,
 };
 
 pub struct ProxyCreditsSigner {
