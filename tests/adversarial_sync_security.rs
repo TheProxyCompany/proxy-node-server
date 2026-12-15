@@ -61,6 +61,9 @@ impl RowSyncHost for Database {
     ) -> Result<(), SqliteError> {
         unreachable!()
     }
+    fn is_conversation_closing(&self, _: &str) -> bool {
+        false
+    }
     fn prepare_conversation_close(&self, _: &str) -> Result<(), String> {
         unreachable!()
     }

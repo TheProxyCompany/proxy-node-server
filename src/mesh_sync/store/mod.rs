@@ -15,6 +15,7 @@ mod projection_wakes;
 mod replay;
 mod replay_jobs;
 mod row;
+mod subagent_archive;
 
 use std::time::Duration;
 
@@ -80,6 +81,8 @@ pub trait RowSyncHost {
     -> Result<Self::CloseGuard, String>;
 
     fn release_conversation_close(&self, guard: &Self::CloseGuard);
+
+    fn is_conversation_closing(&self, conversation_id: &str) -> bool;
 
     fn request_row_reconcile(&self);
 
