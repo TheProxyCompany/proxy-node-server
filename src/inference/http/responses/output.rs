@@ -82,22 +82,30 @@ pub(super) fn responses_error_event(
     crate::inference::http::sse_json_event("error", &payload).expect("serialize error event")
 }
 
+fn abnormal_incomplete(reason: Option<&str>) -> bool {
+    !matches!(reason, Some("max_output_tokens" | "length" | "content_filter"))
+}
+
 pub(super) fn failed_response(response: &ResponseObject) -> bool {
     response.status == OutputStatus::Failed
         || (response.status == OutputStatus::Incomplete
-            && !matches!(
+            && abnormal_incomplete(
                 response
                     .incomplete_details
                     .as_ref()
                     .map(|d| d.reason.as_str()),
-                Some("max_output_tokens" | "length" | "content_filter")
             ))
 }
 
 pub(super) fn failed_event(event: &ResponseEvent) -> bool {
     match event {
         ResponseEvent::Error(_) | ResponseEvent::ResponseFailed(_) => true,
-        ResponseEvent::ResponseIncomplete(p) => failed_response(&p.response),
+        ResponseEvent::ResponseIncomplete(p) => abnormal_incomplete(
+            p.response
+                .incomplete_details
+                .as_ref()
+                .map(|d| d.reason.as_str()),
+        ),
         _ => false,
     }
 }
