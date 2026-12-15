@@ -313,7 +313,7 @@ pub(super) async fn handle_response_request(
 
                 if let Some((kind, data)) = frame.wire {
                     relaying_native = true;
-                    let is_error = matches!(frame.event, Some(ResponseEvent::Error(_)));
+                    let is_error = frame.event.as_ref().is_some_and(output::failed_event);
                     let out = is_error
                         .then(|| output::annotate_wire_error(&data, seat.routes()))
                         .flatten();
@@ -339,11 +339,11 @@ pub(super) async fn handle_response_request(
                 }
 
                 let event_name = event.event_type().to_string();
-                let failed = matches!(event, ResponseEvent::Error(_));
+                let failed = output::failed_event(&event);
                 match response_event_payload(event) {
                     Ok(mut payload) => {
-                        if let Some(error) = payload.get_mut("error").filter(|_| failed) {
-                            super::json::name_routes(error, seat.routes());
+                        if failed {
+                            output::annotate_error(&mut payload, seat.routes());
                         }
                         let mut failed_serialize = false;
                         for (out_name, out_payload) in rewriter.transform(event_name, payload) {
@@ -415,6 +415,9 @@ pub(super) async fn handle_response_request(
             if let Some(mut payload) = native {
                 let choice = build_responses_choice(&response, &payload["output"]);
                 payload["choices"] = json!([choice]);
+                if response.status == OutputStatus::Failed {
+                    output::annotate_error(&mut payload, seat.routes());
+                }
                 return Json(payload).into_response();
             }
             let mut payload = serde_json::to_value(&response)
@@ -456,6 +459,9 @@ pub(super) async fn handle_response_request(
                 {
                     object.insert("reasoning".to_string(), reasoning_payload);
                 }
+            }
+            if response.status == OutputStatus::Failed {
+                output::annotate_error(&mut payload, seat.routes());
             }
             Json(payload).into_response()
         }

@@ -82,6 +82,30 @@ pub(super) fn responses_error_event(
     crate::inference::http::sse_json_event("error", &payload).expect("serialize error event")
 }
 
+pub(super) fn failed_event(event: &ResponseEvent) -> bool {
+    match event {
+        ResponseEvent::Error(_) | ResponseEvent::ResponseFailed(_) => true,
+        ResponseEvent::ResponseIncomplete(p) => !matches!(
+            p.response
+                .incomplete_details
+                .as_ref()
+                .and_then(|d| d.reason.as_deref()),
+            Some("max_output_tokens" | "length" | "content_filter")
+        ),
+        _ => false,
+    }
+}
+
+pub(super) fn annotate_error(mut payload: &mut Value, routes: &[crate::inference::RouteFailure]) {
+    if payload["response"].is_object() {
+        payload = &mut payload["response"];
+    }
+    if payload["error"].is_object() {
+        payload = &mut payload["error"];
+    }
+    crate::inference::http::json::name_routes(payload, routes);
+}
+
 pub(super) fn annotate_wire_error(
     data: &str,
     routes: &[crate::inference::RouteFailure],
@@ -90,11 +114,7 @@ pub(super) fn annotate_wire_error(
         return None;
     }
     let mut payload: Value = serde_json::from_str(data).ok()?;
-    if let Some(error) = payload.get_mut("error").filter(|v| v.is_object()) {
-        crate::inference::http::json::name_routes(error, routes);
-    } else {
-        crate::inference::http::json::name_routes(&mut payload, routes);
-    }
+    annotate_error(&mut payload, routes);
     serde_json::to_string(&payload).ok()
 }
 

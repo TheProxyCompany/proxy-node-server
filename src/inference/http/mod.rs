@@ -154,10 +154,6 @@ pub struct SeatStream {
 }
 
 impl SeatStream {
-    pub fn new(seat_token: Option<&str>, stream: &InferenceStream) -> Self {
-        SeatRequest::from_token(seat_token.map(str::to_string)).into_stream(stream)
-    }
-
     pub fn routes(&self) -> &[RouteFailure] {
         &self.routes
     }
@@ -176,11 +172,6 @@ impl SeatStream {
     pub fn record_usage(&self, usage: &crate::inference::responses_wire::ResponseUsage) {
         self.seat.record_usage(usage);
     }
-}
-
-/// Keep a failed model call for a seat whose harness does not pass the response body on.
-pub fn record_seat_error(seat_token: Option<&str>, error: &BackendError) {
-    SeatRequest::from_token(seat_token.map(str::to_string)).record_error(error);
 }
 
 pub fn pending_model_response(
