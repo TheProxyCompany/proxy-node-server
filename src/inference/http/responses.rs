@@ -273,6 +273,12 @@ pub(super) async fn handle_response_request(
                             usage: payload.response.usage.clone(),
                         });
                     }
+                    Some(event @ ResponseEvent::ResponseIncomplete(payload)) if output::failed_event(event) => {
+                        terminal = Some(TerminalAccounting::Failed {
+                            usage: payload.response.usage.clone(),
+                            error_message: output::incomplete_message(payload.response.incomplete_details.as_ref().map(|d| d.reason.as_str())),
+                        });
+                    }
                     Some(ResponseEvent::ResponseIncomplete(payload)) => {
                         terminal = Some(TerminalAccounting::Succeeded {
                             usage: payload.response.usage.clone(),
@@ -395,15 +401,10 @@ pub(super) async fn handle_response_request(
     let seat = seat_req.clone().into_stream(&stream);
     match stream.collect_with_wire().await {
         Ok((response, native)) => {
-            let outcome = if response.status == OutputStatus::Failed {
-                let error_message = response
-                    .error
-                    .as_ref()
-                    .map(|e| e.message.clone())
-                    .unwrap_or_else(|| "Response failed".to_string());
+            let outcome = if output::failed_response(&response) {
                 TerminalAccounting::Failed {
                     usage: response.usage.clone(),
-                    error_message,
+                    error_message: output::response_failure_message(&response),
                 }
             } else {
                 TerminalAccounting::Succeeded {
