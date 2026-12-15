@@ -83,19 +83,35 @@ pub(super) fn responses_error_event(
 }
 
 fn abnormal_incomplete(reason: Option<&str>) -> bool {
-    !matches!(reason, Some("max_output_tokens" | "length" | "content_filter"))
+    !matches!(
+        reason,
+        Some("max_output_tokens" | "length" | "content_filter")
+    )
 }
 
 pub(super) fn incomplete_message(reason: Option<&str>) -> String {
-    format!("Upstream response incomplete ({})", reason.unwrap_or("missing reason"))
+    format!(
+        "Upstream response incomplete ({})",
+        reason.unwrap_or("missing reason")
+    )
 }
 
 pub(super) fn response_failure_message(response: &ResponseObject) -> String {
-    if let Some(message) = response.error.as_ref().map(|e| e.message.trim()).filter(|s| !s.is_empty()) {
+    if let Some(message) = response
+        .error
+        .as_ref()
+        .map(|e| e.message.trim())
+        .filter(|s| !s.is_empty())
+    {
         return message.to_owned();
     }
     if response.status == OutputStatus::Incomplete {
-        return incomplete_message(response.incomplete_details.as_ref().map(|d| d.reason.as_str()));
+        return incomplete_message(
+            response
+                .incomplete_details
+                .as_ref()
+                .map(|d| d.reason.as_str()),
+        );
     }
     "Response failed".to_owned()
 }
