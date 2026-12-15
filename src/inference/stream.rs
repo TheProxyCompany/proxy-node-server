@@ -4,6 +4,7 @@ use crate::inference::InferenceError;
 use crate::inference::responses_wire::{
     OutputStatus, ResponseError, ResponseEvent, ResponseObject, ResponseSnapshot, StreamErrorEvent,
 };
+use crate::inference::routing_types::RouteFailure;
 use futures::Stream;
 use std::future::Future;
 use std::pin::Pin;
@@ -17,6 +18,8 @@ pub use crate::inference::responses_wire::TurnUsageExtras;
 pub struct InferenceStreamTurnMetadata {
     pub auth_route: Option<String>,
     pub usage_extras: TurnUsageExtras,
+    /// The routes that failed before the stream opened, then the route it opened on.
+    pub routes: Vec<RouteFailure>,
 }
 
 #[derive(Clone, Default)]
@@ -38,6 +41,14 @@ impl InferenceStreamMetadataHandle {
 
     pub fn set_usage_extras(&self, usage_extras: TurnUsageExtras) {
         self.lock().usage_extras = usage_extras;
+    }
+
+    pub fn set_routes(&self, routes: Vec<RouteFailure>) {
+        self.lock().routes = routes;
+    }
+
+    pub fn routes(&self) -> Vec<RouteFailure> {
+        self.lock().routes.clone()
     }
 }
 
@@ -260,6 +271,7 @@ impl InferenceStream {
                 }
                 Err(InferenceError::ApiError {
                     status: 504,
+                    error_type: None,
                     code: Some("preflight_timeout".to_string()),
                     message: "Upstream stream timed out before first byte".to_string(),
                 })
