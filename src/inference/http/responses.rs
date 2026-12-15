@@ -24,6 +24,9 @@ use request::build_inference_request;
 mod chat_input;
 mod input;
 mod output;
+pub(super) use output::{
+    abnormal_incomplete, failed_response, incomplete_message, response_failure_message,
+};
 use output::{build_responses_choice, responses_error_event};
 
 #[derive(Debug, Clone, Deserialize)]

@@ -82,21 +82,21 @@ pub(super) fn responses_error_event(
     crate::inference::http::sse_json_event("error", &payload).expect("serialize error event")
 }
 
-fn abnormal_incomplete(reason: Option<&str>) -> bool {
+pub(in crate::inference::http) fn abnormal_incomplete(reason: Option<&str>) -> bool {
     !matches!(
         reason,
         Some("max_output_tokens" | "length" | "content_filter")
     )
 }
 
-pub(super) fn incomplete_message(reason: Option<&str>) -> String {
+pub(in crate::inference::http) fn incomplete_message(reason: Option<&str>) -> String {
     format!(
         "Upstream response incomplete ({})",
         reason.unwrap_or("missing reason")
     )
 }
 
-pub(super) fn response_failure_message(response: &ResponseObject) -> String {
+pub(in crate::inference::http) fn response_failure_message(response: &ResponseObject) -> String {
     if let Some(message) = response
         .error
         .as_ref()
@@ -116,7 +116,7 @@ pub(super) fn response_failure_message(response: &ResponseObject) -> String {
     "Response failed".to_owned()
 }
 
-pub(super) fn failed_response(response: &ResponseObject) -> bool {
+pub(in crate::inference::http) fn failed_response(response: &ResponseObject) -> bool {
     response.status == OutputStatus::Failed
         || (response.status == OutputStatus::Incomplete
             && abnormal_incomplete(

@@ -151,9 +151,7 @@ pub(crate) fn record_event_seat_usage(seat: &SeatStream, event: &ResponseEvent) 
                 seat.record_usage(u);
             }
         }
-        ResponseEvent::Error(p) => {
-            seat.record_error(&p.error.message);
-        }
+
         _ => {}
     }
 }
@@ -296,6 +294,22 @@ impl GeminiStreamAdapter {
                 vec![self.candidate_chunk(tail_parts, Some((&ev.response, "STOP")))]
             }
             ResponseEvent::ResponseIncomplete(ev) => {
+                if matches!(self.state, GeminiStreamState::Terminal) {
+                    return Vec::new();
+                }
+                let reason = ev
+                    .response
+                    .incomplete_details
+                    .as_ref()
+                    .map(|d| d.reason.as_str());
+                if crate::inference::http::responses::abnormal_incomplete(reason) {
+                    self.state = GeminiStreamState::Terminal;
+                    return vec![gemini_error_payload(
+                        502,
+                        "UNAVAILABLE",
+                        crate::inference::http::responses::incomplete_message(reason),
+                    )];
+                }
                 self.state = GeminiStreamState::Terminal;
                 let tail_parts = if self.emitted_any_parts {
                     Vec::new()

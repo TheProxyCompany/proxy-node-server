@@ -239,6 +239,20 @@ pub(crate) async fn stream_chat_responses(
                     &seat_req,
                     &mut terminal_usage,
                 ),
+                ResponseEvent::ResponseIncomplete(payload) if crate::inference::http::responses::abnormal_incomplete(payload.response.incomplete_details.as_ref().map(|d| d.reason.as_str())) => {
+                    let usage = payload.response.usage;
+                    if let Some(usage) = &usage { seat_req.record_usage(usage); }
+                    terminal_usage.insert(index, usage.clone());
+                    pending_failures.remove(&index);
+                    if reported_errors.insert(index) {
+                        let reason = payload.response.incomplete_details.as_ref().map(|d| d.reason.as_str());
+                        let message = crate::inference::http::responses::incomplete_message(reason);
+                        let seat = seats.get(&index);
+                        yield Ok(emit_stream_error(&requested_model, index, "inference_error", Some(StatusCode::BAD_GATEWAY),
+                            &message, seat, seat.map(SeatStream::routes).unwrap_or(&[]), usage.as_ref().filter(|_| expected_usage == 1)));
+                    }
+                    continue;
+                }
                 ResponseEvent::ResponseIncomplete(payload) => record_terminal_snapshot(
                     &completion_id,
                     created_at,

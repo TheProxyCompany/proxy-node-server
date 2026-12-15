@@ -110,10 +110,6 @@ pub(crate) async fn handle_message_request(
                             crate::inference::ResponseEvent::ResponseFailed(p) => {
                                 p.response.usage.as_ref()
                             }
-                            crate::inference::ResponseEvent::Error(p) => {
-                                seat.record_error(&p.error.message);
-                                None
-                            }
                             _ => None,
                         };
                         if let Some(usage) = usage {
@@ -122,6 +118,7 @@ pub(crate) async fn handle_message_request(
                         let event = super::responses::response_event_payload(event).unwrap_or(Value::Null);
                         for mut event in adapter.push(&event) {
                             if event["type"] == "error" && let Some(err) = event.get_mut("error") {
+                                seat.record_error(err["message"].as_str().unwrap_or("Upstream response failed"));
                                 super::json::name_routes(err, seat.routes());
                             }
                             yield Ok::<_, std::convert::Infallible>(axum::response::sse::Event::default().event(event["type"].as_str().unwrap()).data(event.to_string()));
@@ -146,6 +143,7 @@ pub(crate) async fn handle_message_request(
             }
             for mut event in adapter.finish() {
                 if event["type"] == "error" && let Some(err) = event.get_mut("error") {
+                    seat.record_error(err["message"].as_str().unwrap_or("Upstream response failed"));
                     super::json::name_routes(err, seat.routes());
                 }
                 yield Ok::<_, std::convert::Infallible>(axum::response::sse::Event::default().event(event["type"].as_str().unwrap()).data(event.to_string()));
@@ -154,7 +152,7 @@ pub(crate) async fn handle_message_request(
         };
         return super::json::boxed_sse(output).into_response();
     }
-    match state.backend.complete(request).await {
+    match super::complete_for_adapter(state.backend.as_ref(), request, &seat_req).await {
         Ok(response) => {
             if let Some(usage) = response.usage.as_ref() {
                 seat_req.record_usage(usage);

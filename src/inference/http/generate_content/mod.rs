@@ -194,7 +194,13 @@ pub(super) async fn handle_model_action(
         .to_string();
 
     if !is_stream {
-        return match state.backend.complete(inference_request).await {
+        return match super::complete_for_adapter(
+            state.backend.as_ref(),
+            inference_request,
+            &seat_req,
+        )
+        .await
+        {
             Ok(response) => {
                 if let Some(usage) = response.usage.as_ref() {
                     seat_req.record_usage(usage);
@@ -256,6 +262,7 @@ pub(super) async fn handle_model_action(
                             break;
                         }
                         for mut chunk in adapter.push(event) {
+                            if let Some(message) = chunk.pointer("/error/message").and_then(Value::as_str) { seat.record_error(message); }
                             annotate_gemini_routes(&mut chunk, seat.routes());
                             yield Ok::<_, Infallible>(Event::default().data(chunk.to_string()));
                         }
@@ -310,6 +317,7 @@ pub(super) async fn handle_model_action(
                         break;
                     }
                     for mut chunk in adapter.push(event) {
+                        if let Some(message) = chunk.pointer("/error/message").and_then(Value::as_str) { seat.record_error(message); }
                         annotate_gemini_routes(&mut chunk, seat.routes());
                         let serialized = if first {
                             first = false;

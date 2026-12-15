@@ -174,6 +174,33 @@ impl SeatStream {
     }
 }
 
+async fn complete_for_adapter(
+    backend: &dyn InferenceHttpBackend,
+    request: crate::inference::InferenceRequest,
+    seat_req: &SeatRequest,
+) -> Result<crate::inference::ResponseObject, BackendError> {
+    let stream = backend.stream(request).await?;
+    let seat = seat_req.clone().into_stream(&stream);
+    let routed = |error| {
+        BackendError::from(crate::inference::RouteError {
+            error,
+            routes: seat.routes().to_vec(),
+        })
+    };
+    let response = stream.collect().await.map_err(routed)?;
+    if responses::failed_response(&response) {
+        if let Some(usage) = &response.usage {
+            seat.record_usage(usage);
+        }
+        return Err(routed(
+            crate::inference::InferenceError::BackendUnavailable(
+                responses::response_failure_message(&response),
+            ),
+        ));
+    }
+    Ok(response)
+}
+
 pub fn pending_model_response(
     canonical_id: &str,
     status: &'static str,

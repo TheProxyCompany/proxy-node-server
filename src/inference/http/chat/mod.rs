@@ -350,11 +350,9 @@ pub(crate) async fn handle_completion_request(
         return stream_chat_responses(state, request.model, inference_requests, seat_req).await;
     }
 
-    let results = join_all(
-        inference_requests
-            .into_iter()
-            .map(|inference_request| state.backend.complete(inference_request)),
-    )
+    let results = join_all(inference_requests.into_iter().map(|inference_request| {
+        super::complete_for_adapter(state.backend.as_ref(), inference_request, &seat_req)
+    }))
     .await;
 
     let mut usage: Option<ChatCompletionUsage> = None;
