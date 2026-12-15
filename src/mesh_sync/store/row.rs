@@ -233,12 +233,49 @@ pub(super) fn write_row_if_newer(
     {
         return Ok(RowWrite::Refused);
     }
+    let project = |row: &ProxyDbOp| {
+        crate::sqlite::rows::project_row_if_newer(
+            conn,
+            crate::mesh_sync::op::STORE_ID,
+            row,
+            order_key,
+            remote_writable_tables(),
+        )
+    };
+    if super::subagent_archive::single_child(conn, op)?
+        && super::subagent_archive::keep_local_open(conn, &op.row_pk(), |id| {
+            host.is_conversation_closing(id)
+        })?
+    {
+        let result = crate::sqlite::rows::with_row_savepoint(conn, || project(op), |_| false)?;
+        return Ok(if result == RowWrite::Refused {
+            result
+        } else {
+            RowWrite::Unchanged
+        });
+    }
+    let scope = super::subagent_archive::archived_scope(conn, op)?;
+    if let (Some(scope), Mutation::Upsert { columns }) = (&scope, &op.mutation)
+        && !super::close_gate::is_newer_than_applied(conn, op, order_key)?
+    {
+        let result = project(op)?;
+        return Ok(
+            if result != RowWrite::Refused && scope.apply_older(conn, &op.row_pk(), columns)? {
+                RowWrite::Changed
+            } else {
+                result
+            },
+        );
+    }
     let local_cols = crate::mesh_sync::emit::device_local_columns(&op.table);
     let sanitized;
-    let effective_op = if !local_cols.is_empty() {
+    let effective_op = if !local_cols.is_empty() || scope.is_some() {
         if let Mutation::Upsert { columns } = &op.mutation {
             let mut filtered = columns.clone();
             filtered.retain(|col| !local_cols.contains(&col.name.as_str()));
+            if let Some(scope) = scope {
+                scope.preserve(&mut filtered);
+            }
             sanitized = ProxyDbOp {
                 table: op.table.clone(),
                 key: op.key.clone(),
@@ -251,13 +288,7 @@ pub(super) fn write_row_if_newer(
     } else {
         op
     };
-    let applied = crate::sqlite::rows::project_row_if_newer(
-        conn,
-        crate::mesh_sync::op::STORE_ID,
-        effective_op,
-        order_key,
-        remote_writable_tables(),
-    )?;
+    let applied = project(effective_op)?;
     if applied == RowWrite::Changed
         && op.table == "party_files"
         && let Some((party_id, path)) = op.row_pk().split_once('\u{1f}')
@@ -295,7 +326,8 @@ pub(super) fn project_candidate(
                     &row.table,
                     &row.row_pk(),
                     signed.order_key(),
-                )? {
+                )? && !super::subagent_archive::advances_archive(conn, materialized.as_ref())?
+                {
                     return Ok(Candidate::Covered);
                 }
             }
