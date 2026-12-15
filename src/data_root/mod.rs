@@ -41,6 +41,10 @@ pub struct ProxyConfig {
     pub proxy_credits_first: bool,
     #[serde(default)]
     pub allow_agent_make_move: bool,
+    #[serde(default)]
+    pub allow_agent_send_text: bool,
+    #[serde(default)]
+    pub allow_agent_send_email: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub push_endpoint_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -188,6 +192,8 @@ impl ProxyConfig {
             timezone: iana_time_zone::get_timezone().ok(),
             proxy_credits_first: default_proxy_credits_first(),
             allow_agent_make_move: false,
+            allow_agent_send_text: false,
+            allow_agent_send_email: false,
             push_endpoint_url: None,
             push_api_token: None,
         }
