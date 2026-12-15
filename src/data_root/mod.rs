@@ -23,7 +23,9 @@ pub enum DataRootError {
 /// Proxy configuration stored at `<data_root>/config.json` (`~/Proxy/config.json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProxyConfig {
+    #[serde(default)]
     pub device_id: String,
+    #[serde(default)]
     pub created_at: String,
     #[serde(default)]
     pub onboarding: OnboardingConfig,
@@ -346,14 +348,14 @@ pub fn load_or_create_config(path: &Path) -> Result<ProxyConfig, DataRootError> 
 }
 
 /// Load `<data_root>/config.json` or create it on first run using `host_device_id`
-/// only when `config.json` does not exist yet.
+/// when a device identity needs to be initialized.
 pub fn load_or_create_config_with(
     path: &Path,
     host_device_id: impl FnOnce() -> Option<String>,
 ) -> Result<ProxyConfig, DataRootError> {
     let config_path = path.join("config.json");
 
-    if config_path.exists() {
+    let config = if config_path.exists() {
         let content = fs::read_to_string(&config_path)
             .map_err(|e| DataRootError::Other(format!("Failed to read config.json: {}", e)))?;
         let mut config: ProxyConfig = serde_json::from_str(&content)
@@ -363,29 +365,33 @@ pub fn load_or_create_config_with(
             "https://eden.theproxycompany.com",
             "https://proxy.theproxycompany.com",
         ];
-        let trimmed = config.sync.base_url.trim_end_matches('/').to_string();
-        if stale_hosts.contains(&trimmed.as_str()) {
-            let replacement = default_sync_base_url();
-            tracing::info!(
-                from = %config.sync.base_url,
-                to = %replacement,
-                "Migrating stale sync.base_url in config.json"
-            );
-            config.sync.base_url = replacement;
-            if let Ok(serialized) = serde_json::to_string_pretty(&config) {
-                let _ = fs::write(&config_path, serialized);
+        let stale_host = stale_hosts.contains(&config.sync.base_url.trim_end_matches('/'));
+        let missing_id = config.device_id.trim().is_empty();
+        let missing_date = config.created_at.trim().is_empty();
+        if !(stale_host || missing_id || missing_date) {
+            return Ok(config);
+        }
+        if missing_id || missing_date {
+            let defaults = ProxyConfig::new_first_run_with(host_device_id);
+            if missing_id {
+                config.device_id = defaults.device_id;
+            }
+            if missing_date {
+                config.created_at = defaults.created_at;
             }
         }
-
-        Ok(config)
+        if stale_host {
+            config.sync.base_url = default_sync_base_url();
+        }
+        config
     } else {
-        let config = ProxyConfig::new_first_run_with(host_device_id);
-        let content = serde_json::to_string_pretty(&config)
-            .map_err(|e| DataRootError::Other(format!("Failed to serialize config: {}", e)))?;
-        fs::write(&config_path, content)
-            .map_err(|e| DataRootError::Other(format!("Failed to write config.json: {}", e)))?;
-        Ok(config)
-    }
+        ProxyConfig::new_first_run_with(host_device_id)
+    };
+    let content = serde_json::to_string_pretty(&config)
+        .map_err(|e| DataRootError::Other(format!("Failed to serialize config: {}", e)))?;
+    fs::write(config_path, content)
+        .map_err(|e| DataRootError::Other(format!("Failed to write config.json: {}", e)))?;
+    Ok(config)
 }
 
 pub fn is_first_run(data_dir: &str) -> bool {
