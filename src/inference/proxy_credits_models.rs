@@ -42,9 +42,7 @@ pub fn strip_openrouter_tier_suffix(value: &str) -> &str {
     let trimmed = value.trim();
     for suffix in [":free", ":extended"] {
         if trimmed.len() > suffix.len()
-            && trimmed
-                .get(trimmed.len() - suffix.len()..)
-                .is_some_and(|end| end.eq_ignore_ascii_case(suffix))
+            && trimmed[trimmed.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
         {
             return &trimmed[..trimmed.len() - suffix.len()];
         }
@@ -97,35 +95,6 @@ fn is_bare_model_version_slug(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
-pub fn is_excluded_from_proxy_credits(value: &str) -> bool {
-    use std::sync::LazyLock;
-    static ALLOWED: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r"^gpt-6[.p-][23]-astra$").unwrap());
-    static EXCLUDED: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"^(?:gpt-[-._a-z0-9]*-astra|claude-fable)[-._a-z0-9]*$").unwrap()
-    });
-    let trimmed = value.trim();
-    let unprefixed = trimmed
-        .get(..MODEL_PREFIX.len())
-        .filter(|prefix| prefix.eq_ignore_ascii_case(MODEL_PREFIX))
-        .map_or(trimmed, |_| &trimmed[MODEL_PREFIX.len()..]);
-    let slug = strip_openrouter_tier_suffix(unprefixed)
-        .rsplit(['/', ':'])
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    !ALLOWED.is_match(&slug) && EXCLUDED.is_match(&slug)
-}
-
-fn ensure_allowed_on_proxy_credits(raw: &str, qualified: &str) -> Result<String, InferenceError> {
-    if is_excluded_from_proxy_credits(raw) || is_excluded_from_proxy_credits(qualified) {
-        return Err(InferenceError::InvalidRequest(format!(
-            "Model '{raw}' requires your own native subscription or dedicated provider API key and is not offered on Proxy Credits"
-        )));
-    }
-    Ok(qualified.to_string())
-}
-
 /// Provider qualification is explicit and independent of any supplier API key.
 /// The service checks the exact model against its live Proxy Credits catalog.
 pub fn qualified_model(model: &ModelId) -> Result<String, InferenceError> {
@@ -150,9 +119,6 @@ pub fn qualified_model(model: &ModelId) -> Result<String, InferenceError> {
             model.name
         )));
     }
-    if is_excluded_from_proxy_credits(raw_name) {
-        return ensure_allowed_on_proxy_credits(&model.name, raw_name);
-    }
     if let Some(hint) = model
         .proxy_credits_model
         .as_ref()
@@ -163,19 +129,16 @@ pub fn qualified_model(model: &ModelId) -> Result<String, InferenceError> {
             || is_qualified_fal_model(hinted)
             || (is_bare_model_version_slug(hinted) && !is_dated_claude_snapshot(hinted))
         {
-            return ensure_allowed_on_proxy_credits(&model.name, hinted);
+            return Ok(hinted.to_string());
         }
     }
     let name = strip_openrouter_tier_suffix(raw_name);
     if let Some((provider, native)) = name.split_once('/') {
         if is_qualified_cloud_model(name) {
-            return ensure_allowed_on_proxy_credits(
-                &model.name,
-                &canonical_model(provider, native)?,
-            );
+            return canonical_model(provider, native);
         }
         if is_qualified_fal_model(name) {
-            return ensure_allowed_on_proxy_credits(&model.name, &format!("fal-ai/{native}"));
+            return Ok(format!("fal-ai/{native}"));
         }
         return Err(InferenceError::InvalidRequest(format!(
             "Model '{}' has no Proxy Credits model mapping",
@@ -237,7 +200,7 @@ pub fn qualified_model(model: &ModelId) -> Result<String, InferenceError> {
             }
         });
     if let Some(provider) = provider {
-        return ensure_allowed_on_proxy_credits(&model.name, &canonical_model(provider, name)?);
+        return canonical_model(provider, name);
     }
     if model.auth_provider.as_deref().is_some_and(|auth| {
         matches!(
@@ -246,7 +209,7 @@ pub fn qualified_model(model: &ModelId) -> Result<String, InferenceError> {
         )
     }) && is_bare_model_version_slug(name)
     {
-        return ensure_allowed_on_proxy_credits(&model.name, name);
+        return Ok(name.to_string());
     }
     Err(InferenceError::InvalidRequest(format!(
         "Model '{}' has no Proxy Credits model mapping",
@@ -375,10 +338,7 @@ pub fn with_registry_openrouter_selection(
     if model.proxy_credits_model.is_none() {
         if let Some(raw_or_id) = openrouter_id.map(str::trim).filter(|id| !id.is_empty()) {
             let stripped = strip_openrouter_tier_suffix(raw_or_id);
-            if is_qualified_cloud_model(stripped)
-                && !is_excluded_from_proxy_credits(stripped)
-                && !is_excluded_from_proxy_credits(logical_id)
-            {
+            if is_qualified_cloud_model(stripped) {
                 model.proxy_credits_model = Some(types::ProxyCreditsModelHint {
                     api_model_id: model.name.clone(),
                     stripe_model_id: stripped.to_string(),
@@ -394,8 +354,6 @@ pub fn with_registry_openrouter_selection(
             if let Some(stripe_model_id) = candidate.filter(|id| {
                 (is_qualified_cloud_model(id) || is_bare_model_version_slug(id))
                     && !is_dated_claude_snapshot(id)
-                    && !is_excluded_from_proxy_credits(id)
-                    && !is_excluded_from_proxy_credits(logical)
             }) {
                 model.proxy_credits_model = Some(types::ProxyCreditsModelHint {
                     api_model_id: model.name.clone(),
@@ -459,25 +417,4 @@ pub fn paid_model(model: &ModelId) -> Result<ModelId, InferenceError> {
     paid.endpoint = None;
     paid.fallback_route = None;
     Ok(paid)
-}
-
-#[cfg(test)]
-mod gpt_6_3_astra_tests {
-    use super::is_excluded_from_proxy_credits;
-
-    #[test]
-    fn allows_gpt_6_2_and_6_3_astra_on_proxy_credits() {
-        assert!(!is_excluded_from_proxy_credits("gpt-6.2-astra"));
-        assert!(!is_excluded_from_proxy_credits(
-            "proxy-credits:openai/gpt-6.2-astra"
-        ));
-        assert!(!is_excluded_from_proxy_credits("gpt-6.3-astra"));
-        assert!(!is_excluded_from_proxy_credits("gpt-6-3-astra"));
-        assert!(!is_excluded_from_proxy_credits(
-            "proxy-credits:openai/gpt-6.3-astra"
-        ));
-        assert!(is_excluded_from_proxy_credits("gpt-6-astra"));
-        assert!(is_excluded_from_proxy_credits("gpt-6.3-astra-pro"));
-        assert!(is_excluded_from_proxy_credits("claude-fable-5-2"));
-    }
 }
