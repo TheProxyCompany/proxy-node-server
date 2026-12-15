@@ -89,7 +89,7 @@ pub(super) fn failed_event(event: &ResponseEvent) -> bool {
             p.response
                 .incomplete_details
                 .as_ref()
-                .and_then(|d| d.reason.as_deref()),
+                .map(|d| d.reason.as_str()),
             Some("max_output_tokens" | "length" | "content_filter")
         ),
         _ => false,
