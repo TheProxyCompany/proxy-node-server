@@ -387,11 +387,23 @@ pub fn load_or_create_config_with(
     } else {
         ProxyConfig::new_first_run_with(host_device_id)
     };
-    let content = serde_json::to_string_pretty(&config)
-        .map_err(|e| DataRootError::Other(format!("Failed to serialize config: {}", e)))?;
-    fs::write(config_path, content)
-        .map_err(|e| DataRootError::Other(format!("Failed to write config.json: {}", e)))?;
+    write_config_atomic(path, &config)?;
     Ok(config)
+}
+
+pub fn write_config_atomic(data_dir: &Path, config: &ProxyConfig) -> Result<(), DataRootError> {
+    use std::io::Write;
+
+    let bytes = serde_json::to_vec_pretty(config)
+        .map_err(|error| DataRootError::Other(format!("Failed to serialize config: {error}")))?;
+    let write = || -> std::io::Result<()> {
+        let mut file = tempfile::NamedTempFile::new_in(data_dir)?;
+        file.write_all(&bytes)?;
+        file.as_file().sync_all()?;
+        file.persist(data_dir.join("config.json"))?;
+        Ok(())
+    };
+    write().map_err(|error| DataRootError::Other(format!("Failed to write config.json: {error}")))
 }
 
 pub fn is_first_run(data_dir: &str) -> bool {
