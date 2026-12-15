@@ -415,7 +415,7 @@ pub(super) async fn handle_response_request(
             if let Some(mut payload) = native {
                 let choice = build_responses_choice(&response, &payload["output"]);
                 payload["choices"] = json!([choice]);
-                if response.status == OutputStatus::Failed {
+                if output::failed_response(&response) {
                     output::annotate_error(&mut payload, seat.routes());
                 }
                 return Json(payload).into_response();
@@ -460,7 +460,7 @@ pub(super) async fn handle_response_request(
                     object.insert("reasoning".to_string(), reasoning_payload);
                 }
             }
-            if response.status == OutputStatus::Failed {
+            if output::failed_response(&response) {
                 output::annotate_error(&mut payload, seat.routes());
             }
             Json(payload).into_response()
