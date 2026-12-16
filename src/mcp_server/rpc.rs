@@ -232,18 +232,7 @@ async fn handle_tools_call(
         }
     };
     call.grant = grant;
-    call.caller = if matches!(caller, ToolCaller::Agent)
-        && state.surface.name() == "proxy"
-        && call.name == "proxy_make_move"
-        && participant_id.is_some()
-        && state
-            .surface
-            .participant_may_call(participant_id.as_deref(), grant, "proxy_make_move")
-    {
-        ToolCaller::Owner
-    } else {
-        caller
-    };
+    call.caller = caller;
 
     if !state
         .surface
