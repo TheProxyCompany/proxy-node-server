@@ -1,9 +1,6 @@
-//! Client for speaking to another person's `<name>.proxy.ing` address over OAuth 2.1 + PKCE
-//! and the `/client/v1/*` thread/agent routes.
-
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
 const UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
@@ -11,296 +8,11 @@ const UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'.')
     .remove(b'~');
 use rand_core::{OsRng, RngCore};
-use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use super::*;
 use crate::identity::encode_hex;
-
-pub const AVATAR_TINTABLE_HEADER: &str = "x-proxy-avatar-tintable";
-pub const MAX_AVATAR_BYTES: usize = 4 * 1024 * 1024;
-const NO_SUCH_CLIENT: &str = "No client with that client_id has registered here";
-const READ_AT_MOST: usize = 64 * 1024;
-
-#[derive(Debug, thiserror::Error)]
-pub enum ClientError {
-    #[error("the address no longer admits this connection")]
-    Unauthorized,
-    #[error("{status} from the address: {body}")]
-    Refused { status: u16, body: String },
-    #[error("{0}")]
-    Unreachable(String),
-    #[error("{0}")]
-    Transport(String),
-}
-
-fn edge_offline(status: u16) -> bool {
-    matches!(status, 502..=504 | 520..=530)
-}
-
-impl ClientError {
-    pub fn is_unreachable(&self) -> bool {
-        match self {
-            Self::Unreachable(_) => true,
-            Self::Refused { status, .. } => edge_offline(*status),
-            Self::Unauthorized | Self::Transport(_) => false,
-        }
-    }
-
-    pub fn is_missing_route(&self) -> bool {
-        matches!(self, Self::Refused { status: 404, .. })
-    }
-
-    pub fn is_refusal(&self) -> bool {
-        match self {
-            Self::Refused { status, .. } => {
-                (400..500).contains(status) && !matches!(status, 408 | 429)
-            }
-            Self::Unauthorized => true,
-            Self::Unreachable(_) | Self::Transport(_) => false,
-        }
-    }
-
-    pub fn is_unknown_client(&self) -> bool {
-        matches!(self, Self::Refused { status: 400, body } if body.contains(NO_SUCH_CLIENT))
-    }
-
-    pub fn plainly(&self) -> String {
-        match self {
-            Self::Refused { status, body } => match readable(body) {
-                Some(said) => format!("the address answered {status}: {said}"),
-                None => format!("the address answered {status}"),
-            },
-            other => other.to_string(),
-        }
-    }
-}
-
-fn readable(body: &str) -> Option<String> {
-    let body = body
-        .char_indices()
-        .nth(READ_AT_MOST)
-        .map_or(body, |(end, _)| &body[..end]);
-    let body = body.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
-    if body.is_empty() {
-        return None;
-    }
-    let said = if body.starts_with('<') {
-        page_words(body)?
-    } else if let Ok(Value::Object(answer)) = serde_json::from_str::<Value>(body) {
-        let said = ["error_description", "error", "message"]
-            .iter()
-            .find_map(|key| answer.get(*key).and_then(Value::as_str))?;
-        one_line(said)
-    } else {
-        one_line(body)
-    };
-    (!said.is_empty()).then(|| said.chars().take(160).collect())
-}
-
-fn page_words(page: &str) -> Option<String> {
-    let (heading, rest) = element_text(page, "h1").or_else(|| element_text(page, "title"))?;
-    let message = element_text(rest, "p")
-        .map(|(message, _)| message)
-        .unwrap_or_default();
-    let said = match (heading.is_empty(), message.is_empty()) {
-        (_, true) => heading,
-        (true, false) => message,
-        (false, false) => format!("{}. {message}", heading.trim_end_matches('.')),
-    };
-    (!said.is_empty()).then_some(said)
-}
-
-fn element_text<'a>(html: &'a str, tag: &str) -> Option<(String, &'a str)> {
-    let lower = html.to_ascii_lowercase();
-    let open = format!("<{tag}");
-    let close = format!("</{tag}>");
-    let mut from = 0;
-    let inner = loop {
-        let after = from + lower[from..].find(&open)? + open.len();
-        if lower[after..].starts_with(|c: char| c == '>' || c.is_ascii_whitespace()) {
-            break after + lower[after..].find('>')? + 1;
-        }
-        from = after;
-    };
-    let end = inner + lower[inner..].find(&close)?;
-    Some((words(&html[inner..end]), &html[end + close.len()..]))
-}
-
-fn words(fragment: &str) -> String {
-    let mut text = String::with_capacity(fragment.len());
-    let mut in_tag = false;
-    for c in fragment.chars() {
-        match c {
-            '<' => in_tag = true,
-            '>' if in_tag => {
-                in_tag = false;
-                text.push(' ');
-            }
-            _ if in_tag => {}
-            _ => text.push(c),
-        }
-    }
-    one_line(
-        &text
-            .replace("&quot;", "\"")
-            .replace("&#39;", "'")
-            .replace("&amp;", "&"),
-    )
-}
-
-fn one_line(text: &str) -> String {
-    let kept: String = text
-        .chars()
-        .filter(|&c| !is_direction_mark(c))
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    kept.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn is_direction_mark(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-    )
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Asked {
-    pub ask_id: String,
-    pub verifier: String,
-    pub state: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AskProgress {
-    Waiting,
-    LetIn(String),
-    Refused,
-    Gone,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
-pub struct Redirect {
-    pub code: String,
-    pub state: Option<String>,
-    pub iss: Option<String>,
-    pub client_id: Option<String>,
-}
-
-impl Redirect {
-    pub fn parse(url: &str) -> Option<Self> {
-        let query = url.split_once('?')?.1;
-        let query = query.split('#').next().unwrap_or("");
-        let mut redirect = Redirect::default();
-        for pair in query.split('&') {
-            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
-            let value = percent_decode_str(value).decode_utf8().ok()?.into_owned();
-            match name {
-                "code" => redirect.code = value,
-                "state" => redirect.state = Some(value),
-                "iss" => redirect.iss = Some(value),
-                "client_id" => redirect.client_id = Some(value),
-                _ => {}
-            }
-        }
-        (!redirect.code.is_empty()).then_some(redirect)
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct IssuedToken {
-    pub access_token: String,
-    pub scope: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct RemoteItem {
-    #[serde(default)]
-    pub id: Option<String>,
-    pub sequence_number: i64,
-    #[serde(default)]
-    pub role: Option<String>,
-    pub item_type: String,
-    #[serde(default)]
-    pub author_id: Option<String>,
-    #[serde(default)]
-    pub author_display_name: Option<String>,
-    #[serde(default)]
-    pub content: Option<String>,
-    #[serde(default)]
-    pub metadata: Option<String>,
-}
-
-impl RemoteItem {
-    pub fn is_assistant_message(&self) -> bool {
-        self.role.as_deref() == Some("assistant") && self.item_type == "message"
-    }
-
-    pub fn is_user_message(&self) -> bool {
-        self.role.as_deref() == Some("user") && self.item_type == "message"
-    }
-
-    pub fn is_passive_mirror(&self) -> bool {
-        self.metadata_json()
-            .and_then(|v| v.get("passive_mirror").and_then(serde_json::Value::as_bool))
-            == Some(true)
-    }
-
-    pub fn is_error_item(&self) -> bool {
-        if self.item_type == "error" {
-            return true;
-        }
-        self.metadata_json().is_some_and(|v| {
-            v.get("system_kind").and_then(serde_json::Value::as_str) == Some("error")
-        })
-    }
-
-    pub fn source_message_id(&self) -> Option<String> {
-        self.metadata_json()
-            .and_then(|v| {
-                v.get("source_message_id")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-            })
-            .filter(|s| !s.is_empty())
-    }
-
-    fn metadata_json(&self) -> Option<serde_json::Value> {
-        self.metadata
-            .as_deref()
-            .and_then(|raw| serde_json::from_str(raw).ok())
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Avatar {
-    pub bytes: Vec<u8>,
-    pub extension: &'static str,
-    pub tintable: bool,
-}
-
-pub fn is_loopback(base_url: &str) -> bool {
-    let Some(rest) = base_url.strip_prefix("http://") else {
-        return false;
-    };
-    let authority = rest.split(['/', '?']).next().unwrap_or("");
-    let host = authority
-        .rsplit_once(':')
-        .filter(|(_, port)| port.chars().all(|c| c.is_ascii_digit()))
-        .map_or(authority, |(host, _)| host);
-    matches!(host, "127.0.0.1" | "localhost" | "[::1]")
-}
-
-pub fn base_url_is_allowed(base_url: &str, address: &str) -> bool {
-    if base_url.contains(char::is_whitespace) || base_url.contains('#') {
-        return false;
-    }
-    if base_url == format!("https://{address}.proxy.ing") {
-        return true;
-    }
-    is_loopback(base_url) && !base_url.trim_start_matches("http://").contains('/')
-}
 
 fn http() -> Result<reqwest::Client, ClientError> {
     reqwest::Client::builder()
@@ -436,7 +148,7 @@ pub async fn ask_signed(
         Some(word) => format!("{scope} {word}"),
         None => scope.to_string(),
     };
-    let enc = |s: &str| utf8_percent_encode(s, NON_ALPHANUMERIC).to_string();
+    let enc = |s: &str| utf8_percent_encode(s, UNRESERVED).to_string();
     let path = format!(
         "/oauth/authorize?response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&code_challenge={}&code_challenge_method=S256",
         enc(client_id),
@@ -464,7 +176,7 @@ pub async fn ask_signed(
 }
 
 pub async fn poll(base_url: &str, ask_id: &str) -> Result<AskProgress, ClientError> {
-    let encoded = utf8_percent_encode(ask_id, NON_ALPHANUMERIC);
+    let encoded = utf8_percent_encode(ask_id, UNRESERVED);
     let (status, body) = send(request(
         reqwest::Method::GET,
         base_url,
@@ -505,10 +217,10 @@ pub async fn redeem(
 ) -> Result<IssuedToken, ClientError> {
     let body_form = format!(
         "grant_type=authorization_code&code={}&redirect_uri={}&client_id={}&code_verifier={}",
-        utf8_percent_encode(code, NON_ALPHANUMERIC),
-        utf8_percent_encode(redirect_uri, NON_ALPHANUMERIC),
-        utf8_percent_encode(client_id, NON_ALPHANUMERIC),
-        utf8_percent_encode(verifier, NON_ALPHANUMERIC),
+        utf8_percent_encode(code, UNRESERVED),
+        utf8_percent_encode(redirect_uri, UNRESERVED),
+        utf8_percent_encode(client_id, UNRESERVED),
+        utf8_percent_encode(verifier, UNRESERVED),
     );
     let (status, body) = send(
         request(reqwest::Method::POST, base_url, "/oauth/token")?
@@ -538,7 +250,7 @@ pub async fn redeem(
 }
 
 pub async fn revoke(base_url: &str, token: &str) -> Result<(), ClientError> {
-    let body_form = format!("token={}", utf8_percent_encode(token, NON_ALPHANUMERIC));
+    let body_form = format!("token={}", utf8_percent_encode(token, UNRESERVED));
     let (status, body) = send(
         request(reqwest::Method::POST, base_url, "/oauth/revoke")?
             .header("content-type", "application/x-www-form-urlencoded")
@@ -604,6 +316,34 @@ pub async fn send_message(
     client_data(status, &body).map(|_| ())
 }
 
+pub async fn send_passive_message(
+    base_url: &str,
+    token: &str,
+    thread_id: &str,
+    author_display_name: &str,
+    role: &str,
+    content: &str,
+) -> Result<(), ClientError> {
+    let payload = json!({
+        "passive": true,
+        "passive_content": content,
+        "author_display_name": author_display_name,
+        "role": role,
+    });
+    let encoded = utf8_percent_encode(thread_id, UNRESERVED);
+    let (status, body) = send(bearer(
+        request(
+            reqwest::Method::POST,
+            base_url,
+            &format!("/client/v1/threads/{encoded}/messages"),
+        )?
+        .json(&payload),
+        token,
+    ))
+    .await?;
+    client_data(status, &body).map(|_| ())
+}
+
 pub async fn queue_idle(base_url: &str, token: &str, thread_id: &str) -> Result<bool, ClientError> {
     let encoded = utf8_percent_encode(thread_id, UNRESERVED);
     let (status, body) = send(bearer(
@@ -621,26 +361,46 @@ pub async fn queue_idle(base_url: &str, token: &str, thread_id: &str) -> Result<
         .unwrap_or(false))
 }
 
-pub async fn messages_after(
+pub async fn messages_page_after(
     base_url: &str,
     token: &str,
     thread_id: &str,
     after: i64,
-) -> Result<Vec<RemoteItem>, ClientError> {
+    after_id: Option<&str>,
+) -> Result<RemoteMessagesPage, ClientError> {
     let encoded = utf8_percent_encode(thread_id, UNRESERVED);
-    let (status, body) = send(bearer(
-        request(
-            reqwest::Method::GET,
-            base_url,
-            &format!("/client/v1/threads/{encoded}/messages?after={after}&limit=500"),
-        )?,
-        token,
-    ))
-    .await?;
-    let data = client_data(status, &body)?;
-    let items = data.get("items").cloned().unwrap_or_else(|| json!([]));
-    serde_json::from_value(items)
-        .map_err(|error| ClientError::Transport(format!("unreadable items: {error}")))
+    let path = format!("/client/v1/threads/{encoded}/messages?after={after}&limit=500");
+    let builder = request(reqwest::Method::GET, base_url, &path)?;
+    let (status, body) = send(bearer(builder.query(&[("after_id", after_id)]), token)).await?;
+    serde_json::from_value(client_data(status, &body)?)
+        .map_err(|error| ClientError::Transport(format!("unreadable message page: {error}")))
+}
+
+pub async fn messages_after(
+    base_url: &str,
+    token: &str,
+    thread_id: &str,
+    mut after: i64,
+) -> Result<Vec<RemoteItem>, ClientError> {
+    let mut after_id = None;
+    let mut items = Vec::new();
+    loop {
+        let page =
+            messages_page_after(base_url, token, thread_id, after, after_id.as_deref()).await?;
+        items.extend(page.items);
+        if !page.has_more {
+            return Ok(items);
+        }
+        if page.next_cursor_id.as_deref().is_none_or(str::is_empty)
+            || (page.next_cursor, page.next_cursor_id.as_deref()) <= (after, after_id.as_deref())
+        {
+            return Err(ClientError::Transport(
+                "message page has no advancing continuation cursor".into(),
+            ));
+        }
+        after = page.next_cursor;
+        after_id = page.next_cursor_id;
+    }
 }
 
 pub async fn agent_avatar(
@@ -713,7 +473,3 @@ pub async fn agent_avatar(
         tintable,
     }))
 }
-
-#[cfg(test)]
-#[path = "address_client_tests.rs"]
-mod tests;
