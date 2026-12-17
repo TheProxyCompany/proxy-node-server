@@ -15,6 +15,7 @@ mod projection_wakes;
 mod replay;
 mod replay_jobs;
 mod row;
+mod subagent_archive;
 
 use std::time::Duration;
 
@@ -31,7 +32,7 @@ pub use projection::{
     enqueue_pending_wakes, has_pending_background_work, has_pending_row_projection_work,
     record_projection_covered,
 };
-pub use row::{DEVICE_LOCAL_TABLES, thread_conversation_id, write_row_for_test};
+pub use row::thread_conversation_id;
 
 /// Host database callbacks separating pure SQLite row replication from host
 /// application caches, UI event buses, and party runtime lifecycle.
@@ -98,6 +99,8 @@ pub trait RowSyncHost {
     -> Result<Self::CloseGuard, String>;
 
     fn release_conversation_close(&self, guard: &Self::CloseGuard);
+
+    fn is_conversation_closing(&self, conversation_id: &str) -> bool;
 
     fn request_row_reconcile(&self);
 
@@ -188,13 +191,12 @@ pub(crate) struct ReplayRetirement {
     pub(crate) envelope: Vec<u8>,
     pub(crate) attempts: i64,
     pub(crate) claimed_until: i64,
-    pub(crate) suppressed: bool,
 }
 
 pub(crate) enum ReplayProjection {
+    Refused,
     Projected {
         applied: bool,
-        suppressed: bool,
         materialized: ProxyDbOp,
     },
     Waiting,
