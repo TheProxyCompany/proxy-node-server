@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 pub use crate::address_client::{
     AVATAR_TINTABLE_HEADER, AskProgress, Asked, Avatar, ClientError, IssuedToken, MAX_AVATAR_BYTES,
-    Redirect, RemoteItem, base_url_is_allowed, is_loopback,
+    Redirect, RemoteAttachment, RemoteItem, base_url_is_allowed, is_loopback,
 };
 
 const READ_AT_MOST: usize = 64 * 1024;
@@ -280,16 +280,21 @@ pub async fn create_thread(
     party_title: &str,
     agent: &str,
     message: &str,
+    attachments: &[RemoteAttachment],
 ) -> Result<String, ClientError> {
+    let mut payload = json!({
+        "title": title,
+        "party_title": party_title,
+        "kind": "direct",
+        "participant": {"agent_id": agent},
+        "message": message,
+        "worksite": "none",
+    });
+    if !attachments.is_empty() {
+        payload["attachments"] = super::address_client::attachments_payload(attachments);
+    }
     let (status, body) = send(bearer(
-        request(reqwest::Method::POST, base_url, "/client/v1/threads")?.json(&json!({
-            "title": title,
-            "party_title": party_title,
-            "kind": "direct",
-            "participant": {"agent_id": agent},
-            "message": message,
-            "worksite": "none",
-        })),
+        request(reqwest::Method::POST, base_url, "/client/v1/threads")?.json(&payload),
         token,
     ))
     .await?;
@@ -306,8 +311,12 @@ pub async fn send_message(
     thread_id: &str,
     content: &str,
     party_title: Option<&str>,
+    attachments: &[RemoteAttachment],
 ) -> Result<(), ClientError> {
     let mut payload = json!({"content": content});
+    if !attachments.is_empty() {
+        payload["attachments"] = super::address_client::attachments_payload(attachments);
+    }
     if let Some(title) = party_title {
         payload["party_title"] = json!(title);
     }

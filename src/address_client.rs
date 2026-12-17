@@ -2,7 +2,7 @@
 //! and the `/client/v1/*` thread/agent routes.
 
 use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 
 const UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC
@@ -11,7 +11,7 @@ const UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'.')
     .remove(b'~');
 use rand_core::{OsRng, RngCore};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -214,6 +214,49 @@ pub struct IssuedToken {
     pub scope: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct RemoteAttachment {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub mime_type: Option<String>,
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(
+        default,
+        rename = "data_base64",
+        deserialize_with = "decode_attachment_data"
+    )]
+    pub data: Vec<u8>,
+}
+
+fn decode_attachment_data<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let encoded = Option::<String>::deserialize(deserializer)?;
+    encoded.map_or_else(
+        || Ok(Vec::new()),
+        |encoded| STANDARD.decode(encoded).map_err(serde::de::Error::custom),
+    )
+}
+
+pub(crate) fn attachments_payload(attachments: &[RemoteAttachment]) -> Value {
+    Value::Array(
+        attachments
+            .iter()
+            .map(|attachment| {
+                json!({
+                    "kind": attachment.kind,
+                    "mime_type": attachment.mime_type,
+                    "filename": attachment.filename,
+                    "data_base64": STANDARD.encode(&attachment.data),
+                })
+            })
+            .collect(),
+    )
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct RemoteItem {
     pub sequence_number: i64,
@@ -222,6 +265,8 @@ pub struct RemoteItem {
     pub item_type: String,
     #[serde(default)]
     pub content: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<RemoteAttachment>,
 }
 
 impl RemoteItem {
@@ -516,16 +561,21 @@ pub async fn create_thread(
     party_title: &str,
     agent: &str,
     message: &str,
+    attachments: &[RemoteAttachment],
 ) -> Result<String, ClientError> {
+    let mut payload = json!({
+        "title": title,
+        "party_title": party_title,
+        "kind": "direct",
+        "participant": {"agent_id": agent},
+        "message": message,
+        "worksite": "none",
+    });
+    if !attachments.is_empty() {
+        payload["attachments"] = attachments_payload(attachments);
+    }
     let (status, body) = send(bearer(
-        request(reqwest::Method::POST, base_url, "/client/v1/threads")?.json(&json!({
-            "title": title,
-            "party_title": party_title,
-            "kind": "direct",
-            "participant": {"agent_id": agent},
-            "message": message,
-            "worksite": "none",
-        })),
+        request(reqwest::Method::POST, base_url, "/client/v1/threads")?.json(&payload),
         token,
     ))
     .await?;
@@ -542,8 +592,12 @@ pub async fn send_message(
     thread_id: &str,
     content: &str,
     party_title: Option<&str>,
+    attachments: &[RemoteAttachment],
 ) -> Result<(), ClientError> {
     let mut payload = json!({"content": content});
+    if !attachments.is_empty() {
+        payload["attachments"] = attachments_payload(attachments);
+    }
     if let Some(title) = party_title {
         payload["party_title"] = json!(title);
     }
@@ -669,4 +723,57 @@ pub async fn agent_avatar(
         extension,
         tintable,
     }))
+}
+
+#[cfg(test)]
+mod relay_attachment_tests {
+    use super::*;
+
+    const SYNTHETIC_PNG: &[u8] = b"\x89PNG\r\n\x1a\nsynthetic";
+
+    #[test]
+    fn remote_item_decodes_structured_image_bytes() {
+        let item: RemoteItem = serde_json::from_value(json!({
+            "sequence_number": 7,
+            "role": "assistant",
+            "item_type": "message",
+            "content": "image reply",
+            "attachments": [{
+                "kind": "image",
+                "mime_type": "image/png",
+                "filename": "synthetic.png",
+                "data_base64": STANDARD.encode(SYNTHETIC_PNG),
+            }],
+        }))
+        .unwrap();
+        assert!(item.is_assistant_message());
+        assert_eq!(item.attachments.len(), 1);
+        assert_eq!(item.attachments[0].data, SYNTHETIC_PNG);
+        assert_eq!(item.content.as_deref(), Some("image reply"));
+    }
+
+    #[test]
+    fn text_only_remote_item_has_no_attachments() {
+        let item: RemoteItem = serde_json::from_value(json!({
+            "sequence_number": 8,
+            "role": "user",
+            "item_type": "message",
+            "content": "plain text",
+        }))
+        .unwrap();
+        assert!(item.attachments.is_empty());
+        assert_eq!(item.content.as_deref(), Some("plain text"));
+    }
+
+    #[test]
+    fn invalid_remote_image_base64_is_visible() {
+        let error = serde_json::from_value::<RemoteItem>(json!({
+            "sequence_number": 9,
+            "role": "assistant",
+            "item_type": "message",
+            "attachments": [{"kind": "image", "data_base64": "%%%"}],
+        }))
+        .unwrap_err();
+        assert!(error.to_string().contains("Invalid symbol"), "{error}");
+    }
 }
