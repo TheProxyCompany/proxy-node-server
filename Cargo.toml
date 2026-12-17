@@ -34,9 +34,10 @@ node-host = ["discovery", "sqlite", "dep:async-stream", "dep:bytes", "dep:chrono
     "dep:futures", "dep:html2text", "dep:iana-time-zone", "dep:notify", "dep:once_cell", "dep:parking_lot",
     "dep:regex", "dep:serde_yaml", "dep:tokio-tungstenite",
     "dep:toml", "dep:tower", "dep:tower-http", "dep:unsafe-libyaml", "dep:urlencoding",
-    "dep:uuid", "dep:worktrunk"]
+    "dep:uuid", "dep:worktrunk", "dep:tempfile"]
 
 [dependencies]
+tempfile = { version = "3", optional = true }
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
 sha2 = "0.10"
 postcard = { version = "1", features = ["alloc"] }
