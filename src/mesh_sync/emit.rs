@@ -119,6 +119,12 @@ pub fn emit(
 ) -> Result<(), SqliteError> {
     let mut dependency_updates = Vec::new();
     for record in &batch.records {
+        if !super::reconcile_rows::remote_op_allowed(
+            record,
+            super::reconcile_rows::replicated_avatar_key,
+        ) {
+            continue;
+        }
         let payload = record
             .encode_bytes()
             .map_err(|e| SqliteError::Other(format!("encode proxydb op: {e}")))?;

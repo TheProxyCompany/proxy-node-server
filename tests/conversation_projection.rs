@@ -95,6 +95,9 @@ impl RowSyncHost for Peer {
         Ok(())
     }
     fn release_conversation_close(&self, _: &()) {}
+    fn is_conversation_closing(&self, _: &str) -> bool {
+        false
+    }
     fn request_row_reconcile(&self) {}
     fn after_row_committed(&self, _: &ProxyDbOp) {}
     fn notify_thread_updated(&self, _: &str) {}
@@ -371,23 +374,23 @@ fn projected_writes_preserve_transcript_stats_and_true_deletes_cascade() {
 fn unrelated_writes_do_not_access_conversation_state() {
     let identity = DeviceIdentity::generate();
     let mut peer = Peer::store();
-    peer.inner().db.execute_batch("DROP TABLE conversations; DROP TABLE oplog_db.conversation_images; CREATE TABLE receipts(id TEXT PRIMARY KEY,value INTEGER)").unwrap();
+    peer.inner().db.execute_batch("DROP TABLE conversations; DROP TABLE oplog_db.conversation_images; CREATE TABLE worksite_metadata(worksite_id TEXT PRIMARY KEY,state INTEGER)").unwrap();
     for index in 1..=1024 {
         let id = Scalar::Text(index.to_string());
         let op = ProxyDbOp {
-            table: "receipts".into(),
+            table: "worksite_metadata".into(),
             key: vec![KeyField {
-                col: "id".into(),
+                col: "worksite_id".into(),
                 val: id.clone(),
             }],
             mutation: Mutation::Upsert {
                 columns: vec![
                     Column {
-                        name: "id".into(),
+                        name: "worksite_id".into(),
                         value: id,
                     },
                     Column {
-                        name: "value".into(),
+                        name: "state".into(),
                         value: Scalar::Int(index),
                     },
                 ],
@@ -409,7 +412,7 @@ fn unrelated_writes_do_not_access_conversation_state() {
     assert_eq!(
         peer.inner()
             .db
-            .query_row("SELECT COUNT(*) FROM receipts", [], |row| row
+            .query_row("SELECT COUNT(*) FROM worksite_metadata", [], |row| row
                 .get::<_, i64>(0))
             .unwrap(),
         1024

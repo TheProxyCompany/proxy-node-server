@@ -36,6 +36,9 @@
 
 pub mod cursor;
 mod filters;
+mod policy;
+pub(crate) use policy::{remote_op_allowed, remote_writable_tables};
+pub use policy::{remote_write_allowed_kind, replicated_avatar_key, replicated_avatar_value};
 
 #[allow(unused_imports)]
 use super::op::{ProxyDbOpExt as _, ScalarSqlExt as _};
@@ -277,7 +280,7 @@ fn reconcile_row_page(
                             crate::sqlite::rows::write_row(
                                 conn,
                                 &repaired,
-                                super::store::DEVICE_LOCAL_TABLES,
+                                remote_writable_tables(),
                             )?;
                             if emit::material_image_matches(
                                 &columns,

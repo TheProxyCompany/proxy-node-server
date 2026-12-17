@@ -11,6 +11,7 @@ pub mod oplog_heads;
 pub mod presence;
 pub mod retention;
 pub mod store;
+pub mod subagent;
 
 pub use emit::{
     EXCLUDE_NONE, OpBatch, delete_covered_by_newest, device_local_columns, emit, image_matches,

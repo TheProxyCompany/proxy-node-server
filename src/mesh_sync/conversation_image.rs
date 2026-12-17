@@ -1,4 +1,4 @@
-use super::store::DEVICE_LOCAL_TABLES;
+use super::reconcile_rows::remote_writable_tables;
 use super::{Column, KeyField, Mutation, ProxyDbOp, ProxyDbOpExt, STORE_ID, Scalar};
 use crate::OrderKey;
 use crate::sqlite::{SqliteError, oplog, rows};
@@ -235,7 +235,7 @@ pub(crate) fn seed(conn: &Connection, id: &str) -> Result<(), SqliteError> {
     Ok(())
 }
 
-fn current(conn: &Connection, op: &ProxyDbOp, order: OrderKey) -> Result<Images, SqliteError> {
+fn identity(op: &ProxyDbOp) -> Result<&str, SqliteError> {
     let [
         KeyField {
             col,
@@ -254,6 +254,11 @@ fn current(conn: &Connection, op: &ProxyDbOp, order: OrderKey) -> Result<Images,
             "Conversation identity mismatch".into(),
         ));
     }
+    Ok(id)
+}
+
+fn current(conn: &Connection, op: &ProxyDbOp, order: OrderKey) -> Result<Images, SqliteError> {
+    let id = identity(op)?;
     match load(conn, id)? {
         Some(state) => Ok(state),
         None => initial_images(
@@ -265,17 +270,13 @@ fn current(conn: &Connection, op: &ProxyDbOp, order: OrderKey) -> Result<Images,
     }
 }
 
-pub(super) struct Prepared {
+struct Prepared {
     state: Images,
     mutation: Mutation,
     ready: bool,
 }
 
-pub(super) fn prepare(
-    conn: &Connection,
-    op: &ProxyDbOp,
-    order: OrderKey,
-) -> Result<Prepared, SqliteError> {
+fn prepare(conn: &Connection, op: &ProxyDbOp, order: OrderKey) -> Result<Prepared, SqliteError> {
     let mut state = current(conn, op, order)?;
     state.include(order, &op.mutation);
     let image = state
@@ -307,30 +308,27 @@ pub(super) fn record_local(
                 mutation: image,
                 ..op.clone()
             },
-            DEVICE_LOCAL_TABLES,
+            remote_writable_tables(),
         )?;
     }
     Ok(())
 }
 
-pub(super) fn write(
+/// Records `op` in its registers and replaces its mutation with the image
+/// they materialize. Returns whether that image has every required column.
+pub(super) fn project(
     conn: &Connection,
     op: &mut ProxyDbOp,
     order: OrderKey,
 ) -> Result<bool, SqliteError> {
-    prepare(conn, op, order)?.write(conn, op)
-}
-
-impl Prepared {
-    pub(super) fn write(self, conn: &Connection, op: &mut ProxyDbOp) -> Result<bool, SqliteError> {
-        save(conn, &op.row_pk(), &self.state)?;
-        op.mutation = self.mutation;
-        if self.ready {
-            rows::write_row(conn, op, DEVICE_LOCAL_TABLES)
-        } else {
-            Ok(false)
-        }
-    }
+    let Prepared {
+        state,
+        mutation,
+        ready,
+    } = prepare(conn, op, order)?;
+    save(conn, &op.row_pk(), &state)?;
+    op.mutation = mutation;
+    Ok(ready)
 }
 
 pub(super) fn would_close(
@@ -428,7 +426,10 @@ pub(super) fn fk_guard<'a>(
     op: &ProxyDbOp,
     order: OrderKey,
 ) -> Result<Option<rows::FkSuspendGuard<'a>>, SqliteError> {
-    let effective = if op.table == "conversations" && matches!(op.mutation, Mutation::Delete) {
+    let effective = if op.table == "conversations"
+        && matches!(op.mutation, Mutation::Delete)
+        && identity(op).is_ok()
+    {
         Some(prepare(conn, op, order)?.mutation)
     } else {
         None

@@ -59,6 +59,8 @@ fn sparse_party_rows_survive_reordering_cache_loss_and_compaction() {
             db.execute("DELETE FROM oplog_db.conversation_images", [])
                 .unwrap();
             if compact {
+                // The newest relay arrival is never compacted.
+                let tail_below = !std::ptr::eq(ops[2], &direct);
                 assert_eq!(
                     proxy_node_server::sqlite::retention::delete_row_below(
                         db,
@@ -69,7 +71,7 @@ fn sparse_party_rows_survive_reordering_cache_loss_and_compaction() {
                         None
                     )
                     .unwrap(),
-                    2
+                    2 - usize::from(tail_below)
                 );
                 db.execute("DELETE FROM oplog_db.conversation_images", [])
                     .unwrap();

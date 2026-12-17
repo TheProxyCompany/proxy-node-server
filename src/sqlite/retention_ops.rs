@@ -8,8 +8,8 @@ use super::SqliteError as GCError;
 use super::retention::{CompactionPolicy, DELETE_CHUNK};
 pub use super::retention_orphan::{OrphanOplogScan, orphan_oplog_candidates};
 use super::retention_pins::{
-    PinState, PinTables, chunk_pin_clauses, is_candidate_pinned, oplog_index_exists,
-    oplog_table_exists, store_head_op_ids, trim_upsert_head_payloads,
+    PinState, PinTables, chunk_pin_clauses, deletion_anchors, is_candidate_pinned,
+    oplog_index_exists, oplog_table_exists, store_head_op_ids, trim_upsert_head_payloads,
 };
 
 #[derive(Clone, Copy)]
@@ -243,7 +243,10 @@ pub fn delete_ops_chunk_with_floor(
         return Ok((0, 0));
     }
     let tables = PinTables::detect(conn)?;
-    let store_heads = store_head_op_ids(conn, &tables)?;
+    let anchors = deletion_anchors(conn, &tables)?;
+    let mut current_arrival = conn.prepare_cached(
+        "SELECT COALESCE((SELECT relay_seq FROM oplog_db.oplog_arrivals WHERE op_id = ?1), 0)",
+    )?;
     let mut total_deleted = 0usize;
     let mut total_bytes = 0u64;
     let mut max_floor = 0i64;
@@ -251,7 +254,11 @@ pub fn delete_ops_chunk_with_floor(
         let mut horizon_ids = Vec::new();
         let mut lww_ids = Vec::new();
         for (op_id, seq) in sub {
-            if store_heads.contains(op_id.as_bytes()) {
+            if anchors.contains(op_id.as_bytes())
+                || current_arrival
+                    .query_row([op_id.as_bytes().as_slice()], |row| row.get::<_, i64>(0))?
+                    != *seq
+            {
                 continue;
             }
             if *seq <= horizon_floor {
