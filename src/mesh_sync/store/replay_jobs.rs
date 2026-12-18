@@ -287,6 +287,12 @@ pub(super) fn defer_replay_job(
     reason: &str,
 ) -> Result<bool, SqliteError> {
     let retry_at = unix_millis().saturating_add(delay.as_millis().min(i64::MAX as u128) as i64);
+    // retry_at doubles as the claim token. A completed defer must disarm it.
+    let retry_at = if retry_at == claimed_until {
+        retry_at.checked_add(1).unwrap_or(i64::MAX - 1)
+    } else {
+        retry_at
+    };
     conn.prepare_cached(
         "UPDATE external_row_replay_queue
          SET retry_at = ?2, last_error = ?3, updated_at = datetime('now')
