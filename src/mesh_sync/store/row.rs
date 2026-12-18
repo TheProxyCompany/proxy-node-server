@@ -288,7 +288,7 @@ pub(super) fn write_row_if_newer(
     } else {
         op
     };
-    let applied = project(effective_op)?;
+    let applied = host.write_sanitized_row_if_newer_in_txn(conn, effective_op, order_key)?;
     if applied == RowWrite::Changed
         && op.table == "party_files"
         && let Some((party_id, path)) = op.row_pk().split_once('\u{1f}')

@@ -67,8 +67,8 @@ impl Drop for FkSuspendGuard<'_> {
     }
 }
 
-#[derive(Copy, Clone, PartialEq, Eq)]
-pub(crate) enum RowWrite {
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum RowWrite {
     Changed,
     Unchanged,
     Refused,

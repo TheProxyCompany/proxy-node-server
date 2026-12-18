@@ -23,6 +23,7 @@ use super::op::{Mutation, ORIGIN_REMOTE, ProxyDbOp, Scalar, store_id};
 use super::oplog;
 use crate::sqlite::{SqliteError, external_row_ids};
 
+pub use crate::sqlite::rows::RowWrite;
 pub use classify::{
     RemoteOpClassification, classify_remote_ops, completed_remote_op_ids,
     completion_classification_calls, record_verified_remote_ops_conn,
@@ -33,6 +34,20 @@ pub use projection::{
     record_projection_covered,
 };
 pub use row::thread_conversation_id;
+
+pub fn project_default_sanitized_row_if_newer(
+    conn: &rusqlite::Connection,
+    op: &ProxyDbOp,
+    order_key: crate::OrderKey,
+) -> Result<RowWrite, SqliteError> {
+    crate::sqlite::rows::project_row_if_newer(
+        conn,
+        super::op::STORE_ID,
+        op,
+        order_key,
+        crate::mesh_sync::reconcile_rows::remote_writable_tables(),
+    )
+}
 
 /// Host database callbacks separating pure SQLite row replication from host
 /// application caches, UI event buses, and party runtime lifecycle.
@@ -62,6 +77,15 @@ pub trait RowSyncHost {
     }
 
     fn is_replicated_app_config_key(&self, key: &str) -> bool;
+
+    fn write_sanitized_row_if_newer_in_txn(
+        &self,
+        conn: &rusqlite::Connection,
+        op: &ProxyDbOp,
+        order_key: crate::OrderKey,
+    ) -> Result<RowWrite, SqliteError> {
+        project_default_sanitized_row_if_newer(conn, op, order_key)
+    }
 
     fn on_party_file_written_in_txn(
         &self,
