@@ -23,6 +23,7 @@ use super::op::{Mutation, ORIGIN_REMOTE, ProxyDbOp, Scalar, store_id};
 use super::oplog;
 use crate::sqlite::{SqliteError, external_row_ids};
 
+pub use crate::sqlite::rows::RowWrite;
 pub use classify::{
     RemoteOpClassification, classify_remote_ops, completed_remote_op_ids,
     completion_classification_calls, record_verified_remote_ops_conn,
@@ -32,7 +33,6 @@ pub use projection::{
     enqueue_pending_wakes, has_pending_background_work, has_pending_row_projection_work,
     record_projection_covered,
 };
-pub use crate::sqlite::rows::RowWrite;
 pub use row::thread_conversation_id;
 
 pub fn project_default_sanitized_row_if_newer(
