@@ -30,6 +30,7 @@ use std::time::Duration;
 use crate::sqlite::SqliteError;
 use serde::Serialize;
 
+pub use completed::COMPLETED_OPERATION_RETENTION_HOURS;
 pub use envelope::{
     EnvelopeError, FireReject, FireStage, VerifiedFire, seal_fire_request, seal_signed_envelope,
     verify_fire_request, verify_signed_envelope,

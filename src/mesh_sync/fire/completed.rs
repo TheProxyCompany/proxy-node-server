@@ -8,7 +8,8 @@ use serde_json::Value;
 
 use super::unix_ms;
 
-const RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
+pub const COMPLETED_OPERATION_RETENTION_HOURS: i64 = 24;
+const RETENTION_MS: u64 = COMPLETED_OPERATION_RETENTION_HOURS as u64 * 60 * 60 * 1000;
 
 #[derive(Deserialize, Serialize)]
 struct Operation {

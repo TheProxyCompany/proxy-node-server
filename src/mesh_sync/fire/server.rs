@@ -215,31 +215,31 @@ where
             .map_err(FireStage::Dispatch.reject())?;
         let conversation_id = outcome.conversation_id;
         let local_hex = self.local.to_hex();
+        let executed_at = chrono::Utc::now().to_rfc3339();
+        let fired_at = (!outcome.isolated_spawn).then_some(executed_at.as_str());
+        let party_id = P::Db::party_definition_id(&definition);
+        if let Some(timestamp) = fired_at {
+            db.set_party_definition_fired(party_id, timestamp)
+                .map_err(FireStage::RecordFired.reject())?;
+        }
         let receipt = serde_json::json!({
             "conversation_id": conversation_id,
             "appended": outcome.appended,
             "title": db.conversation_title(&conversation_id),
-            "party_id": P::Db::party_definition_id(&definition),
+            "party_id": party_id,
+            "fired_at": fired_at,
             "device_id": local_hex,
             "requested_by": verified.sender.to_hex(),
         });
         if let Some(operation) = &operation {
             operation.complete(&receipt).map_err(ledger_error)?;
         }
-        if !outcome.isolated_spawn {
-            db.set_party_definition_fired(
-                P::Db::party_definition_id(&definition),
-                &chrono::Utc::now().to_rfc3339(),
-            )
-            .map_err(FireStage::RecordFired.reject())?;
-        }
         db.record_firing_receipt(
-            P::Db::party_definition_id(&definition),
+            party_id,
             "update",
             "Fired via mesh",
             &format!(
-                "Fired at {} on device {local_hex} (requested by device {}); session {conversation_id}.",
-                chrono::Utc::now().to_rfc3339(),
+                "Fired at {executed_at} on device {local_hex} (requested by device {}); session {conversation_id}.",
                 verified.sender.to_hex(),
             ),
         );
