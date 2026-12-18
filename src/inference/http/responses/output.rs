@@ -61,11 +61,13 @@ pub(super) fn responses_error_event(
     error_type: &str,
     status: Option<StatusCode>,
     message: &str,
+    routes: &[crate::inference::RouteFailure],
 ) -> axum::response::sse::Event {
     let mut error_obj = json!({
         "type": error_type,
         "message": message,
     });
+    crate::inference::http::json::name_routes(&mut error_obj, routes);
     let mut payload = json!({
         "type": "error",
         "code": error_type,
@@ -78,6 +80,86 @@ pub(super) fn responses_error_event(
     }
     payload["error"] = error_obj;
     crate::inference::http::sse_json_event("error", &payload).expect("serialize error event")
+}
+
+pub(in crate::inference::http) fn abnormal_incomplete(reason: Option<&str>) -> bool {
+    !matches!(
+        reason,
+        Some("max_output_tokens" | "length" | "content_filter")
+    )
+}
+
+pub(in crate::inference::http) fn incomplete_message(reason: Option<&str>) -> String {
+    format!(
+        "Upstream response incomplete ({})",
+        reason.unwrap_or("missing reason")
+    )
+}
+
+pub(in crate::inference::http) fn response_failure_message(response: &ResponseObject) -> String {
+    if let Some(message) = response
+        .error
+        .as_ref()
+        .map(|e| e.message.trim())
+        .filter(|s| !s.is_empty())
+    {
+        return message.to_owned();
+    }
+    if response.status == OutputStatus::Incomplete {
+        return incomplete_message(
+            response
+                .incomplete_details
+                .as_ref()
+                .map(|d| d.reason.as_str()),
+        );
+    }
+    "Response failed".to_owned()
+}
+
+pub(in crate::inference::http) fn failed_response(response: &ResponseObject) -> bool {
+    response.status == OutputStatus::Failed
+        || (response.status == OutputStatus::Incomplete
+            && abnormal_incomplete(
+                response
+                    .incomplete_details
+                    .as_ref()
+                    .map(|d| d.reason.as_str()),
+            ))
+}
+
+pub(super) fn failed_event(event: &ResponseEvent) -> bool {
+    match event {
+        ResponseEvent::Error(_) | ResponseEvent::ResponseFailed(_) => true,
+        ResponseEvent::ResponseIncomplete(p) => abnormal_incomplete(
+            p.response
+                .incomplete_details
+                .as_ref()
+                .map(|d| d.reason.as_str()),
+        ),
+        _ => false,
+    }
+}
+
+pub(super) fn annotate_error(mut payload: &mut Value, routes: &[crate::inference::RouteFailure]) {
+    if payload["response"].is_object() {
+        payload = &mut payload["response"];
+    }
+    if payload["error"].is_object() {
+        payload = &mut payload["error"];
+    }
+    crate::inference::http::json::name_routes(payload, routes);
+}
+
+pub(super) fn annotate_wire_error(
+    data: &str,
+    routes: &[crate::inference::RouteFailure],
+) -> Option<String> {
+    if routes.is_empty() {
+        return None;
+    }
+    let mut payload: Value = serde_json::from_str(data).ok()?;
+    annotate_error(&mut payload, routes);
+    serde_json::to_string(&payload).ok()
 }
 
 pub(crate) fn response_event_payload(event: ResponseEvent) -> Result<Value, serde_json::Error> {

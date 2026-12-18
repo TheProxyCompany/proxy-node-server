@@ -15,6 +15,7 @@ mod projection_wakes;
 mod replay;
 mod replay_jobs;
 mod row;
+mod subagent_archive;
 
 use std::time::Duration;
 
@@ -31,7 +32,22 @@ pub use projection::{
     enqueue_pending_wakes, has_pending_background_work, has_pending_row_projection_work,
     record_projection_covered,
 };
-pub use row::{DEVICE_LOCAL_TABLES, thread_conversation_id, write_row_for_test};
+pub use crate::sqlite::rows::RowWrite;
+pub use row::thread_conversation_id;
+
+pub fn project_default_sanitized_row_if_newer(
+    conn: &rusqlite::Connection,
+    op: &ProxyDbOp,
+    order_key: crate::OrderKey,
+) -> Result<RowWrite, SqliteError> {
+    crate::sqlite::rows::project_row_if_newer(
+        conn,
+        super::op::STORE_ID,
+        op,
+        order_key,
+        crate::mesh_sync::reconcile_rows::remote_writable_tables(),
+    )
+}
 
 /// Host database callbacks separating pure SQLite row replication from host
 /// application caches, UI event buses, and party runtime lifecycle.
@@ -67,14 +83,8 @@ pub trait RowSyncHost {
         conn: &rusqlite::Connection,
         op: &ProxyDbOp,
         order_key: crate::OrderKey,
-    ) -> Result<bool, SqliteError> {
-        crate::sqlite::rows::write_row_if_newer(
-            conn,
-            super::op::STORE_ID,
-            op,
-            order_key,
-            DEVICE_LOCAL_TABLES,
-        )
+    ) -> Result<RowWrite, SqliteError> {
+        project_default_sanitized_row_if_newer(conn, op, order_key)
     }
 
     fn on_party_file_written_in_txn(
@@ -95,6 +105,8 @@ pub trait RowSyncHost {
     -> Result<Self::CloseGuard, String>;
 
     fn release_conversation_close(&self, guard: &Self::CloseGuard);
+
+    fn is_conversation_closing(&self, conversation_id: &str) -> bool;
 
     fn request_row_reconcile(&self);
 
@@ -185,13 +197,12 @@ pub(crate) struct ReplayRetirement {
     pub(crate) envelope: Vec<u8>,
     pub(crate) attempts: i64,
     pub(crate) claimed_until: i64,
-    pub(crate) suppressed: bool,
 }
 
 pub(crate) enum ReplayProjection {
+    Refused,
     Projected {
         applied: bool,
-        suppressed: bool,
         materialized: ProxyDbOp,
     },
     Waiting,
