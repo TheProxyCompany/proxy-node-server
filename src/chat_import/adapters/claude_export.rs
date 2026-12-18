@@ -148,8 +148,9 @@ fn export_files_in(dir: &Path) -> Result<Vec<PathBuf>, String> {
             } else if !nested && matches!(lower.as_str(), "conversations.json" | "projects.json") {
                 0
             } else if !nested
-                && lower.ends_with(".zip")
-                && (lower.starts_with("conversations-") || lower.starts_with("projects-"))
+                && lower.strip_suffix(".zip").is_some_and(|stem| {
+                    matches!(stem.split('-').next(), Some("conversations" | "projects"))
+                })
             {
                 2
             } else {
