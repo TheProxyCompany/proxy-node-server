@@ -129,12 +129,20 @@ pub(crate) const CODEX_MESH_SPEC: ProxyDbAdapterSpec = ProxyDbAdapterSpec {
 #[derive(Default)]
 struct SourceTurns {
     turns: Vec<ImportedTurn>,
+    source_dates: Option<Vec<super::SourceTurnDates>>,
     earliest: Option<Duration>,
     latest: Option<Duration>,
     undated: Vec<usize>,
 }
 
 impl SourceTurns {
+    fn for_export(anonymous: bool) -> Self {
+        Self {
+            source_dates: anonymous.then(Vec::new),
+            ..Self::default()
+        }
+    }
+
     fn push(
         &mut self,
         role: String,
@@ -143,6 +151,11 @@ impl SourceTurns {
         updated: Option<Duration>,
     ) {
         let timestamp = created.max(updated);
+        if let Some(dates) = &mut self.source_dates {
+            dates.push(created.or(updated).zip(timestamp).map(|(origin, latest)| {
+                [origin, latest].map(|date| (date.as_secs(), date.subsec_nanos()))
+            }));
+        }
         if let Some(start) = created.or(updated) {
             self.earliest = Some(self.earliest.map_or(start, |prev| prev.min(start)));
             self.latest = self.latest.max(timestamp);

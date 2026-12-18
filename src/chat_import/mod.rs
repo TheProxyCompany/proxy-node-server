@@ -106,6 +106,8 @@ pub struct ImportedTurn {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConversationManifest {
     pub source_id: String,
+    #[serde(default)]
+    pub synthetic_source_id: bool,
     pub adapter_id: String,
     pub title: String,
     pub scope: String,
@@ -120,10 +122,29 @@ pub struct ConversationManifest {
     pub participants: Vec<String>,
 }
 
+pub type SourceTurnDates = Option<[(u64, u32); 2]>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportSnapshot {
+    pub fingerprint: String,
+    pub creation_nanos: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turn_dates: Vec<SourceTurnDates>,
+    pub unique_title_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub same_title_prefix_turns: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unique_prefix_turns: Option<usize>,
+}
+
 /// Full normalized conversation ready for agent memory ingestion.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportedConversation {
     pub source_id: String,
+    #[serde(default)]
+    pub synthetic_source_id: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import_snapshot: Option<ImportSnapshot>,
     pub adapter_id: String,
     pub title: String,
     pub scope: String,
@@ -140,52 +161,11 @@ pub struct ImportedConversation {
 }
 
 impl ImportedConversation {
-    /// Construct an [`ImportedConversation`] from turns, deriving message counts,
-    /// preview text, fallback title, and bounded timestamps automatically.
-    #[allow(clippy::too_many_arguments)]
-    pub fn from_turns(
-        source_id: String,
-        adapter_id: &str,
-        raw_title: Option<&str>,
-        default_title: &str,
-        scope: String,
-        created_at: u64,
-        updated_at: u64,
-        participants: Vec<String>,
-        turns: Vec<ImportedTurn>,
-    ) -> Self {
-        let min_ts = turns
-            .iter()
-            .map(|t| t.timestamp)
-            .filter(|&ts| ts > 0)
-            .min()
-            .unwrap_or(created_at);
-        let max_ts = turns
-            .iter()
-            .map(|t| t.timestamp)
-            .max()
-            .unwrap_or(updated_at);
-        let resolved_created = if created_at == 0 { min_ts } else { created_at };
-        let resolved_updated = updated_at.max(max_ts).max(resolved_created);
-        Self::from_dated_turns(
-            source_id,
-            adapter_id,
-            raw_title,
-            default_title,
-            scope,
-            (
-                resolved_created,
-                std::time::Duration::from_secs(resolved_updated),
-            ),
-            participants,
-            turns,
-        )
-    }
-
     /// Project a lightweight [`ConversationManifest`] without copying `turns`.
     pub fn summary(&self) -> ConversationManifest {
         ConversationManifest {
             source_id: self.source_id.clone(),
+            synthetic_source_id: self.synthetic_source_id,
             adapter_id: self.adapter_id.clone(),
             title: self.title.clone(),
             scope: self.scope.clone(),

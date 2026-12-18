@@ -157,7 +157,7 @@ fn parse_single_conversation(
             ))
         ),
     };
-    Some(ImportedConversation::from_dated_turns(
+    let mut item = ImportedConversation::from_dated_turns(
         source_id,
         CHATGPT_ADAPTER_ID,
         conv.get("title").and_then(Value::as_str),
@@ -166,7 +166,9 @@ fn parse_single_conversation(
         dates,
         vec!["user".to_string(), "ChatGPT".to_string()],
         turns,
-    ))
+    );
+    item.synthetic_source_id = raw_id.is_none();
+    Some(item)
 }
 
 fn extract_mapping_turns(

@@ -3,9 +3,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use super::{
-    CLAUDE_EXPORT_ADAPTER_ID, ImportedConversation, SourceTurns, parse_timestamp, stable_hash_hex,
-};
+use super::{Record, SourceTurns, parse_timestamp, record};
 
 #[derive(Default)]
 pub(super) struct Projects {
@@ -342,17 +340,15 @@ impl Projects {
         }
     }
 
-    pub(super) fn conversations(self) -> impl Iterator<Item = ImportedConversation> {
+    pub(super) fn conversations(self) -> impl Iterator<Item = Record> {
         let starters = self.starters;
+        let anonymous = self.anonymous.into_iter().map(|row| (None, vec![row]));
         self.identified
             .into_iter()
             .filter(move |(uuid, _)| !starters.contains(uuid))
-            .filter_map(|(uuid, snapshots)| conversation(Some(uuid), snapshots))
-            .chain(
-                self.anonymous
-                    .into_iter()
-                    .filter_map(|snapshot| conversation(None, vec![snapshot])),
-            )
+            .map(|(uuid, snapshots)| (Some(uuid), snapshots))
+            .chain(anonymous)
+            .filter_map(|(uuid, snapshots)| conversation(uuid, snapshots))
     }
 }
 
@@ -432,10 +428,7 @@ fn append_documents(snapshots: &[Snapshot], source: &mut SourceTurns) {
     }
 }
 
-fn conversation(
-    uuid: Option<String>,
-    mut snapshots: Vec<Snapshot>,
-) -> Option<ImportedConversation> {
+fn conversation(uuid: Option<String>, mut snapshots: Vec<Snapshot>) -> Option<Record> {
     if !snapshots.iter().any(|s| s.qualifies) {
         return None;
     }
@@ -443,7 +436,7 @@ fn conversation(
     let fallback = snapshots.iter().map(|s| s.fallback).max()?;
     let created = snapshots.iter().filter_map(|s| s.created).min();
     let updated = snapshots.iter().filter_map(|s| s.updated).max();
-    let mut source = SourceTurns::default();
+    let mut source = SourceTurns::for_export(uuid.is_none());
     let field = |get: fn(&Snapshot) -> Option<&str>| {
         let revision = field_revision(
             snapshots
@@ -466,24 +459,6 @@ fn conversation(
         }
     }
     append_documents(&snapshots, &mut source);
-    let (dates, turns) = source.resolve(created, updated, fallback);
-    let first = turns.first()?;
-    let id = uuid.unwrap_or_else(|| {
-        stable_hash_hex(&format!(
-            "{}:{}:{}",
-            created.unwrap_or_default().as_secs(),
-            name.unwrap_or_default(),
-            first.content
-        ))
-    });
-    Some(ImportedConversation::from_dated_turns(
-        format!("claude_export:project:{id}"),
-        CLAUDE_EXPORT_ADAPTER_ID,
-        Some(name.unwrap_or("Claude Project")),
-        "Claude Project",
-        "owner".to_string(),
-        dates,
-        vec!["owner".to_string()],
-        turns,
-    ))
+    let dates = (created, updated, fallback);
+    record(uuid.as_deref(), name, source, dates, true)
 }

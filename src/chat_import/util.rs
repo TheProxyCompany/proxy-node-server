@@ -12,6 +12,48 @@ use sha2::{Digest, Sha256};
 use super::{ImportedConversation, ImportedTurn};
 
 impl ImportedConversation {
+    /// Construct an [`ImportedConversation`] from turns, deriving message counts,
+    /// preview text, fallback title, and bounded timestamps automatically.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_turns(
+        source_id: String,
+        adapter_id: &str,
+        raw_title: Option<&str>,
+        default_title: &str,
+        scope: String,
+        created_at: u64,
+        updated_at: u64,
+        participants: Vec<String>,
+        turns: Vec<ImportedTurn>,
+    ) -> Self {
+        let min_ts = turns
+            .iter()
+            .map(|t| t.timestamp)
+            .filter(|&ts| ts > 0)
+            .min()
+            .unwrap_or(created_at);
+        let max_ts = turns
+            .iter()
+            .map(|t| t.timestamp)
+            .max()
+            .unwrap_or(updated_at);
+        let resolved_created = if created_at == 0 { min_ts } else { created_at };
+        let resolved_updated = updated_at.max(max_ts).max(resolved_created);
+        Self::from_dated_turns(
+            source_id,
+            adapter_id,
+            raw_title,
+            default_title,
+            scope,
+            (
+                resolved_created,
+                std::time::Duration::from_secs(resolved_updated),
+            ),
+            participants,
+            turns,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn from_dated_turns(
         source_id: String,
@@ -25,6 +67,8 @@ impl ImportedConversation {
     ) -> Self {
         Self {
             source_id,
+            synthetic_source_id: false,
+            import_snapshot: None,
             adapter_id: adapter_id.to_string(),
             title: fallback_title(raw_title, &turns, default_title),
             scope,

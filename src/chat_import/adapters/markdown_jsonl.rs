@@ -125,7 +125,8 @@ fn parse_markdown_file(
     let id_seed =
         rel_key.unwrap_or_else(|| path.file_name().and_then(|s| s.to_str()).unwrap_or(stem));
     let slug = sanitize_slug(id_seed);
-    let key = if slug.is_empty() {
+    let synthetic = slug.is_empty();
+    let key = if synthetic {
         stable_hash_hex(&turns[0].content)
     } else {
         slug
@@ -135,7 +136,7 @@ fn parse_markdown_file(
     } else {
         vec!["owner".to_string()]
     };
-    Ok(Some(ImportedConversation::from_dated_turns(
+    let mut item = ImportedConversation::from_dated_turns(
         format!("markdown:{key}"),
         MARKDOWN_JSONL_ADAPTER_ID,
         fm_title.as_deref().or(h1),
@@ -144,7 +145,9 @@ fn parse_markdown_file(
         (ts.as_secs(), ts),
         participants,
         turns,
-    )))
+    );
+    item.synthetic_source_id = synthetic;
+    Ok(Some(item))
 }
 
 fn strip_frontmatter_and_title(text: &str) -> (Option<String>, &str) {
@@ -294,12 +297,13 @@ fn parse_generic_jsonl_file(
         .or_else(|| rel_key.map(sanitize_slug))
         .unwrap_or_else(|| sanitize_slug(stem));
     let dates = timestamps.dates(&mut turns, path, None);
-    let key = if slug.is_empty() {
+    let synthetic = slug.is_empty();
+    let key = if synthetic {
         stable_hash_hex(&turns[0].content)
     } else {
         slug
     };
-    Ok(Some(ImportedConversation::from_dated_turns(
+    let mut item = ImportedConversation::from_dated_turns(
         format!("jsonl:{key}"),
         MARKDOWN_JSONL_ADAPTER_ID,
         explicit_title.as_deref(),
@@ -308,5 +312,7 @@ fn parse_generic_jsonl_file(
         dates,
         vec!["user".to_string(), "assistant".to_string()],
         turns,
-    )))
+    );
+    item.synthetic_source_id = synthetic;
+    Ok(Some(item))
 }
