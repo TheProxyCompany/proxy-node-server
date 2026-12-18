@@ -9,7 +9,7 @@ use axum::http::StatusCode;
 use serde_json::Value;
 
 use crate::inference::responses_wire::ResponseObject;
-use crate::inference::routing_types::RouteAttempt;
+use crate::inference::routing_types::{RouteAttempt, RouteError, RouteFailure};
 use crate::inference::{ApiFormat, InferenceError, InferenceRequest, InferenceStream, ModelId};
 
 #[derive(Clone, Debug)]
@@ -61,6 +61,9 @@ pub enum BackendError {
     Internal(String),
     #[error("{1}")]
     Status(StatusCode, String),
+    /// A route plan's last error, with every route that failed on the way in the order tried.
+    #[error("{0}")]
+    Routed(Box<BackendError>, Vec<RouteFailure>),
 }
 
 impl BackendError {
@@ -71,14 +74,33 @@ impl BackendError {
             Self::BackendUnavailable(_) => StatusCode::BAD_GATEWAY,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Self::Status(status, _) => *status,
+            Self::Routed(error, _) => error.status_code(),
         }
     }
 
     pub fn sse_status_code(&self) -> Option<StatusCode> {
         match self {
             Self::Internal(_) => None,
+            Self::Routed(error, _) => error.sse_status_code(),
             _ => Some(self.status_code()),
         }
+    }
+
+    pub fn routes(&self) -> &[RouteFailure] {
+        match self {
+            Self::Routed(_, routes) => routes,
+            _ => &[],
+        }
+    }
+}
+
+impl From<RouteError> for BackendError {
+    fn from(failure: RouteError) -> Self {
+        let error = Self::from(failure.error);
+        if failure.routes.is_empty() {
+            return error;
+        }
+        Self::Routed(Box::new(error), failure.routes)
     }
 }
 
@@ -94,7 +116,8 @@ impl From<InferenceError> for BackendError {
             InferenceError::InvalidRequest(message) => Self::InvalidRequest(message),
             InferenceError::BackendUnavailable(message)
             | InferenceError::StreamParse(message)
-            | InferenceError::Network(message) => Self::BackendUnavailable(message),
+            | InferenceError::Network(message)
+            | InferenceError::Connect(message) => Self::BackendUnavailable(message),
             InferenceError::Internal(message) => Self::Internal(message),
             InferenceError::Cancelled => Self::BackendUnavailable("Request cancelled".to_string()),
             other => Self::Status(StatusCode::BAD_GATEWAY, other.to_string()),
