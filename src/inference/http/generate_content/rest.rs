@@ -138,31 +138,28 @@ pub(crate) fn usage_metadata_value(usage: &ResponseUsage) -> Value {
     meta
 }
 
-pub(crate) fn record_event_seat_usage(seat_token: Option<&str>, event: &ResponseEvent) {
-    let Some(token) = seat_token else {
-        return;
-    };
+pub(crate) fn record_event_seat_usage(seat: &SeatStream, event: &ResponseEvent) {
     match event {
         ResponseEvent::ResponseCompleted(p) => {
             if let Some(u) = p.response.usage.as_ref() {
-                crate::inference::http::chat::record_seat_usage(token, u);
+                seat.record_usage(u);
             }
         }
         ResponseEvent::ResponseIncomplete(p) => {
             if let Some(u) = p.response.usage.as_ref() {
-                crate::inference::http::chat::record_seat_usage(token, u);
+                seat.record_usage(u);
             }
         }
         ResponseEvent::ResponseFailed(p) => {
             if let Some(u) = p.response.usage.as_ref() {
-                crate::inference::http::chat::record_seat_usage(token, u);
+                seat.record_usage(u);
             }
         }
         ResponseEvent::Error(p) => {
             if let Some(usage) = &p.usage {
-                crate::inference::http::chat::record_seat_usage(token, usage);
+                seat.record_usage(usage);
             }
-            crate::inference::seat_usage::record_error(token, &p.error.message);
+            seat.record_error(&p.error.message);
         }
         _ => {}
     }
@@ -306,6 +303,22 @@ impl GeminiStreamAdapter {
                 vec![self.candidate_chunk(tail_parts, Some((&ev.response, "STOP")))]
             }
             ResponseEvent::ResponseIncomplete(ev) => {
+                if matches!(self.state, GeminiStreamState::Terminal) {
+                    return Vec::new();
+                }
+                let reason = ev
+                    .response
+                    .incomplete_details
+                    .as_ref()
+                    .map(|d| d.reason.as_str());
+                if crate::inference::http::responses::abnormal_incomplete(reason) {
+                    self.state = GeminiStreamState::Terminal;
+                    return vec![gemini_error_payload(
+                        502,
+                        "UNAVAILABLE",
+                        crate::inference::http::responses::incomplete_message(reason),
+                    )];
+                }
                 self.state = GeminiStreamState::Terminal;
                 let tail_parts = if self.emitted_any_parts {
                     Vec::new()
@@ -350,6 +363,7 @@ pub(crate) fn gemini_code_and_status_for_backend(
         BackendError::BackendUnavailable(_) => (StatusCode::BAD_GATEWAY, "UNAVAILABLE"),
         BackendError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL"),
         BackendError::Status(status, _) => (*status, grpc_status_for_http(*status)),
+        BackendError::Routed(error, _) => gemini_code_and_status_for_backend(error),
     }
 }
 
@@ -395,8 +409,24 @@ pub(crate) fn gemini_error_response(
         .into_response()
 }
 
+pub(crate) fn annotate_gemini_routes(
+    payload: &mut Value,
+    routes: &[crate::inference::RouteFailure],
+) {
+    let Some(error) = payload.get_mut("error") else {
+        return;
+    };
+    let numeric_code = error.get("code").filter(|v| v.is_number()).cloned();
+    crate::inference::http::json::name_routes(error, routes);
+    if let Some(num) = numeric_code {
+        error["code"] = num;
+    }
+}
+
 pub(crate) fn map_gemini_backend_error(error: BackendError) -> Response {
     let message = error.to_string();
     let (http_status, grpc_status) = gemini_code_and_status_for_backend(&error);
-    gemini_error_response(http_status, grpc_status, message)
+    let mut payload = gemini_error_payload(http_status.as_u16(), grpc_status, message);
+    annotate_gemini_routes(&mut payload, error.routes());
+    (http_status, Json(payload)).into_response()
 }

@@ -304,11 +304,7 @@ pub(crate) async fn handle_completion_request(
     headers: axum::http::HeaderMap,
     payload: Result<Json<ChatCompletionRequest>, JsonRejection>,
 ) -> Response {
-    let seat_token = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .map(str::to_string);
+    let seat_req = crate::inference::http::SeatRequest::from_headers(&headers);
     let payload = match payload {
         Err(JsonRejection::JsonDataError(error))
             if std::error::Error::source(&error).is_some_and(|source| {
@@ -350,9 +346,7 @@ pub(crate) async fn handle_completion_request(
         state.as_ref(),
         request.model.as_str(),
         ApiFormat::ChatCompletions,
-        seat_token
-            .as_deref()
-            .and_then(crate::inference::seat_usage::participant_for_token),
+        seat_req.participant(),
     )
     .await
     {
@@ -377,9 +371,8 @@ pub(crate) async fn handle_completion_request(
         .map(str::trim)
         .filter(|agent_id| !agent_id.is_empty())
         .map(|agent_id| format!("proxy.direct.{agent_id}:{agent_id}"));
-    let seat_participant = seat_token
-        .as_deref()
-        .and_then(crate::inference::seat_usage::participant_for_token)
+    let seat_participant = seat_req
+        .participant()
         .or(affinity_participant.as_deref())
         .map(str::to_owned);
     for req in &mut inference_requests {
@@ -392,14 +385,12 @@ pub(crate) async fn handle_completion_request(
     }
 
     if request.stream.unwrap_or(false) {
-        return stream_chat_responses(state, request.model, inference_requests, seat_token).await;
+        return stream_chat_responses(state, request.model, inference_requests, seat_req).await;
     }
 
-    let results = join_all(
-        inference_requests
-            .into_iter()
-            .map(|inference_request| state.backend.complete(inference_request)),
-    )
+    let results = join_all(inference_requests.into_iter().map(|inference_request| {
+        super::complete_for_adapter(state.backend.as_ref(), inference_request, &seat_req)
+    }))
     .await;
 
     let mut usage: Option<ChatCompletionUsage> = None;
@@ -409,9 +400,7 @@ pub(crate) async fn handle_completion_request(
         let response = match result {
             Ok(response) => response,
             Err(error) => {
-                if let Some(token) = seat_token.as_deref() {
-                    crate::inference::seat_usage::record_error(token, &error.to_string());
-                }
+                seat_req.record_error(&error);
                 return crate::inference::http::map_backend_error(error);
             }
         };
@@ -422,8 +411,8 @@ pub(crate) async fn handle_completion_request(
             },
             None => complete_usage = false,
         }
-        if let (Some(token), Some(usage)) = (seat_token.as_deref(), response.usage.as_ref()) {
-            record_seat_usage(token, usage);
+        if let Some(usage) = response.usage.as_ref() {
+            seat_req.record_usage(usage);
         }
         choices.push(response_to_chat_choice(&response, index));
     }
@@ -440,11 +429,12 @@ pub(crate) async fn handle_completion_request(
     .into_response()
 }
 
-pub(crate) fn record_seat_usage(
+pub(crate) fn record_seat_usage_with_turn(
     seat_token: &str,
+    origin_turn: Option<&str>,
     usage: &crate::inference::responses_wire::ResponseUsage,
 ) {
-    crate::inference::seat_usage::record(seat_token, usage);
+    crate::inference::seat_usage::record_with_turn(seat_token, origin_turn, usage);
 }
 
 pub(crate) use stream::*;
