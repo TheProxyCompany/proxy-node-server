@@ -86,7 +86,7 @@ where
     let root_clone = data_root.to_path_buf();
     type MissingBlobPage = (
         Vec<String>,
-        HashSet<String>,
+        HashMap<String, HashSet<String>>,
         HashMap<String, HashSet<String>>,
         i64,
     );
@@ -100,7 +100,7 @@ where
                     ordered_refs.push(r);
                 }
             };
-            let mut avatar_refs = HashSet::new();
+            let mut avatar_refs: HashMap<String, HashSet<String>> = HashMap::new();
             let mut conversations_by_ref: HashMap<String, HashSet<String>> = HashMap::new();
 
             let (attachment_rows, next_cursor) = {
@@ -157,25 +157,20 @@ where
                     }
                 }
                 let conn = db.sqlite_conn();
-                let mut avatars = Vec::new();
                 for sql in [
-                    "SELECT avatar_ref FROM agents WHERE avatar_ref IS NOT NULL",
-                    "SELECT display_avatar_ref FROM agent_loadouts WHERE display_avatar_ref IS NOT NULL",
-                    "SELECT value FROM app_config WHERE key = 'user.avatar_ref' OR key LIKE 'entity.avatar.%'",
+                    "SELECT avatar_ref, id FROM agents WHERE avatar_ref IS NOT NULL",
+                    "SELECT display_avatar_ref, agent_id FROM agent_loadouts WHERE display_avatar_ref IS NOT NULL",
+                    "SELECT value, NULL FROM app_config WHERE key = 'user.avatar_ref' OR key LIKE 'entity.avatar.%'",
                 ] {
-                    if let Ok(mut stmt) = conn.prepare(sql)
-                        && let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0))
-                    {
-                        for row in rows {
-                            avatars.push(row?);
+                    let Ok(mut stmt) = conn.prepare(sql) else { continue };
+                    let avatars = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)))?;
+                    for avatar in avatars {
+                        let (raw, agent) = avatar?;
+                        if let Some((sha, ext)) = parse_content_ref(&raw) {
+                            let reference = format!("{sha}.{ext}");
+                            avatar_refs.entry(reference.clone()).or_default().extend(agent);
+                            push_ref(reference);
                         }
-                    }
-                }
-                for avatar in avatars {
-                    if let Some((sha, ext)) = parse_content_ref(&avatar) {
-                        let reference = format!("{sha}.{ext}");
-                        avatar_refs.insert(reference.clone());
-                        push_ref(reference);
                     }
                 }
             }
@@ -212,13 +207,17 @@ where
             let avatar_event_emitted = Arc::clone(&avatar_event_emitted);
             let graph = graph.clone();
             async move {
-                let is_avatar = avatar_refs.contains(&reference);
                 if ensure_blob(&data_root_buf, &reference, &peers)
                     .await
                     .is_ok()
                 {
-                    if is_avatar && !avatar_event_emitted.swap(true, Ordering::AcqRel) {
-                        graph.on_avatar_blobs_hydrated();
+                    if let Some(owners) = avatar_refs.get(&reference) {
+                        for agent in owners {
+                            graph.on_agent_avatar_blob_hydrated(agent);
+                        }
+                        if !avatar_event_emitted.swap(true, Ordering::AcqRel) {
+                            graph.on_avatar_blobs_hydrated();
+                        }
                     }
                     if let Some(conv_ids) = conversations_by_ref.get(&reference) {
                         for conversation_id in conv_ids {

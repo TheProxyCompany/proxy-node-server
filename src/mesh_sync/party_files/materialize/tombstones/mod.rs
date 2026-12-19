@@ -184,7 +184,7 @@ pub(crate) fn parse_config_u128(
     }
 }
 
-pub(crate) fn metadata_latest_unix_nanos(meta: &fs::Metadata) -> Option<u128> {
+pub fn metadata_latest_unix_nanos(meta: &fs::Metadata) -> Option<u128> {
     let mtime_ns = meta
         .modified()
         .ok()
