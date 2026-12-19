@@ -79,7 +79,7 @@ impl PagesStore {
     /// Ensure `<data_dir>/pages` exists as a real directory, unlinking any
     /// broken symlink left behind by an unmounted external volume so
     /// `create_dir_all` never fails with `EEXIST (os error 17)`.
-    pub(crate) fn ensure_root_dir(&self) -> Result<(), SqliteError> {
+    pub fn ensure_root_dir(&self) -> Result<(), SqliteError> {
         if std::fs::symlink_metadata(&self.root).is_ok_and(|meta| meta.file_type().is_symlink())
             && !self.root.exists()
         {
