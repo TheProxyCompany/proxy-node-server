@@ -1,9 +1,11 @@
 //! Client for speaking to another person's `<name>.proxy.ing` address over OAuth 2.1 + PKCE
 //! and the `/client/v1/*` thread/agent routes.
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use percent_encoding::percent_decode_str;
-use serde::Deserialize;
-use serde_json::Value;
+use serde::{Deserialize, Deserializer};
+use serde_json::{Value, json};
 
 mod http;
 pub use http::*;
@@ -215,6 +217,49 @@ pub struct IssuedToken {
     pub scope: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct RemoteAttachment {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub mime_type: Option<String>,
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(
+        default,
+        rename = "data_base64",
+        deserialize_with = "decode_attachment_data"
+    )]
+    pub data: Vec<u8>,
+}
+
+fn decode_attachment_data<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let encoded = Option::<String>::deserialize(deserializer)?;
+    encoded.map_or_else(
+        || Ok(Vec::new()),
+        |encoded| STANDARD.decode(encoded).map_err(serde::de::Error::custom),
+    )
+}
+
+pub(crate) fn attachments_payload(attachments: &[RemoteAttachment]) -> Value {
+    Value::Array(
+        attachments
+            .iter()
+            .map(|attachment| {
+                json!({
+                    "kind": attachment.kind,
+                    "mime_type": attachment.mime_type,
+                    "filename": attachment.filename,
+                    "data_base64": STANDARD.encode(&attachment.data),
+                })
+            })
+            .collect(),
+    )
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct RemoteItem {
     #[serde(default)]
@@ -231,6 +276,8 @@ pub struct RemoteItem {
     pub content: Option<String>,
     #[serde(default)]
     pub metadata: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<RemoteAttachment>,
 }
 
 impl RemoteItem {
