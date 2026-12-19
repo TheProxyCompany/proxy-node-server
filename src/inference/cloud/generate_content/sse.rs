@@ -64,8 +64,7 @@ pub fn parse_sse_event(
         if part.get("functionCall").is_none()
             && let Some(sig) = part
                 .get("thoughtSignature")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
+                .and_then(crate::inference::cloud::chat_completions::valid_thought_signature)
         {
             events.push(Ok(ProviderChunk::ReasoningMetadata(serde_json::json!({
                 "thoughtSignature": sig,
@@ -90,8 +89,7 @@ pub fn parse_sse_event(
             if let Some(thought_signature) = part
                 .get("thoughtSignature")
                 .or_else(|| fc.get("thoughtSignature"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
+                .and_then(crate::inference::cloud::chat_completions::valid_thought_signature)
             {
                 meta.insert(
                     "thoughtSignature".to_string(),

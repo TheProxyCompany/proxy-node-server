@@ -19,6 +19,9 @@ pub(super) fn build_responses_choice(response: &ResponseObject, wire_output: &Va
                         "arguments": item["arguments"],
                     }
                 });
+                if let Some(sig) = crate::inference::cloud::chat_completions::signature(item) {
+                    tc["extra_content"] = json!({"google": {"thought_signature": sig}});
+                }
                 if let Some(ns) = item.get("namespace").filter(|v| !v.is_null()) {
                     tc["namespace"] = ns.clone();
                     tc["function"]["namespace"] = ns.clone();

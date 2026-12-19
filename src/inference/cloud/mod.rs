@@ -193,6 +193,11 @@ pub struct ToolCallState {
 impl ToolCallState {
     fn to_item(&self) -> ResponseOutputItem {
         ResponseOutputItem::FunctionCall(OutputFunctionCall {
+            thought_signature: self
+                .metadata
+                .as_ref()
+                .and_then(chat_completions::signature)
+                .map(str::to_owned),
             namespace: None,
             id: Some(self.item_id.clone()),
             call_id: self.call_id.clone(),

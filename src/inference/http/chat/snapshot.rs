@@ -56,7 +56,17 @@ pub(crate) fn response_to_chat_choice(
                 .filter(|_| response.status == crate::inference::OutputStatus::Completed),
             reasoning_details: (!details.is_empty()).then_some(details),
             extra_content: (!thinking.is_empty())
-                .then(|| json!({"anthropic":{"thinking":thinking}})),
+                .then(|| json!({"anthropic":{"thinking":thinking}}))
+                .or_else(|| {
+                    response.output.iter().rev().find_map(|item| match item {
+                        ResponseOutputItem::Reasoning(r) => {
+                            crate::inference::cloud::chat_completions::google_extra_content(
+                                r.provider_metadata.as_ref(),
+                            )
+                        }
+                        _ => None,
+                    })
+                }),
             role: Some("assistant".to_string()),
             content: (!content.is_empty()).then_some(content),
             tool_calls: (!tool_calls.is_empty()).then_some(tool_calls),

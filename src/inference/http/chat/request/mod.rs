@@ -4,7 +4,7 @@ pub mod normalize;
 use std::collections::HashSet;
 
 use crate::inference::anthropic_reasoning;
-use crate::inference::cloud::chat_completions::google_tool_metadata;
+use crate::inference::cloud::chat_completions::{google_tool_metadata, message_google_metadata};
 use crate::inference::http::ReadyModel;
 use crate::inference::{
     ContentBlock, ImageSource, InferenceRequest, Message, Role, Tool, ToolChoice,
@@ -258,6 +258,16 @@ pub(crate) struct ChatMessage {
     #[serde(default)]
     pub(crate) extra_content: Option<Value>,
     #[serde(default)]
+    metadata: Option<Value>,
+    #[serde(default)]
+    provider_metadata: Option<Value>,
+    #[serde(default)]
+    google: Option<Value>,
+    #[serde(default, rename = "thoughtSignature")]
+    thought_signature_camel: Option<Value>,
+    #[serde(default)]
+    thought_signature: Option<Value>,
+    #[serde(default)]
     pub(crate) role: Option<String>,
     #[serde(default)]
     pub(crate) name: Option<String>,
@@ -286,6 +296,12 @@ impl ChatMessage {
             .trim()
             .to_ascii_lowercase();
 
+        let name = self
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         if normalized_role == "tool" {
             let call_id = self
                 .tool_call_id
@@ -316,7 +332,7 @@ impl ChatMessage {
             content.extend(images);
             return Ok(Message {
                 role: Role::User,
-                name: None,
+                name,
                 reasoning_content: None,
                 content,
             });
@@ -350,20 +366,21 @@ impl ChatMessage {
             }
         }
         if let Some(extra) = &self.extra_content {
-            if role != Role::Assistant {
-                return Err("Thinking history requires an assistant message".into());
-            }
-            let blocks = extra["anthropic"]["thinking"]
-                .as_array()
-                .ok_or("Unsupported chat extra_content")?;
-            for block in blocks {
-                anthropic_reasoning::validate_block(block, true)
-                    .map_err(|error| error.to_string())?;
-                content.push(ContentBlock::ProviderReasoning {
-                    provider: "anthropic".into(),
-                    block: block.clone(),
-                });
-            }
+            content.extend(normalize::parse_extra_content(role, extra)?);
+        } else if role == Role::Assistant
+            && self.reasoning_details.is_none()
+            && let Some(block) = message_google_metadata(
+                self.metadata.as_ref(),
+                self.provider_metadata.as_ref(),
+                self.google.as_ref(),
+                self.thought_signature_camel.as_ref(),
+                self.thought_signature.as_ref(),
+            )
+        {
+            content.push(ContentBlock::ProviderReasoning {
+                provider: "google".into(),
+                block,
+            });
         }
         if let Some(message_content) = &self.content {
             content.extend(message_content.blocks()?);
@@ -393,7 +410,7 @@ impl ChatMessage {
 
         Ok(Message {
             role,
-            name: self.name.clone().filter(|s| !s.is_empty()),
+            name,
             reasoning_content: self
                 .reasoning_content
                 .clone()
