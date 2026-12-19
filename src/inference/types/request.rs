@@ -152,8 +152,11 @@ impl InferenceRequest {
     }
 
     /// Normalize all media sources in place (resolving `data:` URIs, `proxy://content/` URIs,
-    /// generic MIME base64, and macOS UTIs) without fetching arbitrary remote URLs.
+    /// generic MIME base64, and macOS UTIs) without fetching arbitrary remote URLs, and tighten
+    /// multi-image requests so combined inline image bytes stay within gateway payload limits.
     pub fn normalize_media_sources(&mut self) {
+        let mut image_count = 0usize;
+        let mut total_b64_bytes = 0usize;
         for message in &mut self.messages {
             for block in &mut message.content {
                 if let ContentBlock::Image { source } = block {
@@ -165,6 +168,25 @@ impl InferenceRequest {
                         },
                     );
                     *source = taken.into_normalized();
+                    if let ImageSource::Base64 { media_type, data } = source
+                        && media_type.starts_with("image/")
+                        && media_type != "image/svg+xml"
+                    {
+                        image_count += 1;
+                        total_b64_bytes = total_b64_bytes.saturating_add(data.len());
+                    }
+                }
+            }
+        }
+        if total_b64_bytes > crate::inference::image_compress::MAX_REQUEST_TOTAL_IMAGE_BASE64_BYTES
+            && image_count > 0
+        {
+            let budget = crate::inference::image_compress::per_image_byte_budget(image_count);
+            for message in &mut self.messages {
+                for block in &mut message.content {
+                    if let ContentBlock::Image { source } = block {
+                        source.compress_to_budget(budget);
+                    }
                 }
             }
         }

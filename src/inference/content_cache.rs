@@ -6,6 +6,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use parking_lot::{Mutex, RwLock};
 
+use super::image_compress::{
+    DEFAULT_TARGET_MAX_IMAGE_BYTES, base64_exceeds_compression_trigger, prepare_image_for_inference,
+};
 use super::{
     ImageSource, decode_flexible_base64, is_missing_or_generic_media_type,
     map_uti_or_alias_to_mime, resolve_media_type,
@@ -98,14 +101,22 @@ pub fn warm_content_image_cache(filename: &str, media_type: &str, base64_data: &
         return;
     }
     let resolved_mime = resolve_media_type(Some(media_type), Some(filename), None);
-    let canonical = if is_canonical_standard_base64(base64_data) {
-        base64_data.to_string()
+    let (final_mime, canonical) = if is_canonical_standard_base64(base64_data)
+        && !base64_exceeds_compression_trigger(&resolved_mime, base64_data)
+    {
+        (resolved_mime, base64_data.to_string())
     } else if let Some(decoded) = decode_flexible_base64(base64_data) {
-        STANDARD.encode(&decoded)
+        let sniffed = resolve_media_type(Some(media_type), Some(filename), Some(&decoded));
+        let prepared =
+            prepare_image_for_inference(&decoded, &sniffed, DEFAULT_TARGET_MAX_IMAGE_BYTES);
+        (
+            prepared.media_type.into_owned(),
+            STANDARD.encode(prepared.bytes.as_ref()),
+        )
     } else {
         return;
     };
-    put_cached_content_image(filename.to_string(), resolved_mime, Arc::new(canonical));
+    put_cached_content_image(filename.to_string(), final_mime, Arc::new(canonical));
 }
 
 pub(super) fn resolve_proxy_content_url(url: &str) -> Option<ImageSource> {
@@ -124,8 +135,11 @@ pub(super) fn resolve_proxy_content_url(url: &str) -> Option<ImageSource> {
     if bytes.is_empty() {
         return None;
     }
-    let media_type = resolve_media_type(None, Some(filename), Some(&bytes));
-    let encoded = STANDARD.encode(&bytes);
+    let raw_media_type = resolve_media_type(None, Some(filename), Some(&bytes));
+    let prepared =
+        prepare_image_for_inference(&bytes, &raw_media_type, DEFAULT_TARGET_MAX_IMAGE_BYTES);
+    let media_type = prepared.media_type.into_owned();
+    let encoded = STANDARD.encode(prepared.bytes.as_ref());
     put_cached_content_image(
         filename.to_string(),
         media_type.clone(),
