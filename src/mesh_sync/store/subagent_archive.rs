@@ -5,7 +5,9 @@ use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
 
 pub(super) struct ArchiveScope {
+    conversation_id: String,
     child_id: Option<String>,
+    can_accept_remote_child_archive: bool,
     archived: bool,
     metadata: Value,
 }
@@ -72,18 +74,32 @@ fn local_subagent(conn: &Connection, id: &str) -> Result<Option<ArchiveScope>, S
                 .unwrap_or_default();
             let title = text("title");
             let source = text("source_id");
+            let kind = text("kind");
+            let source_provider = text("source_provider");
+            let parent_id = text("parent_id");
             let child_id = Subagent::from_row(
                 conn,
                 id,
-                (text("kind"), text("source_provider")),
-                text("parent_id"),
+                (kind, source_provider),
+                parent_id,
                 title,
                 source,
                 &meta,
             )?
             .map(|(_, child)| child);
+            let can_accept_remote_child_archive = child_id.is_some()
+                || (matches!(
+                    (kind, source_provider),
+                    (Some("direct"), Some("proxy" | "proxy-harness"))
+                ) && parent_id.is_some_and(|value| !value.trim().is_empty())
+                    && source.is_none()
+                    && meta.is_null()
+                    && !id.starts_with("proxy.direct.")
+                    && !id.starts_with("proxy.habit."));
             Ok(ArchiveScope {
+                conversation_id: id.to_owned(),
                 child_id,
+                can_accept_remote_child_archive,
                 archived: row.get("archived")?,
                 metadata: meta,
             })
@@ -181,7 +197,21 @@ impl ArchiveScope {
         if !meta["proxy-harness"].is_object() {
             meta["proxy-harness"] = serde_json::json!({});
         }
-        meta["proxy-harness"]["childId"] = self.child_id.clone().into();
+        let incoming_child = meta["proxy-harness"]["childId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|value| !value.is_empty() && *value != self.conversation_id)
+            .map(str::to_owned);
+        let resolved_child = match self.child_id.as_deref() {
+            Some(existing) if existing == self.conversation_id => {
+                incoming_child.or_else(|| self.child_id.clone())
+            }
+            Some(_) => self.child_id.clone(),
+            None => incoming_child,
+        };
+        if let Some(child) = resolved_child {
+            meta["proxy-harness"]["childId"] = child.into();
+        }
         meta
     }
 
@@ -233,7 +263,7 @@ pub(super) fn keep_local_open(
     id: &str,
     closing: impl FnMut(&str) -> bool,
 ) -> Result<bool, SqliteError> {
-    if local_subagent(conn, id)?.is_some_and(|row| row.child_id.is_none()) {
+    if local_subagent(conn, id)?.is_some_and(|row| !row.can_accept_remote_child_archive) {
         return Ok(true);
     }
     let (busy, resident, parent): (bool, bool, Option<String>) = conn.prepare_cached("SELECT
