@@ -107,6 +107,7 @@ pub(super) fn apply_remote_op_in_txn(
     preclassified_novel: bool,
 ) -> Result<(bool, bool, Option<ProxyDbOp>), SqliteError> {
     let conn = db.sqlite_conn();
+    super::sharing::admit(db, op, signed_decoded)?;
     if !preclassified_novel && remote_op_is_complete(conn, &op.id)? {
         return Ok((false, false, None));
     }

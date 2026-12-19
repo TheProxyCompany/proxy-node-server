@@ -16,6 +16,7 @@ pub const PROOF_PREFIX: &str = "ask-proof:";
 const PROOF_VERSION: &str = "v1";
 pub const PAYLOAD_VERSION: &str = "proxy.ing-ask-v1";
 pub const KIND_SEAT: &str = "seat";
+pub const KIND_LIFE_MAP: &str = "lifemap";
 pub const ASK_LIFETIME_SECS: u64 = 10 * 60;
 pub const CLOCK_SKEW_SECS: u64 = 60;
 pub const NONCE_MEMORY_SECS: u64 = 24 * 60 * 60;
@@ -323,24 +324,42 @@ pub fn verify_party_ask_signature(
     here: &str,
     party: &PartyScope,
 ) -> Result<(AskSender, Option<AskProof>), AskRefusal> {
-    let proof = match proof_in(ask.scope.as_deref()) {
-        None if now_secs < UNSIGNED_ASKS_UNTIL => {
-            return Ok((
-                AskSender::Unsigned {
-                    claimed: party.host.clone(),
-                },
-                None,
-            ));
-        }
-        None => return Err(AskRefusal::Unsigned),
-        Some(Err(why)) => return Err(AskRefusal::Malformed(why)),
-        Some(Ok(proof)) => proof,
-    };
+    if proof_in(ask.scope.as_deref()).is_none() && now_secs < UNSIGNED_ASKS_UNTIL {
+        return Ok((
+            AskSender::Unsigned {
+                claimed: party.host.clone(),
+            },
+            None,
+        ));
+    }
     let to = recipient(here, &party.agent);
-    if proof.to != to {
+    let scope = party_word(ask.scope.as_deref())
+        .ok_or_else(|| AskRefusal::Malformed("it names no party".into()))?;
+    let fields = Signed {
+        to: &to,
+        from: &party.host,
+        kind: KIND_SEAT,
+        scope,
+        redirect_uri: &ask.redirect_uri,
+        code_challenge: &ask.code_challenge,
+    };
+    verify_ask_signature(now_secs, keys, ask.scope.as_deref(), &fields)
+        .map(|(sender, proof)| (sender, Some(proof)))
+}
+
+pub(super) fn verify_ask_signature(
+    now_secs: u64,
+    keys: &dyn KeyBook,
+    scope: Option<&str>,
+    fields: &Signed<'_>,
+) -> Result<(AskSender, AskProof), AskRefusal> {
+    let proof = proof_in(scope)
+        .ok_or(AskRefusal::Unsigned)?
+        .map_err(AskRefusal::Malformed)?;
+    if proof.to != fields.to {
         return Err(AskRefusal::WrongRecipient {
             signed_for: proof.to,
-            here: to,
+            here: fields.to.to_string(),
         });
     }
     if now_secs > proof.expires_at {
@@ -349,12 +368,10 @@ pub fn verify_party_ask_signature(
     if proof.expires_at > now_secs + ASK_LIFETIME_SECS + CLOCK_SKEW_SECS {
         return Err(AskRefusal::TooLong);
     }
-    let sender = AgentAddress::parse(&party.host)
+    let sender = AgentAddress::parse(fields.from)
         .ok()
-        .filter(|sender| sender.agent.is_none() && sender.host() == party.host)
+        .filter(|sender| sender.agent.is_none() && sender.host() == fields.from)
         .ok_or_else(|| AskRefusal::Malformed("its host is not an address".to_string()))?;
-    let scope_word = party_word(ask.scope.as_deref())
-        .ok_or_else(|| AskRefusal::Malformed("it names no party".to_string()))?;
     let signature = URL_SAFE_NO_PAD
         .decode(&proof.signature)
         .ok()
@@ -369,26 +386,14 @@ pub fn verify_party_ask_signature(
         return Err(AskRefusal::KeyMismatch);
     }
     let key = VerifyingKey::from_sec1_bytes(&key).map_err(|_| AskRefusal::KeyMismatch)?;
-    let message = payload(
-        &Signed {
-            to: &to,
-            from: &party.host,
-            kind: KIND_SEAT,
-            scope: scope_word,
-            redirect_uri: &ask.redirect_uri,
-            code_challenge: &ask.code_challenge,
-        },
-        &proof.key_id,
-        proof.expires_at,
-        &proof.nonce,
-    );
+    let message = payload(fields, &proof.key_id, proof.expires_at, &proof.nonce);
     DeviceIdentity::verify(&key, message.as_bytes(), &signature)
         .map_err(|_| AskRefusal::BadSignature)?;
     let verified = AskSender::Verified {
         address: sender.host(),
         key_id: proof.key_id.clone(),
     };
-    Ok((verified, Some(proof)))
+    Ok((verified, proof))
 }
 
 #[cfg(feature = "sqlite")]

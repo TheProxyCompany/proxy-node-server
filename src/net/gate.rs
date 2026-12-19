@@ -102,6 +102,17 @@ pub fn agent_of_avatar_path(path: &str) -> Option<&str> {
     (!agent.is_empty() && !agent.contains('/')).then_some(agent)
 }
 
+pub fn life_map_channel_route(method: &Method, path: &str, channel_id: &str) -> bool {
+    let Some(suffix) = path.strip_prefix("/client/v1/lifemap/channels/") else {
+        return false;
+    };
+    match suffix.split_once('/') {
+        None => *method == Method::GET && suffix == channel_id,
+        Some((id, "pull" | "push")) => *method == Method::POST && id == channel_id,
+        _ => false,
+    }
+}
+
 pub fn is_inference_path(path: &str) -> bool {
     path == "/inference" || path.starts_with("/inference/")
 }
