@@ -47,11 +47,13 @@ pub fn parse_sse_event(
 
     let candidate = &candidates[0];
     let content = &candidate["content"];
-    let Some(parts) = content["parts"].as_array() else {
-        return events;
-    };
 
-    for (idx, part) in parts.iter().enumerate() {
+    for (idx, part) in content["parts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
         if let Some(text) = part["text"].as_str()
             && !text.is_empty()
         {
