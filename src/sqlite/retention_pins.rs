@@ -7,6 +7,22 @@ use rusqlite::{OptionalExtension, params, params_from_iter};
 
 use super::SqliteError as GCError;
 
+pub(super) fn paired_devices(
+    conn: &rusqlite::Connection,
+    local_device: &crate::DeviceId,
+) -> Result<Vec<(String, String, String)>, GCError> {
+    let mut statement = conn.prepare(
+        "SELECT device_id, first_seen_at, last_seen_at FROM devices
+         WHERE trusted IN (1, ?2) AND device_id != ?1
+           AND COALESCE(introduced_by, '') != 'local-history'",
+    )?;
+    let rows = statement.query_map(
+        params![local_device.to_hex(), super::TRUST_SUSPENDED],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct PinTables {
     pub pending_graph_edges: bool,
