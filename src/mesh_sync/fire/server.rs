@@ -167,10 +167,22 @@ where
     pub fn execute(&self, bytes: &[u8]) -> Result<serde_json::Value, FireReject> {
         let now_ms = unix_ms();
         let verified = verify_fire_request(&self.pool, &self.local, bytes, now_ms)?;
-        if !self.record_first_sighting(verified.envelope_id) {
+        let first_sighting = self.record_first_sighting(verified.envelope_id);
+        let db = self.pool.get().map_err(FireStage::Pool.reject())?;
+        let operation = verified.request.operation_id.as_deref().map(|id| {
+            super::completed::CompletedOperations::new(db.data_dir(), &verified.sender.to_hex(), id)
+        });
+        let ledger_error = |err: std::io::Error| {
+            FireStage::RecordFired.reject()(SqliteError::Other(format!("operation ledger: {err}")))
+        };
+        if let Some(operation) = &operation
+            && let Some(receipt) = operation.receipt_or_reserve(false).map_err(ledger_error)?
+        {
+            return Ok(receipt);
+        }
+        if !first_sighting {
             return Err(FireReject::Replayed);
         }
-        let db = self.pool.get().map_err(FireStage::Pool.reject())?;
         // Definition-drift gate: refuse to fire when this device's replicated
         // copy of the definition's files does not match the fingerprint the
         // sender took of its own copy.
@@ -194,36 +206,44 @@ where
             .load_fire_party_definition(&verified.request.party_id)
             .map_err(FireStage::Definition.reject())?
             .ok_or_else(|| FireReject::UnknownParty(verified.request.party_id.clone()))?;
+        if let Some(operation) = &operation
+            && let Some(receipt) = operation.receipt_or_reserve(true).map_err(ledger_error)?
+        {
+            return Ok(receipt);
+        }
         let outcome = (self.dispatch)(&db, &definition, &verified.request)
             .map_err(FireStage::Dispatch.reject())?;
         let conversation_id = outcome.conversation_id;
-        if !outcome.isolated_spawn {
-            db.set_party_definition_fired(
-                P::Db::party_definition_id(&definition),
-                &chrono::Utc::now().to_rfc3339(),
-            )
-            .map_err(FireStage::RecordFired.reject())?;
-        }
-        let session_title = db.conversation_title(&conversation_id);
         let local_hex = self.local.to_hex();
+        let executed_at = chrono::Utc::now().to_rfc3339();
+        let fired_at = (!outcome.isolated_spawn).then_some(executed_at.as_str());
+        let party_id = P::Db::party_definition_id(&definition);
+        if let Some(timestamp) = fired_at {
+            db.set_party_definition_fired(party_id, timestamp)
+                .map_err(FireStage::RecordFired.reject())?;
+        }
+        let receipt = serde_json::json!({
+            "conversation_id": conversation_id,
+            "appended": outcome.appended,
+            "title": db.conversation_title(&conversation_id),
+            "party_id": party_id,
+            "fired_at": fired_at,
+            "device_id": local_hex,
+            "requested_by": verified.sender.to_hex(),
+        });
+        if let Some(operation) = &operation {
+            operation.complete(&receipt).map_err(ledger_error)?;
+        }
         db.record_firing_receipt(
-            P::Db::party_definition_id(&definition),
+            party_id,
             "update",
             "Fired via mesh",
             &format!(
-                "Fired at {} on device {local_hex} (requested by device {}); session {conversation_id}.",
-                chrono::Utc::now().to_rfc3339(),
+                "Fired at {executed_at} on device {local_hex} (requested by device {}); session {conversation_id}.",
                 verified.sender.to_hex(),
             ),
         );
-        Ok(serde_json::json!({
-            "conversation_id": conversation_id,
-            "appended": outcome.appended,
-            "title": session_title,
-            "party_id": P::Db::party_definition_id(&definition),
-            "device_id": local_hex,
-            "requested_by": verified.sender.to_hex(),
-        }))
+        Ok(receipt)
     }
 }
 
@@ -268,17 +288,32 @@ where
 /// body through untouched.
 #[derive(Debug)]
 pub enum FireSendError {
-    /// The request never completed at the HTTP layer: connect, TLS, timeout,
-    /// or a reset mid-stream. The peer may not have seen it.
+    /// Could not connect, or the relay reported an unavailable origin for a
+    /// start carrying a stable operation ID.
+    Unreachable(String),
+    /// The request never completed at the HTTP layer after connecting: TLS,
+    /// timeout, response decode, or a reset mid-stream. The peer may have
+    /// already started the party.
     Transport(String),
     /// The peer answered with a non-2xx status; `detail` is its `error` body
     /// (`stage: <label>; error: <cause>` for a 500).
     Rejected { status: StatusCode, detail: String },
-    /// Sealing the envelope, building the client, or decoding a response.
+    /// A failure on this device before anything was sent: fingerprinting
+    /// the definition, sealing the envelope, or building the client.
     Other(SqliteError),
 }
 
 impl FireSendError {
+    /// Whether to retry the operation. A relay response does not prove that
+    /// dispatch never happened; retrying it relies on receiver deduplication.
+    pub fn safe_to_resend(&self) -> bool {
+        match self {
+            FireSendError::Unreachable(_) | FireSendError::Other(_) => true,
+            FireSendError::Rejected { status, .. } => matches!(status.as_u16(), 409 | 429),
+            FireSendError::Transport(_) => false,
+        }
+    }
+
     /// The requester-facing error string: which device, at which address,
     /// failed how. `label` is the target's `display_name` when the local
     /// `devices` table has one; `address` is the mesh base URL's host.
@@ -288,7 +323,9 @@ impl FireSendError {
             None => format!("device {target_hex} ({address})"),
         };
         match self {
-            FireSendError::Transport(detail) => format!("{device} unreachable: {detail}"),
+            FireSendError::Unreachable(detail) | FireSendError::Transport(detail) => {
+                format!("{device} unreachable: {detail}")
+            }
             FireSendError::Rejected { status, detail } => {
                 format!("{device} rejected fire request ({status}): {detail}")
             }
@@ -300,7 +337,9 @@ impl FireSendError {
 impl std::fmt::Display for FireSendError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            FireSendError::Transport(detail) => write!(f, "fire request unreachable: {detail}"),
+            FireSendError::Unreachable(detail) | FireSendError::Transport(detail) => {
+                write!(f, "fire request unreachable: {detail}")
+            }
             FireSendError::Rejected { status, detail } => {
                 write!(f, "target rejected fire request ({status}): {detail}")
             }
@@ -339,22 +378,65 @@ pub async fn post_signed_envelope(
     label: &str,
     bytes: Vec<u8>,
 ) -> Result<serde_json::Value, FireSendError> {
+    let response = send_envelope(base_url, route, label, bytes).await?;
+    decode_response(response, label, false).await
+}
+
+async fn send_envelope(
+    base_url: &str,
+    route: &str,
+    label: &str,
+    bytes: Vec<u8>,
+) -> Result<reqwest::Response, FireSendError> {
+    // A device that is off drops the connection attempt without refusing it.
+    // The connect timeout ends that wait as a connect failure (`Unreachable`),
+    // before any byte of the request is sent.
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|error| SqliteError::Other(format!("{label} client: {error}")))?;
-    let response = client
+    client
         .post(format!("{}{route}", base_url.trim_end_matches('/')))
         .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
         .body(bytes)
         .send()
         .await
-        .map_err(|error| FireSendError::Transport(error.to_string()))?;
+        .map_err(|error| {
+            if error.is_connect() {
+                FireSendError::Unreachable(error.to_string())
+            } else {
+                FireSendError::Transport(error.to_string())
+            }
+        })
+}
+
+async fn decode_response(
+    response: reqwest::Response,
+    label: &str,
+    has_operation_id: bool,
+) -> Result<serde_json::Value, FireSendError> {
     let status = response.status();
-    let body: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|error| SqliteError::Other(format!("{label} response decode: {error}")))?;
+    if has_operation_id && matches!(status.as_u16(), 502 | 503 | 521..=523) {
+        return Err(FireSendError::Unreachable(format!(
+            "gateway answered {status} for the device"
+        )));
+    }
+    let body: serde_json::Value = response.json().await.map_err(|error| {
+        if has_operation_id && status.is_client_error() {
+            FireSendError::Rejected {
+                status,
+                detail: status
+                    .canonical_reason()
+                    .unwrap_or("request rejected")
+                    .into(),
+            }
+        } else {
+            FireSendError::Transport(format!("{label} response decode: {error}"))
+        }
+    })?;
     if !status.is_success() {
         let detail = body
             .get("error")
@@ -375,5 +457,6 @@ pub async fn send_fire_request(
     request: &FireRequest,
 ) -> Result<serde_json::Value, FireSendError> {
     let bytes = seal_fire_request(identity, clock, request)?;
-    post_signed_envelope(base_url, START_ROUTE, "start", bytes).await
+    let response = send_envelope(base_url, START_ROUTE, "start", bytes).await?;
+    decode_response(response, "start", request.operation_id.is_some()).await
 }

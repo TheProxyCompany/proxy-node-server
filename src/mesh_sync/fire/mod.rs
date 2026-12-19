@@ -21,6 +21,7 @@
 //! fingerprint of the definition's files matches this device's replicated
 //! copy, so a fire refuses loudly instead of executing a stale definition.
 
+mod completed;
 pub mod envelope;
 pub mod server;
 
@@ -29,6 +30,7 @@ use std::time::Duration;
 use crate::sqlite::SqliteError;
 use serde::Serialize;
 
+pub use completed::COMPLETED_OPERATION_RETENTION_HOURS;
 pub use envelope::{
     EnvelopeError, FireReject, FireStage, VerifiedFire, seal_fire_request, seal_signed_envelope,
     verify_fire_request, verify_signed_envelope,
@@ -113,6 +115,7 @@ pub struct FireRequest {
     pub source: Option<String>,
     /// Optional parent conversation id for child-party lineage / inheritance.
     pub parent_conversation_id: Option<String>,
+    pub operation_id: Option<String>,
 }
 
 impl FireRequest {
@@ -144,7 +147,13 @@ impl FireRequest {
             conversation_id: trim_opt(conversation_id),
             source: trim_opt(source),
             parent_conversation_id: trim_opt(parent_conversation_id),
+            operation_id: None,
         }
+    }
+
+    pub fn with_operation_id(mut self, id: String) -> Self {
+        self.operation_id = Some(id);
+        self
     }
 
     /// Decode a postcard payload. Postcard is positional and `title`,
@@ -171,9 +180,13 @@ impl FireRequest {
             [] => (None, &[][..]),
             rest => postcard::take_from_bytes::<Option<String>>(rest)?,
         };
-        let (parent_conversation_id, _) = match rest {
+        let (parent_conversation_id, rest) = match rest {
             [] => (None, &[][..]),
             rest => postcard::take_from_bytes::<Option<String>>(rest)?,
+        };
+        let operation_id = match rest {
+            [] => None,
+            rest => postcard::take_from_bytes::<Option<String>>(rest)?.0,
         };
         Ok(Self {
             party_id,
@@ -186,6 +199,7 @@ impl FireRequest {
             conversation_id,
             source,
             parent_conversation_id,
+            operation_id,
         })
     }
 }
