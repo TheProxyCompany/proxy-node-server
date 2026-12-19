@@ -31,18 +31,21 @@ fn signal(group: libc::pid_t, signal: i32) {
     if io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) {
         #[link(name = "proc")]
         unsafe extern "C" {
-            fn proc_listpgrppids(group: u32, buffer: *mut libc::c_void, size: i32) -> i32;
+            fn proc_listpgrppids(
+                pgrpid: libc::pid_t,
+                buffer: *mut libc::c_void,
+                buffersize: i32,
+            ) -> i32;
         }
         let mut members = vec![0i32; 128];
         let count = loop {
             let bytes = std::mem::size_of_val(members.as_slice()) as i32;
-            let used =
-                unsafe { proc_listpgrppids(group as u32, members.as_mut_ptr().cast(), bytes) };
+            let used = unsafe { proc_listpgrppids(group, members.as_mut_ptr().cast(), bytes) };
             if used <= 0 {
                 break 0;
             }
-            if used < bytes {
-                break (used as usize) / std::mem::size_of::<i32>();
+            if (used as usize) < members.len() {
+                break used as usize;
             }
             members.resize(members.len() * 2, 0);
         };
