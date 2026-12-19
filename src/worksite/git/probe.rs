@@ -9,25 +9,38 @@ use super::{PUSH_TIMEOUT, TimedGitOutcome, git, git_bounded, git_output, git_tim
 const CHERRY_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn submodule_paths(path: &Path) -> Vec<String> {
-    let gitmodules = path.join(".gitmodules");
-    if !gitmodules.exists() {
-        return Vec::new();
+    read_submodules(path).unwrap_or_default()
+}
+
+fn read_submodules(path: &Path) -> Option<Vec<String>> {
+    if !path.join(".gitmodules").try_exists().ok()? {
+        return Some(Vec::new());
     }
-    let Ok(output) = git(
+    let output = git_output(
         path,
         &[
             "config",
+            "-z",
             "--file",
             ".gitmodules",
             "--get-regexp",
-            r"submodule\..*\.path",
+            r"^submodule\..*\.path$",
         ],
-    ) else {
-        return Vec::new();
-    };
-    output
-        .lines()
-        .filter_map(|line| line.split_once(' ').map(|(_, sub)| sub.to_string()))
+    )
+    .ok()?;
+    match output.status.code()? {
+        1 => return Some(Vec::new()),
+        0 => (),
+        _ => return None,
+    }
+    std::str::from_utf8(&output.stdout)
+        .ok()?
+        .split_terminator('\0')
+        .map(|record| {
+            let (_, sub) = record.split_once('\n')?;
+            (super::safe_relative_file(sub) && sub != "." && !path.join(sub).is_symlink())
+                .then(|| sub.to_owned())
+        })
         .collect()
 }
 
@@ -42,22 +55,6 @@ pub fn submodule_branch(path: &Path, sub: &str) -> String {
         ],
     )
     .unwrap_or_else(|_| "main".to_string())
-}
-
-fn populated_submodule(sub_dir: &Path) -> bool {
-    if !sub_dir.join(".git").exists() {
-        return false;
-    }
-    std::fs::read_dir(sub_dir)
-        .map(|mut entries| {
-            entries.any(|entry| {
-                entry
-                    .ok()
-                    .map(|entry| entry.file_name() != std::ffi::OsStr::new(".git"))
-                    .unwrap_or(false)
-            })
-        })
-        .unwrap_or(true)
 }
 
 fn porcelain_count(dir: &Path, submodules: &[String], root: bool) -> Option<i64> {
@@ -90,13 +87,9 @@ fn porcelain_count(dir: &Path, submodules: &[String], root: bool) -> Option<i64>
         if root && name == ".worktree-env" {
             continue;
         }
-        if submodules.iter().any(|sub| sub == name) && populated_submodule(&dir.join(name)) {
+        if submodules.iter().any(|sub| sub == name) && dir.join(name).join(".git").exists() {
             if entry[0] != b' ' {
                 count += 1;
-            }
-            if !root {
-                let sub = dir.join(name);
-                count += porcelain_count(&sub, &submodule_paths(&sub), false)?;
             }
         } else {
             count += 1;
@@ -168,7 +161,7 @@ fn ahead_count(dir: &Path, branch: &str) -> Option<i64> {
 pub fn refresh_upstreams(path: &Path) {
     for sub in submodule_paths(path) {
         let sub_dir = path.join(&sub);
-        if !populated_submodule(&sub_dir) {
+        if !sub_dir.join(".git").exists() {
             continue;
         }
         let branch = submodule_branch(path, &sub);
@@ -199,19 +192,23 @@ pub fn refresh_upstreams(path: &Path) {
     }
 }
 
-fn operation_in(dir: &Path) -> Option<&'static str> {
-    let git_dir = PathBuf::from(git(dir, &["rev-parse", "--absolute-git-dir"]).ok()?);
-    if git_dir.join("rebase-merge").exists() || git_dir.join("rebase-apply").exists() {
-        Some("rebase")
-    } else if git_dir.join("MERGE_HEAD").exists() {
-        Some("merge")
-    } else if git_dir.join("CHERRY_PICK_HEAD").exists() {
-        Some("cherry-pick")
-    } else if git_dir.join("BISECT_LOG").exists() {
-        Some("bisect")
-    } else {
-        None
-    }
+fn operation_in(dir: &Path) -> Result<Option<&'static str>, String> {
+    let git_dir = PathBuf::from(git(dir, &["rev-parse", "--absolute-git-dir"])?);
+    Ok(
+        if git_dir.join("rebase-merge").exists() || git_dir.join("rebase-apply").exists() {
+            Some("rebase")
+        } else if git_dir.join("MERGE_HEAD").exists() {
+            Some("merge")
+        } else if git_dir.join("CHERRY_PICK_HEAD").exists() {
+            Some("cherry-pick")
+        } else if git_dir.join("REVERT_HEAD").exists() {
+            Some("revert")
+        } else if git_dir.join("BISECT_LOG").exists() {
+            Some("bisect")
+        } else {
+            None
+        },
+    )
 }
 
 #[derive(Debug, Clone, Default)]
@@ -285,7 +282,9 @@ pub fn probe(path: &Path) -> SiteHealth {
         return health;
     }
     health.probe_ok = true;
-    let submodules = submodule_paths(path);
+    let Some(submodules) = read_submodules(path) else {
+        return SiteHealth::default();
+    };
     match porcelain_count(path, &submodules, true) {
         Some(count) => health.root_dirty_files = count,
         None => health.probe_ok = false,
@@ -297,32 +296,47 @@ pub fn probe(path: &Path) -> SiteHealth {
     }
     health.branch = branch(path);
     health.head_subject = head_subject(path);
-    if let Some(op) = operation_in(path) {
-        health.operation_in_progress = Some(format!("{op} (root)"));
+    match operation_in(path) {
+        Ok(Some(op)) => health.operation_in_progress = Some(format!("{op} (root)")),
+        Ok(None) => (),
+        Err(_) => health.probe_ok = false,
     }
-    for sub in &submodules {
-        let sub_dir = path.join(sub);
-        if !populated_submodule(&sub_dir) {
+    // An unfinished operation need not change the parent gitlink.
+    let mut pending: Vec<_> = submodules.into_iter().map(|sub| (sub, true)).collect();
+    while let Some((sub, direct)) = pending.pop() {
+        let sub_dir = path.join(&sub);
+        if !sub_dir.join(".git").exists() {
             continue;
         }
-        let dirty =
-            porcelain_count(&sub_dir, &submodule_paths(&sub_dir), false).unwrap_or_else(|| {
-                health.probe_ok = false;
-                0
-            });
-        let ahead = ahead_count(&sub_dir, &submodule_branch(path, sub)).unwrap_or_else(|| {
+        let Some(children) = read_submodules(&sub_dir) else {
             health.probe_ok = false;
-            0
-        });
+            continue;
+        };
+        let dirty = porcelain_count(&sub_dir, &children, false);
+        pending.extend(
+            children
+                .into_iter()
+                .map(|child| (format!("{sub}/{child}"), false)),
+        );
+        let ahead = if direct {
+            ahead_count(&sub_dir, &submodule_branch(path, &sub))
+        } else {
+            root_ahead(&sub_dir)
+        };
+        let (Some(dirty), Some(ahead), Ok(operation)) = (dirty, ahead, operation_in(&sub_dir))
+        else {
+            health.probe_ok = false;
+            continue;
+        };
         health.dirty_files += dirty;
         health.ahead_commits += ahead;
-        if dirty > 0 || ahead > 0 {
-            health.per_submodule.insert(sub.clone(), (dirty, ahead));
+        if let Some(op) = operation {
+            health
+                .operation_in_progress
+                .get_or_insert_with(|| format!("{op} ({sub})"));
         }
-        if health.operation_in_progress.is_none()
-            && let Some(op) = operation_in(&sub_dir)
-        {
-            health.operation_in_progress = Some(format!("{op} ({sub})"));
+        if dirty > 0 || ahead > 0 {
+            health.per_submodule.insert(sub, (dirty, ahead));
         }
     }
     health
