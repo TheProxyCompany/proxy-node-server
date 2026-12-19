@@ -1,24 +1,32 @@
 use std::sync::Arc;
 
-use reqwest::{Client, StatusCode};
+use reqwest::{Client, Response, StatusCode, Url};
+use serde::Deserialize;
 use serde_json::Value;
 
+use crate::inference::error::{ERROR_CODE_FIELDS, envelope_error_message, envelope_error_type};
 use crate::inference::{CredentialStore, InferenceError};
 
 const API_BASE: &str = "https://api.openai.com";
-const INSUFFICIENT_QUOTA: &str = "insufficient_quota";
+const OPENROUTER: &str = "openrouter";
+const OPENROUTER_HOST: &str = "openrouter.ai";
 
 pub(super) fn resolve_api_key(
     credentials: &Arc<dyn CredentialStore>,
     credential_provider: Option<&str>,
 ) -> Result<Option<String>, InferenceError> {
+    let lookup = |provider| {
+        credentials
+            .get(provider)
+            .map(|key| key.trim().to_string())
+            .filter(|key| !key.is_empty())
+    };
     match credential_provider {
         None => Ok(None),
         Some(provider) if crate::inference::proxy_credits::is_local_auth_provider(provider) => {
-            Ok(credentials.get(provider))
+            Ok(lookup(provider))
         }
-        Some(provider) => credentials
-            .get(provider)
+        Some(provider) => lookup(provider)
             .map(Some)
             .ok_or_else(|| InferenceError::NoCredentials(provider.to_string())),
     }
@@ -32,22 +40,13 @@ pub async fn list_models(
     credential_provider: Option<&str>,
 ) -> Result<Vec<String>, InferenceError> {
     let api_key = resolve_api_key(credentials, credential_provider)?;
-    let models_url = api_url(base_url, "models");
-    let mut request_builder = http.get(&models_url);
-    if let Some(api_key) = api_key {
-        request_builder = request_builder.header("Authorization", format!("Bearer {api_key}"));
-    }
-    let response = request_builder.send().await?;
+    let provider = credential_provider.unwrap_or("openai-compatible");
 
-    let status = response.status();
-    if !status.is_success() {
-        let error_text = response.text().await.unwrap_or_default();
-        return Err(error_from_body(
-            status,
-            error_text,
-            credential_provider.unwrap_or("openai-compatible"),
-        ));
+    let mut request_builder = http.get(api_url(base_url, credential_provider, "models")?);
+    if let Some(api_key) = api_key {
+        request_builder = request_builder.bearer_auth(api_key);
     }
+    let response = checked_response(request_builder.send().await?, provider).await?;
 
     let body: Value = response.json().await.map_err(|e| {
         InferenceError::StreamParse(format!("Failed to parse models response: {e}"))
@@ -63,76 +62,254 @@ pub async fn list_models(
     Ok(models)
 }
 
-pub(super) fn api_url(base_url: Option<&str>, path: &str) -> String {
-    format!("{}/{}", api_base(base_url.unwrap_or(API_BASE)), path)
+fn is_openrouter_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    host == OPENROUTER_HOST || host.ends_with(".openrouter.ai")
 }
 
-/// Base URL every OpenAI-compatible path hangs from: a bare host gets `/v1`.
-pub fn api_base(base_url: &str) -> String {
-    let base = base_url.trim_end_matches('/');
-    let after_scheme = base.split_once("://").map(|(_, rest)| rest).unwrap_or(base);
-    if after_scheme.contains('/') {
-        base.to_string()
-    } else {
-        format!("{base}/v1")
+fn parse_endpoint(base: &str) -> Result<Url, InferenceError> {
+    let base = base.trim();
+    if !base.contains("://") && !base.starts_with('/') && !base.contains(['@', '\\']) {
+        let inferred = Url::parse(&format!("https://{base}"));
+        if let Some(url) = inferred
+            .ok()
+            .filter(|url| url.domain().is_some_and(is_openrouter_host))
+        {
+            return Ok(url);
+        }
     }
+    Url::parse(base).map_err(|error| {
+        InferenceError::InvalidRequest(format!("Invalid provider endpoint: {error}"))
+    })
+}
+
+pub fn is_openrouter_route(base_url: Option<&str>, credential_provider: Option<&str>) -> bool {
+    credential_provider
+        .and_then(|provider| provider.trim().split('-').next())
+        .is_some_and(|family| family.eq_ignore_ascii_case(OPENROUTER))
+        || base_url
+            .and_then(|base| parse_endpoint(base).ok())
+            .is_some_and(|url| url.domain().is_some_and(is_openrouter_host))
+}
+
+#[derive(Deserialize)]
+struct KeyDetails {
+    is_provisioning_key: Option<bool>,
+    is_management_key: Option<bool>,
+    usage: Option<f64>,
+    byok_usage: Option<f64>,
+    include_byok_in_limit: Option<bool>,
+    limit: Option<f64>,
+    limit_reset: Option<String>,
+    limit_remaining: Option<f64>,
+    effective_budget: Option<KeyBudget>,
+}
+
+#[derive(Deserialize)]
+struct KeyBudget {
+    spend_usd: Option<f64>,
+    limit_usd: Option<f64>,
+    remaining_usd: Option<f64>,
+    scope: Option<String>,
+    reset_interval: Option<String>,
+}
+
+impl KeyDetails {
+    fn lifetime_spend(&self, effective: Option<&KeyBudget>) -> Option<(f64, f64)> {
+        let amounts = match effective {
+            Some(budget) => budget.spend_usd.zip(budget.limit_usd),
+            None => {
+                let limit = self.limit?;
+                let spent_from_balance = self.limit_remaining.map(|remaining| limit - remaining);
+                let spend = if self.include_byok_in_limit == Some(true) {
+                    self.usage
+                        .zip(self.byok_usage)
+                        .map(|(usage, byok)| usage + byok)
+                        .or(spent_from_balance)?
+                } else {
+                    let usage = self.usage?;
+                    spent_from_balance.map_or(usage, |spent| usage.max(spent))
+                };
+                Some((spend, limit))
+            }
+        };
+        amounts.filter(|(spend, limit)| {
+            spend.is_finite() && limit.is_finite() && *spend >= 0.0 && *limit >= 0.0
+        })
+    }
+}
+
+pub async fn validate_openrouter_key(
+    http: &Client,
+    credentials: &Arc<dyn CredentialStore>,
+    base_url: Option<&str>,
+    credential_provider: Option<&str>,
+) -> Result<(), InferenceError> {
+    let provider = credential_provider.unwrap_or(OPENROUTER);
+    let api_key = resolve_api_key(credentials, credential_provider)?
+        .ok_or_else(|| InferenceError::NoCredentials(provider.into()))?;
+    let response = http
+        .get(api_url(base_url, Some(OPENROUTER), "key")?)
+        .bearer_auth(api_key)
+        .send()
+        .await?;
+
+    let response = checked_response(response, provider).await?;
+
+    let body: Value = response.json().await.map_err(|e| {
+        InferenceError::StreamParse(format!("Failed to parse OpenRouter key response: {e}"))
+    })?;
+    validate_key_details(&body, provider)
+}
+
+fn validate_key_details(body: &Value, provider: &str) -> Result<(), InferenceError> {
+    let data = body
+        .get("data")
+        .and_then(Value::as_object)
+        .ok_or_else(|| InferenceError::StreamParse("Missing OpenRouter key details".into()))?;
+    const KEY_FIELDS: &[&str] = &[
+        "limit_remaining",
+        "limit",
+        "usage",
+        "label",
+        "is_free_tier",
+        "is_provisioning_key",
+        "is_management_key",
+        "effective_budget",
+    ];
+    if !KEY_FIELDS.iter().any(|field| data.contains_key(*field)) {
+        return Err(InferenceError::StreamParse(
+            "Missing OpenRouter key details".into(),
+        ));
+    }
+    let key = KeyDetails::deserialize(body.get("data").unwrap())?;
+    let is_management = key.is_management_key.unwrap_or(false);
+    if is_management || key.is_provisioning_key.unwrap_or(false) {
+        let kind = if is_management {
+            "management"
+        } else {
+            "provisioning"
+        };
+        return Err(InferenceError::api_error_from_body(
+            403,
+            format!("OpenRouter {kind} keys cannot be used for inference"),
+        ));
+    }
+    let exhausted = |remaining: f64| remaining <= 0.0;
+    let effective = key
+        .effective_budget
+        .as_ref()
+        .filter(|budget| budget.remaining_usd.is_some_and(exhausted));
+    let (reason, reset, lifetime_spend) = match effective {
+        Some(budget) if budget.scope.as_deref() != Some("key_limit") => {
+            let reason = match budget.scope.as_deref() {
+                Some("workspace") => "workspace budget exhausted",
+                Some(
+                    "workspace_default_member" | "workspace_default_key" | "member" | "api_key",
+                ) => "guardrail budget exhausted",
+                _ => "budget exhausted",
+            };
+            (reason, budget.reset_interval.as_deref(), None)
+        }
+        _ if effective.is_some() || key.limit_remaining.is_some_and(exhausted) => (
+            "key limit exceeded",
+            effective
+                .and_then(|budget| budget.reset_interval.as_deref())
+                .or(key.limit_reset.as_deref()),
+            Some(key.lifetime_spend(effective)),
+        ),
+        _ => return Ok(()),
+    };
+    let balance = match (reset.map(str::trim), lifetime_spend) {
+        (Some(reset), _) if !reset.is_empty() => format!("$0.00 remaining; resets {reset}"),
+        (_, Some(Some((spend, limit)))) => {
+            format!("$0.00 remaining; ${spend:.2} of ${limit:.2} used; does not reset")
+        }
+        (_, Some(None)) => "$0.00 remaining; does not reset".into(),
+        _ => "$0.00 remaining".into(),
+    };
+    Err(InferenceError::InsufficientQuota {
+        provider: provider.into(),
+        message: format!("OpenRouter {reason} ({balance})"),
+    })
+}
+
+pub(super) fn api_url(
+    base_url: Option<&str>,
+    credential_provider: Option<&str>,
+    path: &str,
+) -> Result<Url, InferenceError> {
+    const ENDPOINTS: &[&str] = &[
+        "/responses/compact",
+        "/chat/completions",
+        "/responses",
+        "/messages",
+        "/models",
+        "/key",
+    ];
+    let openrouter = is_openrouter_route(base_url, credential_provider);
+    let default = if openrouter {
+        "https://openrouter.ai/api/v1"
+    } else {
+        API_BASE
+    };
+    let mut url = parse_endpoint(base_url.unwrap_or(default))?;
+    let raw = url.path().trim_end_matches('/');
+    let endpoint = if openrouter {
+        let stripped = ENDPOINTS.iter().find_map(|suffix| raw.strip_suffix(suffix));
+        let prefix = stripped.unwrap_or(raw);
+        if let Some(gateway) = prefix
+            .strip_suffix("/api/v1beta")
+            .or_else(|| prefix.strip_suffix("/v1beta"))
+        {
+            format!("{gateway}/api/v1/{path}")
+        } else if prefix.ends_with("/api") {
+            format!("{prefix}/v1/{path}")
+        } else if prefix.is_empty()
+            && (raw.is_empty() || url.domain().is_some_and(is_openrouter_host))
+        {
+            format!("/api/v1/{path}")
+        } else {
+            format!("{prefix}/{path}")
+        }
+    } else if raw.is_empty() {
+        format!("/v1/{path}")
+    } else {
+        format!("{raw}/{path}")
+    };
+    url.set_path(&endpoint);
+    url.set_fragment(None);
+    Ok(url)
+}
+
+pub(super) async fn checked_response(
+    response: Response,
+    provider: &str,
+) -> Result<Response, InferenceError> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    let body = response.text().await.unwrap_or_default();
+    Err(error_from_body(status, body, provider))
 }
 
 pub fn error_from_body(status: StatusCode, error_text: String, provider: &str) -> InferenceError {
-    let (error_code, error_message) = parse_error_code_and_message(&error_text);
-    if status.as_u16() == 429 {
-        let quota_message = error_message.as_deref().unwrap_or(error_text.as_str());
-        if error_code.as_deref() == Some(INSUFFICIENT_QUOTA)
-            || has_quota_or_billing_message(quota_message)
-        {
-            return InferenceError::InsufficientQuota {
-                provider: provider.to_string(),
-                message: error_message.unwrap_or_else(|| error_text.clone()),
-            };
-        }
-        return InferenceError::RateLimited {
-            message: error_message.unwrap_or(error_text),
-        };
+    if !matches!(status.as_u16(), 402 | 403 | 429) {
+        return InferenceError::api_error_from_body(status.as_u16(), error_text);
     }
-    if status.as_u16() == 403 {
-        let quota_message = error_message.as_deref().unwrap_or(error_text.as_str());
-        if error_code.as_deref() == Some(INSUFFICIENT_QUOTA)
-            || has_quota_or_billing_message(quota_message)
-        {
-            return InferenceError::InsufficientQuota {
-                provider: provider.to_string(),
-                message: error_message.unwrap_or_else(|| error_text.clone()),
-            };
+    let body: Value = serde_json::from_str(&error_text).unwrap_or_default();
+    let code = envelope_error_type(&body, ERROR_CODE_FIELDS);
+    let message = envelope_error_message(&body).unwrap_or(&error_text);
+    match InferenceError::from_status_error(
+        status.as_u16(),
+        code.as_deref(),
+        message.into(),
+        provider,
+    ) {
+        InferenceError::ApiError { .. } => {
+            InferenceError::api_error_from_body(status.as_u16(), error_text)
         }
+        err => err,
     }
-    InferenceError::api_error_from_body(status.as_u16(), error_text)
-}
-
-fn parse_error_code_and_message(error_text: &str) -> (Option<String>, Option<String>) {
-    let Ok(body) = serde_json::from_str::<Value>(error_text) else {
-        return (None, None);
-    };
-    let code = body
-        .get("error")
-        .and_then(|err| {
-            err.get("code")
-                .and_then(|value| value.as_str())
-                .or_else(|| err.get("type").and_then(|value| value.as_str()))
-        })
-        .or_else(|| body.get("code").and_then(|value| value.as_str()))
-        .or_else(|| body.get("type").and_then(|value| value.as_str()))
-        .map(|value| value.to_string());
-    let message = body
-        .get("error")
-        .and_then(|err| err.get("message"))
-        .and_then(|value| value.as_str())
-        .or_else(|| body.get("message").and_then(|value| value.as_str()))
-        .or_else(|| body.get("error").and_then(|value| value.as_str()))
-        .map(|value| value.to_string());
-    (code, message)
-}
-
-fn has_quota_or_billing_message(message: &str) -> bool {
-    let message = message.to_ascii_lowercase();
-    message.contains("quota") || message.contains("billing") || message.contains("credit")
 }

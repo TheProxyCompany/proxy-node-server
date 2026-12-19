@@ -18,17 +18,12 @@ pub fn parse_sse_event(
         Err(e) => return vec![Err(InferenceError::StreamParse(e.to_string()))],
     };
 
-    if let Some(error) = json.get("error") {
-        let error_type = error
-            .get("status")
-            .and_then(crate::inference::error::specific_error_code)
-            .or_else(|| {
-                error
-                    .get("code")
-                    .and_then(crate::inference::error::specific_error_code)
-            });
-        let message = error["message"]
-            .as_str()
+    if json.get("error").is_some() {
+        let error_type = crate::inference::error::envelope_error_type(
+            &json,
+            &["/status", "/code", "/type", "/metadata/provider_code"],
+        );
+        let message = crate::inference::error::envelope_error_message(&json)
             .unwrap_or("Unknown error")
             .to_string();
         events.push(Ok(ProviderChunk::Error {

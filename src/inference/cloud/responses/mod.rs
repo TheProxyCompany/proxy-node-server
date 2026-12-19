@@ -42,7 +42,7 @@ pub async fn stream(
 
     let credential_provider_label = credential_provider.unwrap_or("openai-compatible");
     let body = build_request(&request);
-    let api_url = openai_compatible::api_url(base_url, "responses");
+    let api_url = openai_compatible::api_url(base_url, credential_provider, "responses")?;
     tracing::debug!(
         model = %request.model.name,
         credential_provider = credential_provider_label,
@@ -52,7 +52,7 @@ pub async fn stream(
     );
 
     let mut request_builder = http
-        .post(&api_url)
+        .post(api_url)
         .header("content-type", "application/json");
     if let Some(api_key) = api_key {
         request_builder = request_builder.header("Authorization", format!("Bearer {}", api_key));
@@ -77,15 +77,7 @@ async fn finish_responses_stream(
     credential_provider_label: &str,
     request: &InferenceRequest,
 ) -> Result<InferenceStream, InferenceError> {
-    let status = response.status();
-    if !status.is_success() {
-        let error_text = response.text().await.unwrap_or_default();
-        return Err(openai_compatible::error_from_body(
-            status,
-            error_text,
-            credential_provider_label,
-        ));
-    }
+    let response = openai_compatible::checked_response(response, credential_provider_label).await?;
 
     let mut sequence_number = 0u64;
     let metadata = InferenceStreamMetadataHandle::default();

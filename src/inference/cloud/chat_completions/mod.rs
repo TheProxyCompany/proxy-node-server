@@ -36,11 +36,9 @@ pub async fn stream(
 ) -> Result<InferenceStream, InferenceError> {
     let api_key = resolve_api_key(credentials, credential_provider)?;
     let credential_provider_label = credential_provider.unwrap_or("openai-compatible");
-    let is_openrouter_route = credential_provider
-        .map(|provider| is_openrouter_route(base_url, provider))
-        .unwrap_or(false);
+    let is_openrouter_route = openai_compatible::is_openrouter_route(base_url, credential_provider);
     let body = merged_request_body(&request, is_openrouter_route)?;
-    let api_url = openai_compatible::api_url(base_url, "chat/completions");
+    let api_url = openai_compatible::api_url(base_url, credential_provider, "chat/completions")?;
     tracing::debug!(
         model = %request.model.name,
         credential_provider = credential_provider_label,
@@ -50,7 +48,7 @@ pub async fn stream(
     );
 
     let mut request_builder = http
-        .post(&api_url)
+        .post(api_url)
         .header("content-type", "application/json");
     if let Some(api_key) = api_key {
         request_builder = request_builder.header("Authorization", format!("Bearer {api_key}"));
@@ -62,15 +60,7 @@ pub async fn stream(
     }
     let response = request_builder.json(&body).send().await?;
 
-    let status = response.status();
-    if !status.is_success() {
-        let error_text = response.text().await.unwrap_or_default();
-        return Err(openai_compatible::error_from_body(
-            status,
-            error_text,
-            credential_provider_label,
-        ));
-    }
+    let response = openai_compatible::checked_response(response, credential_provider_label).await?;
 
     Ok(stream_response(response, request.model.name.clone()).await)
 }
@@ -88,13 +78,6 @@ pub async fn stream_response(response: reqwest::Response, model: String) -> Infe
     })
     .await;
     adapt_provider_stream(model, provider_rx)
-}
-
-pub fn is_openrouter_route(base_url: Option<&str>, credential_provider: &str) -> bool {
-    credential_provider.eq_ignore_ascii_case("openrouter")
-        || base_url
-            .map(|url| url.to_ascii_lowercase().contains("openrouter.ai"))
-            .unwrap_or(false)
 }
 
 /// Restrict Google replay metadata to Gemini routes, including paid model ids.

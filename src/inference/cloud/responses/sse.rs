@@ -1,4 +1,7 @@
 use super::*;
+use crate::inference::error::{
+    ERROR_CODE_FIELDS, envelope_error_message, envelope_error_type, ranked_error_type,
+};
 
 pub fn parse_sse_event(
     event_type: &str,
@@ -67,29 +70,11 @@ pub fn parse_sse_event(
                 }
                 Err(err) => return vec![Err(err)],
             }
-            if let Some(error) = json.pointer("/response/error") {
-                let error_type = error
-                    .get("code")
-                    .and_then(crate::inference::error::specific_error_code)
-                    .or_else(|| {
-                        error
-                            .get("type")
-                            .and_then(crate::inference::error::specific_error_code)
-                    });
-                let message = error
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                if error_type.is_some() || message.is_some() {
-                    events.push(Ok(ResponseEvent::Error(StreamErrorEvent {
-                        sequence_number: next_sequence(sequence_number),
-                        error: StreamErrorDetail {
-                            error_type: error_type.unwrap_or_else(|| "response_failed".to_string()),
-                            message: message.unwrap_or("Upstream response failed").to_string(),
-                        },
-                    })));
-                }
+            if let Some(error) = failed_response_error(&json) {
+                events.push(Ok(ResponseEvent::Error(StreamErrorEvent {
+                    sequence_number: next_sequence(sequence_number),
+                    error,
+                })));
             }
         }
         "response.incomplete" => match parse_response_snapshot(&json) {
@@ -312,27 +297,10 @@ pub fn parse_sse_event(
             }
         }
         "error" => {
-            let message = json
-                .get("error")
-                .and_then(|e| e.get("message"))
-                .and_then(Value::as_str)
-                .or_else(|| json.get("message").and_then(Value::as_str))
+            let message = envelope_error_message(&json)
                 .unwrap_or("Unknown error")
                 .to_string();
-            let error_type = json
-                .get("error")
-                .and_then(|e| {
-                    e.get("code")
-                        .and_then(crate::inference::error::specific_error_code)
-                        .or_else(|| {
-                            e.get("type")
-                                .and_then(crate::inference::error::specific_error_code)
-                        })
-                })
-                .or_else(|| {
-                    json.get("code")
-                        .and_then(crate::inference::error::specific_error_code)
-                })
+            let error_type = envelope_error_type(&json, ERROR_CODE_FIELDS)
                 .unwrap_or_else(|| "stream_error".to_string());
             events.push(Ok(ResponseEvent::Error(StreamErrorEvent {
                 sequence_number: next_sequence(sequence_number),
@@ -347,6 +315,21 @@ pub fn parse_sse_event(
     }
 
     events
+}
+
+pub(crate) fn failed_response_error(frame: &Value) -> Option<StreamErrorDetail> {
+    let response = &frame["response"];
+    let error_type = ranked_error_type(&[
+        (&response["error"], ERROR_CODE_FIELDS),
+        (response, ERROR_CODE_FIELDS),
+        (&frame["error"], ERROR_CODE_FIELDS),
+        (frame, &["/code", "/metadata/provider_code"]),
+    ]);
+    let message = envelope_error_message(response).or_else(|| envelope_error_message(frame));
+    (error_type.is_some() || message.is_some()).then(|| StreamErrorDetail {
+        error_type: error_type.unwrap_or_else(|| "response_failed".to_string()),
+        message: message.unwrap_or("Upstream response failed").to_string(),
+    })
 }
 
 pub fn capture_usage_extras(metadata: &InferenceStreamMetadataHandle, json: &Value) {

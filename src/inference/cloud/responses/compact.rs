@@ -27,24 +27,20 @@ pub async fn compact(
     let api_key = resolve_api_key(credentials, credential_provider)?;
 
     let body = build_compact_request(model, input, instructions);
-    let api_url = openai_compatible::api_url(base_url, "responses/compact");
+    let api_url = openai_compatible::api_url(base_url, credential_provider, "responses/compact")?;
     let mut request_builder = http
-        .post(&api_url)
+        .post(api_url)
         .header("content-type", "application/json");
     if let Some(api_key) = api_key {
         request_builder = request_builder.header("Authorization", format!("Bearer {}", api_key));
     }
     let response = request_builder.json(&body).send().await?;
 
-    let status = response.status();
-    if !status.is_success() {
-        let error_text = response.text().await.unwrap_or_default();
-        return Err(openai_compatible::error_from_body(
-            status,
-            error_text,
-            credential_provider.unwrap_or("openai-compatible"),
-        ));
-    }
+    let response = openai_compatible::checked_response(
+        response,
+        credential_provider.unwrap_or("openai-compatible"),
+    )
+    .await?;
 
     let body: Value = response.json().await.map_err(|e| {
         InferenceError::StreamParse(format!("Failed to parse compact response: {}", e))

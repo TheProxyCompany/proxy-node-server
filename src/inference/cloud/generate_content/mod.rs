@@ -13,10 +13,10 @@
 pub mod build;
 pub mod sse;
 
-use crate::inference::cloud::spawn_sse_parser;
 use crate::inference::cloud::{
     ProviderChunk, ProviderFinishReason, ProviderUsage, adapt_provider_stream,
 };
+use crate::inference::cloud::{openai_compatible, spawn_sse_parser};
 use crate::inference::{
     ContentBlock, CredentialStore, ImageSource, InferenceError, InferenceRequest, InferenceStream,
     Role, ToolChoice,
@@ -123,6 +123,8 @@ pub async fn list_models(
 ) -> Result<Vec<String>, InferenceError> {
     let api_key = credentials
         .get(credential_provider)
+        .map(|key| key.trim().to_string())
+        .filter(|key| !key.is_empty())
         .ok_or_else(|| InferenceError::NoCredentials(credential_provider.to_string()))?;
 
     list_models_at(http, API_BASE, &api_key, credential_provider).await
@@ -195,6 +197,12 @@ pub async fn stream(
 ) -> Result<InferenceStream, InferenceError> {
     crate::inference::reject_native_responses_items(&request.messages, "Google GenerateContent")
         .map_err(InferenceError::InvalidRequest)?;
+    let openrouter = openai_compatible::is_openrouter_route(base_url, Some(credential_provider));
+    if openrouter && base_url.is_none() {
+        return Err(InferenceError::InvalidRequest(
+            "An OpenRouter GenerateContent endpoint is required".into(),
+        ));
+    }
     let api_key = credentials
         .get(credential_provider)
         .ok_or_else(|| InferenceError::NoCredentials(credential_provider.to_string()))?;
@@ -204,7 +212,6 @@ pub async fn stream(
         model = %request.model.name,
         credential_provider = credential_provider,
         configured_base_url = ?base_url,
-        api_url = %url,
         "sending generate content inference request"
     );
 
@@ -214,12 +221,19 @@ pub async fn stream(
         base_url.unwrap_or(API_BASE).trim_end_matches('/')
     );
     let body = build_request_for_endpoint(&request, Some(&endpoint_key), false);
-    let first_response = http
-        .post(&url)
-        .header("content-type", "application/json")
-        .json(&body)
-        .send()
-        .await?;
+    let post = async |body: &_| -> Result<_, InferenceError> {
+        let response = http
+            .post(&url)
+            .header("content-type", "application/json")
+            .json(body)
+            .send()
+            .await?;
+        if openrouter && matches!(response.status().as_u16(), 402 | 403 | 429) {
+            return openai_compatible::checked_response(response, credential_provider).await;
+        }
+        Ok(response)
+    };
+    let first_response = post(&body).await?;
 
     let response = if first_response.status().is_success() {
         first_response
@@ -240,12 +254,7 @@ pub async fn stream(
                 credential_provider,
             ));
         };
-        let retry_response = http
-            .post(&url)
-            .header("content-type", "application/json")
-            .json(&retry_body)
-            .send()
-            .await?;
+        let retry_response = post(&retry_body).await?;
         if retry_response.status().is_success() {
             retry_response
         } else {

@@ -277,11 +277,11 @@ pub(crate) async fn stream_chat_responses(
                         let usage = (expected_usage == 1)
                             .then(|| terminal_usage.get(&index).and_then(Option::as_ref))
                             .flatten();
-                        let status =
-                            crate::inference::InferenceError::sse_status_from_error_type(
-                                &payload.error.error_type,
-                            )
-                            .and_then(|code| StatusCode::from_u16(code).ok());
+                        let status = crate::inference::InferenceError::stream_error_status(
+                            &payload.error.error_type,
+                            &payload.error.message,
+                        )
+                        .and_then(|code| StatusCode::from_u16(code).ok());
                         let seat = seats.get(&index);
                         let routes = seat.map(SeatStream::routes).unwrap_or(&[]);
                         yield Ok(emit_stream_error(

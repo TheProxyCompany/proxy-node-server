@@ -82,6 +82,57 @@ pub(super) fn responses_error_event(
     crate::inference::http::sse_json_event("error", &payload).expect("serialize error event")
 }
 
+fn set_error_status(
+    payload: &mut Value,
+    parent_path: &str,
+    detail: &crate::inference::responses_wire::StreamErrorDetail,
+) -> Option<()> {
+    let status =
+        crate::inference::InferenceError::stream_error_status(&detail.error_type, &detail.message)?;
+    payload
+        .as_object_mut()?
+        .insert("status".into(), status.into());
+    if let Some(parent) = payload
+        .pointer_mut(parent_path)
+        .and_then(Value::as_object_mut)
+    {
+        if let Some(error) = parent.get_mut("error").and_then(Value::as_object_mut) {
+            error.insert("status".into(), status.into());
+        } else {
+            parent.insert(
+                "error".into(),
+                json!({
+                    "type": detail.error_type,
+                    "message": detail.message,
+                    "status": status,
+                }),
+            );
+        }
+    }
+    Some(())
+}
+
+pub(super) fn native_error_payload(event: Option<&ResponseEvent>, data: String) -> String {
+    let detail = match event {
+        Some(ResponseEvent::Error(error)) => Some(&error.error),
+        Some(ResponseEvent::ResponseFailed(_)) => None,
+        _ => return data,
+    };
+    let Ok(mut payload) = serde_json::from_str(&data) else {
+        return data;
+    };
+    let changed = match detail {
+        Some(error) => set_error_status(&mut payload, "", error),
+        None => crate::inference::cloud::responses::failed_response_error(&payload)
+            .and_then(|error| set_error_status(&mut payload, "/response", &error)),
+    };
+    if changed.is_some() {
+        payload.to_string()
+    } else {
+        data
+    }
+}
+
 pub(in crate::inference::http) fn abnormal_incomplete(reason: Option<&str>) -> bool {
     !matches!(
         reason,
@@ -217,20 +268,8 @@ pub(crate) fn response_event_payload(event: ResponseEvent) -> Result<Value, serd
             add_event_type("response.reasoning_summary_text.done", payload)
         }
         ResponseEvent::Error(payload) => {
-            let status = crate::inference::InferenceError::sse_status_from_error_type(
-                &payload.error.error_type,
-            )
-            .and_then(|code| StatusCode::from_u16(code).ok());
-            let mut value = add_event_type("error", payload)?;
-            if let Some(status) = status {
-                let code = json!(status.as_u16());
-                if let Some(error_obj) = value.get_mut("error").and_then(Value::as_object_mut) {
-                    error_obj.insert("status".to_string(), code.clone());
-                }
-                if let Some(object) = value.as_object_mut() {
-                    object.insert("status".to_string(), code);
-                }
-            }
+            let mut value = add_event_type("error", &payload)?;
+            set_error_status(&mut value, "", &payload.error);
             Ok(value)
         }
         ResponseEvent::Done => Ok(json!({ "type": "done" })),

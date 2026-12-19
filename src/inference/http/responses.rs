@@ -322,6 +322,7 @@ pub(super) async fn handle_response_request(
 
                 if let Some((kind, data)) = frame.wire {
                     relaying_native = true;
+                    let data = output::native_error_payload(frame.event.as_ref(), data);
                     let is_error = frame.event.as_ref().is_some_and(output::failed_event);
                     let out = is_error
                         .then(|| output::annotate_wire_error(&data, seat.routes()))

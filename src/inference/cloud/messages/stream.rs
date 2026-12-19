@@ -29,13 +29,11 @@ pub(crate) fn parse_sse_event(
 
     // Check for error events
     if event_type == "error" || json["type"].as_str() == Some("error") {
-        let error_type = json["error"]["type"]
-            .as_str()
-            .map(str::trim)
-            .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("error"))
-            .map(str::to_string);
-        let message = json["error"]["message"]
-            .as_str()
+        let error_type = crate::inference::error::envelope_error_type(
+            &json,
+            &["/type", "/code", "/metadata/provider_code"],
+        );
+        let message = crate::inference::error::envelope_error_message(&json)
             .unwrap_or("Unknown error")
             .to_string();
         events.push(Ok(ProviderChunk::Error {
