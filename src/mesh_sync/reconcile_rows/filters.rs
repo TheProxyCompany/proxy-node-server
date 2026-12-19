@@ -155,6 +155,14 @@ pub(super) fn for_each_live_row(
             continue;
         };
         let newest_bytes = newest.get(row_pk).map(Vec::as_slice);
+        let projection = if table == "conversations"
+            && let Some(raw) = newest_bytes
+        {
+            super::super::conversation_image::projected_head(conn, row_pk, raw)?
+        } else {
+            None
+        };
+        let newest_bytes = projection.as_deref().or(newest_bytes);
         let divergence = row_divergence(newest_bytes, &live, emit::volatile_columns(table))?;
         visit(conn, key, live, newest_bytes, &divergence)?;
     }

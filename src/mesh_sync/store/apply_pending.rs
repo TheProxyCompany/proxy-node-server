@@ -8,7 +8,7 @@ use super::classify::{
     record_pending_dependencies, remote_op_is_complete,
 };
 use super::projection::{enqueue_pending_wakes, record_projection_covered};
-use super::row::{FkSuspendGuard, stats_refresh_conversation_id, thread_conversation_id};
+use super::row::{FkSuspendGuard, notify_row_written, thread_conversation_id};
 use super::{
     LIVE_APPLY_WORK_QUANTUM, LegacyPendingBatch, Mutation, NodeRowStore, ORIGIN_REMOTE, ProxyDbOp,
     RowSyncHost, SLOW_REMOTE_REPLAY_ATTEMPT_FLOOR, SLOW_REMOTE_STAGE_BUDGET, SqliteError,
@@ -138,13 +138,13 @@ pub(super) fn apply_remote_op_in_txn(
         already_logged,
         !was_pending && !already_logged,
     )?;
-    let (materialized, result, stats_conversation) = match candidate {
+    let (materialized, result, sequence_owner) = match candidate {
         super::row::Candidate::Covered => return Ok((false, false, None)),
         super::row::Candidate::Waiting => {
             let inserted = queue_pending_op(conn, op, signed_decoded, ORIGIN_REMOTE, None)?;
             return Ok((inserted, false, None));
         }
-        super::row::Candidate::Evaluated(row, result, conversation) => (row, result, conversation),
+        super::row::Candidate::Evaluated(row, result, owner) => (row, result, owner),
     };
     delete_pending_op(conn, &op.id)?;
     if result == crate::sqlite::rows::RowWrite::Refused {
@@ -152,7 +152,7 @@ pub(super) fn apply_remote_op_in_txn(
     }
     let applied = result == crate::sqlite::rows::RowWrite::Changed;
     if applied {
-        db.on_row_written_in_txn(&materialized, stats_conversation.as_deref())?;
+        notify_row_written(db, &materialized, sequence_owner)?;
     }
     record_projection_covered(conn, op, ORIGIN_REMOTE)?;
     Ok((!already_logged && !was_pending, applied, Some(materialized)))
