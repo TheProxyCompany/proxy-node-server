@@ -63,6 +63,10 @@ impl ResponseEventAdapter {
 
         match chunk {
             ProviderChunk::Started => Vec::new(),
+            ProviderChunk::Usage(usage) => {
+                self.set_usage(usage);
+                Vec::new()
+            }
             ProviderChunk::TextDelta(text) => self.on_text_delta(text),
             ProviderChunk::ReasoningDelta(text) => self.on_reasoning_delta(text),
             ProviderChunk::ReasoningStart(metadata) => self.start_reasoning(Some(metadata)),

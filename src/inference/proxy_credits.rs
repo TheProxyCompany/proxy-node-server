@@ -40,10 +40,10 @@ impl ProxyCreditsSigner {
         path_and_query: &str,
         extra_headers: &[(&str, &str)],
         payload: &Value,
-    ) -> Result<reqwest::Response, InferenceError> {
+    ) -> Result<(String, reqwest::Response), InferenceError> {
         let request_id = uuid::Uuid::new_v4().to_string();
         let body = serde_json::to_vec(payload)?;
-        send_signed_response(
+        let resp = send_signed_response(
             http,
             &self.identity,
             &self.origin,
@@ -56,7 +56,8 @@ impl ProxyCreditsSigner {
             &request_id,
             body,
         )
-        .await
+        .await?;
+        Ok((request_id, resp))
     }
 }
 
@@ -198,7 +199,7 @@ pub async fn stream_at_origin(
         ApiFormat::ChatCompletions => {
             let body = chat_completions_request_body(&request)?;
             let model = body["model"].as_str().unwrap_or_default().to_string();
-            let response = signer.post_json(http, PATH, &[], &body).await?;
+            let (request_id, response) = signer.post_json(http, PATH, &[], &body).await?;
             let status = response.status();
             if !status.is_success() {
                 let error_text = response.text().await.unwrap_or_default();
@@ -208,7 +209,11 @@ pub async fn stream_at_origin(
                     "proxy-credits",
                 ));
             }
-            Ok(chat_completions::stream_response(response, model).await)
+            let guard = super::cloud::ProxyCreditsStreamGuard::arm(
+                request.seat_participant.as_deref(),
+                &request_id,
+            );
+            Ok(chat_completions::stream_response_with_guard(response, model, Some(guard)).await)
         }
     }
 }
@@ -287,6 +292,61 @@ pub use live::{
     is_proxy_credits_live_endpoint, live_session_websocket_request,
     live_session_websocket_request_at_origin, live_session_websocket_request_for_endpoint,
 };
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct SettledCreditReceipt {
+    pub request_id: String,
+    pub status: String,
+    pub settled: bool,
+    pub billed_cost_usd: Option<f64>,
+    pub model_id: String,
+    pub settled_at: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct SettledCreditReceiptsEnvelope {
+    receipts: Vec<SettledCreditReceipt>,
+}
+
+pub async fn fetch_settled_receipts(
+    context: &RemoteOrchardContext<impl crate::mesh_sync::host::MeshPoolHost>,
+    http: &Client,
+    request_ids: &[String],
+) -> Result<Vec<SettledCreditReceipt>, InferenceError> {
+    fetch_settled_receipts_at_origin(context, http, ORIGIN, request_ids).await
+}
+
+pub async fn fetch_settled_receipts_at_origin(
+    context: &RemoteOrchardContext<impl crate::mesh_sync::host::MeshPoolHost>,
+    http: &Client,
+    origin: &str,
+    request_ids: &[String],
+) -> Result<Vec<SettledCreditReceipt>, InferenceError> {
+    if request_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let identity = resolve_billing_identity(context).await?;
+    let lookup_id = uuid::Uuid::new_v4().to_string();
+    let payload = json!({
+        "username": identity.username,
+        "request_ids": request_ids,
+    });
+    let response = http_transport::post_signed_for_receipts(
+        http,
+        &context.identity,
+        origin,
+        "/v1/proxy-ing/billing/receipts",
+        &identity.username,
+        &identity.registry_device_id,
+        &lookup_id,
+        payload,
+    )
+    .await?;
+    let parsed: SettledCreditReceiptsEnvelope = response.json().await.map_err(|e| {
+        InferenceError::StreamParse(format!("Failed to parse billing receipts response: {e}"))
+    })?;
+    Ok(parsed.receipts)
+}
 
 pub async fn post_raw_responses_at_origin(
     context: &RemoteOrchardContext<impl crate::mesh_sync::host::MeshPoolHost>,

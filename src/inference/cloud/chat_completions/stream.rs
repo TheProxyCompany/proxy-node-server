@@ -84,6 +84,9 @@ pub(crate) fn parse_sse_event_with_state(
             Some(c) => format!("{c}: {raw}"),
             None => raw.to_string(),
         };
+        if json["usage"]["billed_cost_usd"].is_number() {
+            events.push(Ok(ProviderChunk::Usage(parse_usage(&json["usage"]))));
+        }
         events.push(Ok(ProviderChunk::Error {
             error_type,
             message,
@@ -264,6 +267,8 @@ pub(crate) fn parse_sse_event_with_state(
 
 pub(crate) fn parse_usage(usage: &Value) -> ProviderUsage {
     ProviderUsage {
+        billed_cost_usd: usage["billed_cost_usd"].as_f64(),
+        request_id: usage["request_id"].as_str().map(str::to_owned),
         input_tokens: usage["prompt_tokens"].as_u64().unwrap_or(0),
         output_tokens: usage["completion_tokens"].as_u64().unwrap_or(0),
         total_tokens: usage["total_tokens"].as_u64(),

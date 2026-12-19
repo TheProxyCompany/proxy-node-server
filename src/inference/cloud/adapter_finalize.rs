@@ -14,17 +14,16 @@ impl ResponseEventAdapter {
         events
     }
 
-    pub(super) fn on_done(
-        &mut self,
-        usage: ProviderUsage,
-        finish_reason: ProviderFinishReason,
-    ) -> Vec<ResponseEvent> {
+    pub(super) fn set_usage(&mut self, usage: ProviderUsage) {
         let input_tokens = usage.input_tokens;
         let output_tokens = usage.output_tokens;
         let total_tokens = usage
             .total_tokens
             .unwrap_or_else(|| input_tokens.saturating_add(output_tokens));
         self.usage = Some(ResponseUsage {
+            billed_cost_usd: usage.billed_cost_usd,
+            request_id: usage.request_id,
+            cost_usd: usage.cost_usd,
             input_tokens: to_u32_saturating(input_tokens),
             output_tokens: to_u32_saturating(output_tokens),
             total_tokens: to_u32_saturating(total_tokens),
@@ -45,7 +44,14 @@ impl ResponseEventAdapter {
             model_context_window: None,
             ..TurnUsageExtras::default()
         });
+    }
 
+    pub(super) fn on_done(
+        &mut self,
+        usage: ProviderUsage,
+        finish_reason: ProviderFinishReason,
+    ) -> Vec<ResponseEvent> {
+        self.set_usage(usage);
         let mut events = self.finalize_all_items();
         self.completed_at = Some(Utc::now().timestamp());
         let incomplete_reason = match finish_reason {
@@ -88,6 +94,10 @@ impl ResponseEventAdapter {
             response: self.snapshot(),
         }));
         events.push(ResponseEvent::Error(StreamErrorEvent {
+            usage: self
+                .usage
+                .clone()
+                .filter(|usage| usage.request_id.is_some() && usage.billed_cost_usd.is_some()),
             sequence_number: self.next_sequence_number(),
             error: StreamErrorDetail {
                 message,

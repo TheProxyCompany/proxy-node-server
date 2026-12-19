@@ -31,6 +31,11 @@ pub fn parse_sse_event(
             .as_str()
             .unwrap_or("Unknown error")
             .to_string();
+        if json["usageMetadata"]["billed_cost_usd"].is_number() {
+            events.push(Ok(ProviderChunk::Usage(parse_usage_metadata(
+                &json["usageMetadata"],
+            ))));
+        }
         events.push(Ok(ProviderChunk::Error {
             error_type,
             message,
@@ -47,11 +52,12 @@ pub fn parse_sse_event(
 
     let candidate = &candidates[0];
     let content = &candidate["content"];
-    let Some(parts) = content["parts"].as_array() else {
-        return events;
-    };
-
-    for (idx, part) in parts.iter().enumerate() {
+    for (idx, part) in content["parts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
         if let Some(text) = part["text"].as_str()
             && !text.is_empty()
         {
@@ -143,6 +149,8 @@ pub fn parse_sse_event(
 
 pub fn parse_usage_metadata(usage: &Value) -> ProviderUsage {
     ProviderUsage {
+        billed_cost_usd: usage["billed_cost_usd"].as_f64(),
+        request_id: usage["request_id"].as_str().map(str::to_owned),
         input_tokens: usage["promptTokenCount"].as_u64().unwrap_or(0),
         output_tokens: usage["candidatesTokenCount"].as_u64().unwrap_or(0),
         total_tokens: usage["totalTokenCount"].as_u64(),
