@@ -194,21 +194,24 @@ pub fn refresh_upstreams(path: &Path) {
 
 fn operation_in(dir: &Path) -> Result<Option<&'static str>, String> {
     let git_dir = PathBuf::from(git(dir, &["rev-parse", "--absolute-git-dir"])?);
-    Ok(
-        if git_dir.join("rebase-merge").exists() || git_dir.join("rebase-apply").exists() {
-            Some("rebase")
-        } else if git_dir.join("MERGE_HEAD").exists() {
-            Some("merge")
-        } else if git_dir.join("CHERRY_PICK_HEAD").exists() {
-            Some("cherry-pick")
-        } else if git_dir.join("REVERT_HEAD").exists() {
-            Some("revert")
-        } else if git_dir.join("BISECT_LOG").exists() {
-            Some("bisect")
-        } else {
-            None
-        },
-    )
+    for (marker, operation) in [
+        ("rebase-merge", "rebase"),
+        ("rebase-apply", "rebase"),
+        ("MERGE_HEAD", "merge"),
+        ("CHERRY_PICK_HEAD", "cherry-pick"),
+        ("REVERT_HEAD", "revert"),
+        ("BISECT_LOG", "bisect"),
+        ("sequencer", "sequencer"),
+    ] {
+        if git_dir
+            .join(marker)
+            .try_exists()
+            .map_err(|e| e.to_string())?
+        {
+            return Ok(Some(operation));
+        }
+    }
+    Ok(None)
 }
 
 #[derive(Debug, Clone, Default)]
