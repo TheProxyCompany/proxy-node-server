@@ -8,6 +8,27 @@ use serde_json::Value;
 
 use super::{HostError, HostEvent};
 
+pub fn host_stop_message(event: &Value) -> Option<String> {
+    if !event["event_id"].is_null() {
+        return None;
+    }
+    let kind = event["type"].as_str()?;
+    match kind {
+        "host_error" if event["work_stopped"] == true => {}
+        "host_process_exit" if event["stopping"] == true || event["code"].as_i64() == Some(0) => {}
+        "host_retired" | "host_cancelled" | "host_deadline_expired" => {}
+        _ => return None,
+    }
+    Some(event["error"].as_str().unwrap_or(kind).to_owned())
+}
+
+pub fn clears_host_stop(event: &Value) -> bool {
+    matches!(
+        event["type"].as_str(),
+        Some("host_resumed" | "root_readiness" | "input_started")
+    )
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct CleanupReceiptState {
     pub confirmed: Option<bool>,
@@ -74,6 +95,8 @@ pub(crate) struct EventLog {
     pub(super) deadline_configured: bool,
     pub(super) deadline_expired: bool,
     pub(super) stop_reason: Option<String>,
+    pub(super) terminal_stop: Option<String>,
+    pub(super) has_launched: bool,
     pub(super) receipt: CleanupReceiptState,
     pub(super) work_stopped: bool,
     pub(super) resource_stopped: bool,
@@ -84,6 +107,10 @@ pub(crate) struct EventLog {
     pub(super) registered: bool,
     pub(super) creator_id: Option<String>,
 }
+
+#[cfg(test)]
+#[path = "retryable_input_id_tests.rs"]
+mod retryable_input_id_tests;
 
 impl EventLog {
     pub(super) fn append(
@@ -230,6 +257,25 @@ impl EventLog {
             self.resource_stopped = false;
             self.work_outcome = None;
         }
+        if matches!(
+            event["type"].as_str(),
+            Some(
+                "host_resumed"
+                    | "root_readiness"
+                    | "accepted"
+                    | "input_started"
+                    | "host_process_exit"
+            )
+        ) || self.stop_reason.is_some()
+        {
+            self.has_launched = true;
+        }
+        if clears_host_stop(event) {
+            self.terminal_stop = None;
+        } else if let Some(msg) = host_stop_message(event) {
+            self.terminal_stop = Some(msg);
+            self.has_launched = true;
+        }
         if event["type"] == "host_dispatch_completed" {
             if let Some(input) = event.get("input_id").and_then(Value::as_str) {
                 self.completed_dispatches.insert(input.into());
@@ -337,6 +383,8 @@ pub(super) fn read_log(
         deadline_configured: false,
         deadline_expired: false,
         stop_reason: None,
+        terminal_stop: None,
+        has_launched: false,
         receipt: Default::default(),
         work_stopped: false,
         resource_stopped: false,
