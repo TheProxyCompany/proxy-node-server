@@ -25,6 +25,19 @@ pub fn append(
     row_pk: &str,
     origin: i64,
 ) -> Result<bool, SqliteError> {
+    if table == "conversations" && op.body.store.as_str() == super::STORE_ID {
+        super::conversation_image::seed(conn, row_pk)?;
+    }
+    append_prepared(conn, op, table, row_pk, origin)
+}
+
+pub(super) fn append_prepared(
+    conn: &rusqlite::Connection,
+    op: &SignedOp,
+    table: &str,
+    row_pk: &str,
+    origin: i64,
+) -> Result<bool, SqliteError> {
     conn.prepare_cached(
         "DELETE FROM oplog_db.oplog_arrivals
          WHERE op_id = ?1

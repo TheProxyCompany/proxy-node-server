@@ -7,6 +7,7 @@
 //! transaction while holding `PreparedClose` (`ClosingConversationGuard`).
 //! Stale ops never stop a reopened session; unconfirmed exits stay pending.
 
+use crate::mesh_sync::conversation_image::would_close;
 #[allow(unused_imports)]
 use crate::mesh_sync::op::ProxyDbOpExt as _;
 use crate::{OrderKey, SignedOp};
@@ -64,7 +65,7 @@ fn close_wins(
     {
         return Ok(scope.should_close(columns));
     }
-    is_newer_than_applied(conn, op, order)
+    would_close(conn, op, order)
 }
 
 pub(super) fn prepare_direct_apply_close<H: RowSyncHost>(
@@ -124,13 +125,7 @@ pub(super) fn prepare_remote_apply_close<H: RowSyncHost>(
         }
         if !pending_op_exists(conn, &op.id)?
             && !oplog::contains(conn, &op.id)?
-            && oplog::is_covered_by_pruned_head(
-                conn,
-                crate::mesh_sync::op::STORE_ID,
-                &materialized.table,
-                &materialized.row_pk(),
-                order_key,
-            )?
+            && crate::mesh_sync::conversation_image::covered(conn, &materialized, order_key)?
             && !super::subagent_archive::advances_archive(conn, Some(&materialized))?
         {
             return Ok(RemoteCloseDecision::Proceed(None));
