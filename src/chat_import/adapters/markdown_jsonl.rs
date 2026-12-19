@@ -8,7 +8,7 @@ use serde_json::Value;
 use crate::chat_import::{
     ChatImportAdapter, ChatImportAdapterDescriptor, ChatImportSourceKind, ImportedConversation,
     ImportedTurn, MARKDOWN_JSONL_ADAPTER_ID, collect_files_bounded, extract_value_text,
-    file_mtime_secs, normalize_role, parse_timestamp_secs, sanitize_slug, stable_hash_hex,
+    normalize_role, sanitize_slug, stable_hash_hex, util::file_mtime, util::parse_timestamp,
 };
 
 pub struct MarkdownJsonlAdapter;
@@ -107,9 +107,9 @@ fn parse_markdown_file(
     if raw.trim().is_empty() {
         return Ok(None);
     }
-    let ts = file_mtime_secs(path);
+    let ts = file_mtime(path);
     let (fm_title, body) = strip_frontmatter_and_title(raw.trim());
-    let turns = parse_markdown_turns(body, ts);
+    let turns = parse_markdown_turns(body, ts.as_secs());
     if turns.is_empty() {
         return Ok(None);
     }
@@ -125,7 +125,8 @@ fn parse_markdown_file(
     let id_seed =
         rel_key.unwrap_or_else(|| path.file_name().and_then(|s| s.to_str()).unwrap_or(stem));
     let slug = sanitize_slug(id_seed);
-    let key = if slug.is_empty() {
+    let synthetic = slug.is_empty();
+    let key = if synthetic {
         stable_hash_hex(&turns[0].content)
     } else {
         slug
@@ -135,17 +136,18 @@ fn parse_markdown_file(
     } else {
         vec!["owner".to_string()]
     };
-    Ok(Some(ImportedConversation::from_turns(
+    let mut item = ImportedConversation::from_dated_turns(
         format!("markdown:{key}"),
         MARKDOWN_JSONL_ADAPTER_ID,
         fm_title.as_deref().or(h1),
         stem,
         "owner".to_string(),
-        ts,
-        ts,
+        (ts.as_secs(), ts),
         participants,
         turns,
-    )))
+    );
+    item.synthetic_source_id = synthetic;
+    Ok(Some(item))
 }
 
 fn strip_frontmatter_and_title(text: &str) -> (Option<String>, &str) {
@@ -237,13 +239,12 @@ fn parse_generic_jsonl_file(
     path: &Path,
     rel_key: Option<&str>,
 ) -> Result<Option<ImportedConversation>, String> {
-    let fallback_ts = file_mtime_secs(path);
+    let mut timestamps = super::TurnTimestamps::default();
     let raw = fs::read_to_string(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
-    let (mut turns, mut first_ts, mut last_ts, mut explicit_id, mut explicit_title) =
-        (Vec::new(), None, fallback_ts, None, None);
+    let (mut turns, mut explicit_id, mut explicit_title) = (Vec::new(), None, None);
 
     for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        let Ok(v) = serde_json::from_str::<Value>(line) else {
+        let Ok(v) = super::json::parse(line.as_bytes()) else {
             continue;
         };
         if explicit_id.is_none() {
@@ -273,18 +274,15 @@ fn parse_generic_jsonl_file(
             .map(extract_value_text)
             .unwrap_or_default();
         if !content.trim().is_empty() {
-            let ts = parse_timestamp_secs(
+            let ts = parse_timestamp(
                 v.get("timestamp")
                     .or_else(|| v.get("at"))
                     .or_else(|| v.get("created_at")),
-            )
-            .unwrap_or(fallback_ts);
-            first_ts.get_or_insert(ts);
-            last_ts = last_ts.max(ts);
+            );
             turns.push(ImportedTurn {
                 role,
                 content,
-                timestamp: ts,
+                timestamp: timestamps.inherit(ts),
             });
         }
     }
@@ -298,20 +296,23 @@ fn parse_generic_jsonl_file(
     let slug = explicit_id
         .or_else(|| rel_key.map(sanitize_slug))
         .unwrap_or_else(|| sanitize_slug(stem));
-    let key = if slug.is_empty() {
+    let dates = timestamps.dates(&mut turns, path, None);
+    let synthetic = slug.is_empty();
+    let key = if synthetic {
         stable_hash_hex(&turns[0].content)
     } else {
         slug
     };
-    Ok(Some(ImportedConversation::from_turns(
+    let mut item = ImportedConversation::from_dated_turns(
         format!("jsonl:{key}"),
         MARKDOWN_JSONL_ADAPTER_ID,
         explicit_title.as_deref(),
         stem,
         "owner".to_string(),
-        first_ts.unwrap_or(fallback_ts),
-        last_ts,
+        dates,
         vec!["user".to_string(), "assistant".to_string()],
         turns,
-    )))
+    );
+    item.synthetic_source_id = synthetic;
+    Ok(Some(item))
 }
