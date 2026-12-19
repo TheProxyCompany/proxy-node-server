@@ -1,4 +1,3 @@
-use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
@@ -264,85 +263,8 @@ pub async fn revoke(base_url: &str, token: &str) -> Result<(), ClientError> {
     }
 }
 
-pub async fn create_thread(
-    base_url: &str,
-    token: &str,
-    title: &str,
-    party_title: &str,
-    agent: &str,
-    message: &str,
-) -> Result<String, ClientError> {
-    let (status, body) = send(bearer(
-        request(reqwest::Method::POST, base_url, "/client/v1/threads")?.json(&json!({
-            "title": title,
-            "party_title": party_title,
-            "kind": "direct",
-            "participant": {"agent_id": agent},
-            "message": message,
-            "worksite": "none",
-        })),
-        token,
-    ))
-    .await?;
-    client_data(status, &body)?
-        .get("id")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .ok_or_else(|| ClientError::Transport("the new thread has no id".into()))
-}
-
-pub async fn send_message(
-    base_url: &str,
-    token: &str,
-    thread_id: &str,
-    content: &str,
-    party_title: Option<&str>,
-) -> Result<(), ClientError> {
-    let mut payload = json!({"content": content});
-    if let Some(title) = party_title {
-        payload["party_title"] = json!(title);
-    }
-    let encoded = utf8_percent_encode(thread_id, UNRESERVED);
-    let (status, body) = send(bearer(
-        request(
-            reqwest::Method::POST,
-            base_url,
-            &format!("/client/v1/threads/{encoded}/messages"),
-        )?
-        .json(&payload),
-        token,
-    ))
-    .await?;
-    client_data(status, &body).map(|_| ())
-}
-
-pub async fn send_passive_message(
-    base_url: &str,
-    token: &str,
-    thread_id: &str,
-    author_display_name: &str,
-    role: &str,
-    content: &str,
-) -> Result<(), ClientError> {
-    let payload = json!({
-        "passive": true,
-        "passive_content": content,
-        "author_display_name": author_display_name,
-        "role": role,
-    });
-    let encoded = utf8_percent_encode(thread_id, UNRESERVED);
-    let (status, body) = send(bearer(
-        request(
-            reqwest::Method::POST,
-            base_url,
-            &format!("/client/v1/threads/{encoded}/messages"),
-        )?
-        .json(&payload),
-        token,
-    ))
-    .await?;
-    client_data(status, &body).map(|_| ())
-}
+mod messages;
+pub use messages::{create_thread, send_message, send_passive_message};
 
 pub async fn queue_idle(base_url: &str, token: &str, thread_id: &str) -> Result<bool, ClientError> {
     let encoded = utf8_percent_encode(thread_id, UNRESERVED);
