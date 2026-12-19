@@ -77,15 +77,6 @@ fn is_local_model_path(value: &str) -> bool {
         || lower.ends_with(".mlx")
 }
 
-fn is_dated_claude_snapshot(value: &str) -> bool {
-    let slug = value.rsplit('/').next().unwrap_or(value);
-    slug.starts_with("claude-")
-        && slug
-            .rsplit(['-', '@'])
-            .next()
-            .is_some_and(|suffix| suffix.len() == 8 && suffix.bytes().all(|c| c.is_ascii_digit()))
-}
-
 fn is_bare_model_version_slug(value: &str) -> bool {
     !value.is_empty()
         && !is_local_model_path(value)
@@ -127,7 +118,7 @@ pub fn qualified_model(model: &ModelId) -> Result<String, InferenceError> {
         let hinted = strip_openrouter_tier_suffix(&hint.stripe_model_id);
         if is_qualified_cloud_model(hinted)
             || is_qualified_fal_model(hinted)
-            || (is_bare_model_version_slug(hinted) && !is_dated_claude_snapshot(hinted))
+            || is_bare_model_version_slug(hinted)
         {
             return Ok(hinted.to_string());
         }
@@ -145,60 +136,10 @@ pub fn qualified_model(model: &ModelId) -> Result<String, InferenceError> {
             model.name
         )));
     }
-    if is_dated_claude_snapshot(name) {
-        return canonical_model("anthropic", name);
-    }
-    let lower_name = name.to_ascii_lowercase();
     let provider = model
         .auth_provider
         .as_deref()
-        .and_then(catalog_provider_prefix)
-        .or_else(|| {
-            if lower_name.starts_with("gpt-")
-                || lower_name == "o1"
-                || lower_name.starts_with("o1-")
-                || lower_name.starts_with("o3")
-                || lower_name.starts_with("o4")
-                || lower_name.starts_with("dall-e-")
-                || lower_name.starts_with("tts-")
-                || lower_name.starts_with("whisper-")
-                || lower_name == "sora"
-                || lower_name.starts_with("sora-")
-            {
-                Some("openai")
-            } else if lower_name.starts_with("claude-") {
-                Some("anthropic")
-            } else if lower_name.starts_with("gemini-")
-                || lower_name.starts_with("imagen-")
-                || lower_name.starts_with("veo-")
-                || lower_name.starts_with("chirp-")
-            {
-                Some("google")
-            } else if lower_name.starts_with("grok-") {
-                Some("xai")
-            } else if lower_name.starts_with("flux-kontext-") {
-                Some("fireworks")
-            } else if lower_name.starts_with("gen3a_")
-                || lower_name.starts_with("gen4_")
-                || lower_name.starts_with("gen4.")
-            {
-                Some("runway")
-            } else if lower_name.starts_with("eleven_") || lower_name.starts_with("scribe_") {
-                Some("elevenlabs")
-            } else if lower_name.starts_with("deepseek-") {
-                Some("deepseek")
-            } else if lower_name.starts_with("kimi-") {
-                Some("moonshotai")
-            } else if lower_name.starts_with("minimax-") {
-                Some("minimax")
-            } else if lower_name.starts_with("glm-") {
-                Some("z-ai")
-            } else if lower_name.starts_with("mistral-") {
-                Some("mistral")
-            } else {
-                None
-            }
-        });
+        .and_then(catalog_provider_prefix);
     if let Some(provider) = provider {
         return canonical_model(provider, name);
     }
@@ -217,40 +158,7 @@ pub fn qualified_model(model: &ModelId) -> Result<String, InferenceError> {
     )))
 }
 
-// Exact spelling differences verified against Stripe's September 18, 2026
-// gateway catalog. Do not infer aliases by replacing arbitrary hyphens, dates,
-// or preview suffixes: those can identify different model snapshots.
-const ANTHROPIC_MODEL_ALIASES: &[(&str, &str)] = &[
-    ("claude-haiku-4-5", "claude-haiku-4.5"),
-    ("claude-opus-4-5", "claude-opus-4.5"),
-    ("claude-opus-4-6", "claude-opus-4.6"),
-    ("claude-opus-4-7", "claude-opus-4.7"),
-    ("claude-opus-4-8", "claude-opus-4.8"),
-    ("claude-sonnet-4-5", "claude-sonnet-4.5"),
-    ("claude-sonnet-4-6", "claude-sonnet-4.6"),
-];
-
 fn canonical_model(provider: &str, native: &str) -> Result<String, InferenceError> {
-    let native = if provider == "anthropic" {
-        // Stripe's catalog does not currently publish dated Claude snapshots.
-        // Fail before dispatch instead of silently dropping the requested date.
-        let dated = native
-            .rsplit(['-', '@'])
-            .next()
-            .is_some_and(|suffix| suffix.len() == 8 && suffix.bytes().all(|c| c.is_ascii_digit()));
-        if native.starts_with("claude-") && dated {
-            return Err(InferenceError::InvalidRequest(format!(
-                "Dated Claude model '{native}' has no verified Proxy Credits model mapping; \
-                 its pinned snapshot cannot be replaced automatically. Select an exact supported Proxy Credits model ID."
-            )));
-        }
-        ANTHROPIC_MODEL_ALIASES
-            .iter()
-            .find_map(|(alias, canonical)| (*alias == native).then_some(*canonical))
-            .unwrap_or(native)
-    } else {
-        native
-    };
     Ok(format!("{provider}/{native}"))
 }
 
@@ -293,27 +201,17 @@ fn is_qualified_fal_model(value: &str) -> bool {
 /// A custom backend override never calls this helper. The provider name stays
 /// untouched for BYOK; raw dated/preview API ids do not acquire this provenance.
 pub fn with_registry_selection(mut model: ModelId, logical_id: &str, provider: &str) -> ModelId {
-    let canonical = match (logical_id, provider, model.name.as_str()) {
-        ("claude-haiku-4-5", "anthropic", "claude-haiku-4-5-20251001") => {
-            Some("anthropic/claude-haiku-4.5")
-        }
-        ("claude-opus-4-5", "anthropic", "claude-opus-4-5-20251101") => {
-            Some("anthropic/claude-opus-4.5")
-        }
-        ("claude-sonnet-4-5", "anthropic", "claude-sonnet-4-5-20250929") => {
-            Some("anthropic/claude-sonnet-4.5")
-        }
-        ("gemini-3-flash", "google" | "gemini", "gemini-3-flash-preview") => {
-            Some("google/gemini-3-flash")
-        }
-        ("gemini-3-flash", "openrouter", "google/gemini-3-flash-preview") => {
-            Some("google/gemini-3-flash")
-        }
-        _ => None,
+    let logical = strip_openrouter_tier_suffix(logical_id.trim());
+    let canonical = if is_qualified_cloud_model(logical) {
+        Some(logical.to_string())
+    } else if let Some(prefix) = catalog_provider_prefix(provider) {
+        is_bare_model_version_slug(logical).then(|| format!("{prefix}/{logical}"))
+    } else {
+        None
     };
-    model.proxy_credits_model = canonical.map(|canonical| types::ProxyCreditsModelHint {
+    model.proxy_credits_model = canonical.map(|stripe_model_id| types::ProxyCreditsModelHint {
         api_model_id: model.name.clone(),
-        stripe_model_id: canonical.to_string(),
+        stripe_model_id,
     });
     model
 }
@@ -352,8 +250,7 @@ pub fn with_registry_openrouter_selection(
                 is_bare_model_version_slug(logical).then(|| logical.to_string())
             };
             if let Some(stripe_model_id) = candidate.filter(|id| {
-                (is_qualified_cloud_model(id) || is_bare_model_version_slug(id))
-                    && !is_dated_claude_snapshot(id)
+                is_qualified_cloud_model(id) || is_bare_model_version_slug(id)
             }) {
                 model.proxy_credits_model = Some(types::ProxyCreditsModelHint {
                     api_model_id: model.name.clone(),
@@ -378,30 +275,13 @@ pub fn paid_api_format(qualified_name: &str) -> ApiFormat {
         .strip_prefix(MODEL_PREFIX)
         .unwrap_or(qualified_name.trim());
     let lower = unprefixed.to_ascii_lowercase();
-    if lower.starts_with("anthropic/") || lower.starts_with("claude-") {
+    if lower.starts_with("anthropic/") {
         return ApiFormat::Messages;
     }
-    if let Some(slug) = lower
-        .strip_prefix("google/")
-        .or_else(|| lower.strip_prefix("gemini/"))
-    {
-        if slug
-            .strip_prefix("models/")
-            .unwrap_or(slug)
-            .starts_with("gemini-")
-        {
-            return ApiFormat::GenerateContent;
-        }
-    } else if lower
-        .strip_prefix("models/")
-        .unwrap_or(&lower)
-        .starts_with("gemini-")
-    {
+    if lower.starts_with("google/") || lower.starts_with("gemini/") {
         return ApiFormat::GenerateContent;
     }
-    if let Some(slug) = lower.strip_prefix("openai/")
-        && !slug.starts_with("gpt-oss")
-    {
+    if lower.starts_with("openai/") {
         return ApiFormat::Responses;
     }
     ApiFormat::ChatCompletions

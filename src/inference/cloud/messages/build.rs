@@ -24,23 +24,23 @@ pub(crate) fn validated_request(
 /// Build Anthropic API request body.
 ///
 /// Uses supported params, ignores the rest (orchard-specific features).
-pub fn default_anthropic_max_tokens(model_name: &str, thinking: Option<&Value>) -> u32 {
-    let lower = model_name.to_ascii_lowercase();
-    let base: u32 = if lower.contains("claude-4")
-        || lower.contains("claude-5")
-        || lower.contains("-4-")
-        || lower.contains("-5-")
-        || lower.contains("opus-4")
-        || lower.contains("opus-5")
-        || lower.contains("sonnet-4")
-        || lower.contains("sonnet-5")
-        || lower.contains("haiku-4")
-        || lower.contains("haiku-5")
-    {
-        64_000
-    } else {
-        8_192
-    };
+pub fn default_anthropic_max_tokens(_model_name: &str, thinking: Option<&Value>) -> u32 {
+    default_anthropic_max_tokens_with_capabilities(None, thinking)
+}
+
+pub fn default_anthropic_max_tokens_with_capabilities(
+    capabilities: Option<&Value>,
+    thinking: Option<&Value>,
+) -> u32 {
+    let base: u32 = capabilities
+        .and_then(|c| {
+            c.get("max_output_tokens")
+                .or_else(|| c.get("max_completion_tokens"))
+                .and_then(|v| v.as_u64())
+        })
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(64_000);
     let budget = thinking
         .and_then(|t| t.get("budget_tokens"))
         .and_then(|v| v.as_u64())
@@ -295,7 +295,7 @@ pub(crate) fn build_request(request: &InferenceRequest) -> AnthropicRequest {
         });
     let max_tokens =
         Some(request.max_tokens.unwrap_or_else(|| {
-            default_anthropic_max_tokens(&request.model.name, thinking.as_ref())
+            default_anthropic_max_tokens_with_capabilities(request.model.capabilities.as_ref(), thinking.as_ref())
         }));
 
     AnthropicRequest {

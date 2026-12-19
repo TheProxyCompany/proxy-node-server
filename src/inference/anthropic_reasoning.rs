@@ -5,11 +5,17 @@ use super::cloud::ProviderChunk;
 use super::{ContentBlock, InferenceError};
 
 pub fn is_anthropic_model(model: &str) -> bool {
-    let model = model.strip_prefix("proxy-credits:").unwrap_or(model);
-    model
-        .strip_prefix("anthropic/")
-        .unwrap_or(model)
-        .starts_with("claude-")
+    let model = model.trim().strip_prefix("proxy-credits:").unwrap_or(model.trim());
+    model.to_ascii_lowercase().starts_with("anthropic/")
+}
+
+pub fn is_anthropic_model_id(model: &super::ModelId) -> bool {
+    model.api_format == super::ApiFormat::Messages
+        || model
+            .auth_provider
+            .as_deref()
+            .is_some_and(|p| p.eq_ignore_ascii_case("anthropic"))
+        || is_anthropic_model(&model.name)
 }
 
 fn invalid() -> InferenceError {
