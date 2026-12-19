@@ -1,3 +1,4 @@
+use rusqlite::OptionalExtension;
 use std::path::Path;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -253,6 +254,40 @@ impl Subagent {
                 }
                 if parent.is_some() {
                     classified.get_or_insert(Self::Spawned);
+                }
+            }
+            if classified.is_none() && parent.is_some_and(|value| !value.trim().is_empty()) {
+                let hosted_ref: Option<Option<String>> = if conn
+                    .table_exists(None, "seat_runtimes")?
+                {
+                    conn.prepare_cached(
+                        "SELECT session_ref FROM seat_runtimes
+                         WHERE conversation_id=?1 AND driver_kind='proxy_harness' AND spawn_origin='spawn_agent'
+                         LIMIT 1",
+                    )?
+                    .query_row([id], |row| row.get::<_, Option<String>>(0))
+                    .optional()?
+                } else {
+                    None
+                };
+                if let Some(session_ref) = hosted_ref {
+                    let key = session_ref
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.starts_with("habit-"))
+                        .unwrap_or(id);
+                    return Ok(Some((Self::Spawned, key.to_owned())));
+                }
+                if source.is_none()
+                    && metadata.is_null()
+                    && conn.table_exists(None, "items")?
+                    && conn
+                        .prepare_cached(
+                            "SELECT EXISTS(SELECT 1 FROM items WHERE conversation_id=?1 AND source_provider='proxy_harness')",
+                        )?
+                        .query_row([id], |row| row.get::<_, bool>(0))?
+                {
+                    return Ok(Some((Self::Spawned, id.to_owned())));
                 }
             }
         }
