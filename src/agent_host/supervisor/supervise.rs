@@ -12,7 +12,7 @@ pub(super) async fn supervise(
 ) {
     let mut failures = 0u32;
     loop {
-        *agent.stdin.lock().await = child.stdin.take();
+        *agent.stdin.lock().await = child.stdin.take().map(StdinPipe::new);
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
         let output_agent = Arc::clone(&agent);
@@ -47,15 +47,13 @@ pub(super) async fn supervise(
             result = child.wait() => result,
             _ = stop.changed() => {
                 let cancel = *stop.borrow() == Some(ShutdownMode::CancelInstance);
-                let _ = tokio::time::timeout(Duration::from_secs(1), async {
-                    let mut stdin = agent.stdin.lock().await;
-                    if let Some(stdin) = stdin.as_mut() {
-                        let command = format!("{}\n", json!({"type":"shutdown","cancel_instance":cancel}));
-                        stdin.write_all(command.as_bytes()).await?;
-                        stdin.flush().await?;
-                    }
-                    Ok::<_, std::io::Error>(())
-                }).await;
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+                if let Ok(mut stdin) = tokio::time::timeout_at(deadline, agent.stdin.lock()).await
+                    && let Some(stdin) = stdin.as_mut()
+                {
+                    let command = format!("{}\n", json!({"type":"shutdown","cancel_instance":cancel}));
+                    let _ = stdin.write_line(command.into_bytes(), deadline).await;
+                }
                 let shutdown_timeout = Duration::from_secs(if cancel { 90 } else { 5 });
                 match tokio::time::timeout(shutdown_timeout, child.wait()).await {
                     Ok(status) => status,

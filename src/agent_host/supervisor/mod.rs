@@ -11,6 +11,7 @@ mod ops_control;
 mod ops_submit;
 mod register;
 mod runtime;
+mod stdin_pipe;
 mod supervise;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -21,13 +22,13 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::AsyncWriteExt;
-use tokio::process::{Child, ChildStdin};
+use tokio::process::Child;
 use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
 
 use self::event_log::{EventLog, open_log, read_log};
 pub use self::ops_control::{EventSubscription, ForcedCancelReport};
 use self::runtime::{publish, spawn};
+use self::stdin_pipe::StdinPipe;
 pub use self::supervise::resolve_retryable_input_id_from_outcomes;
 use self::supervise::supervise;
 
@@ -231,7 +232,7 @@ pub(super) struct Agent {
     pub(super) retired: AtomicBool,
     pub(super) shutdown_confirmed: AtomicU8,
     pub(super) pid: AtomicU32,
-    pub(super) stdin: AsyncMutex<Option<ChildStdin>>,
+    stdin: AsyncMutex<Option<StdinPipe>>,
     pub(super) submission: AsyncMutex<()>,
     pub(super) inputs: Mutex<HashSet<String>>,
     pub(super) input_conversations: Mutex<Vec<(String, Option<String>)>>,
