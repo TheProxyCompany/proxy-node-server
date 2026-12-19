@@ -5,7 +5,10 @@ use super::cloud::ProviderChunk;
 use super::{ContentBlock, InferenceError};
 
 pub fn is_anthropic_model(model: &str) -> bool {
-    let model = model.trim().strip_prefix("proxy-credits:").unwrap_or(model.trim());
+    let model = model
+        .trim()
+        .strip_prefix("proxy-credits:")
+        .unwrap_or(model.trim());
     model.to_ascii_lowercase().starts_with("anthropic/")
 }
 

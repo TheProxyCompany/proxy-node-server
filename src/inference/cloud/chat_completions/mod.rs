@@ -124,7 +124,10 @@ pub fn is_openrouter_route(base_url: Option<&str>, credential_provider: &str) ->
 
 /// Restrict Google replay metadata to Google/Gemini provider routes.
 pub fn is_gemini_model(model: &str) -> bool {
-    let model = model.trim().strip_prefix("proxy-credits:").unwrap_or(model.trim());
+    let model = model
+        .trim()
+        .strip_prefix("proxy-credits:")
+        .unwrap_or(model.trim());
     let lower = model.to_ascii_lowercase();
     lower.starts_with("google/") || lower.starts_with("gemini/")
 }

@@ -249,9 +249,9 @@ pub fn with_registry_openrouter_selection(
             } else {
                 is_bare_model_version_slug(logical).then(|| logical.to_string())
             };
-            if let Some(stripe_model_id) = candidate.filter(|id| {
-                is_qualified_cloud_model(id) || is_bare_model_version_slug(id)
-            }) {
+            if let Some(stripe_model_id) = candidate
+                .filter(|id| is_qualified_cloud_model(id) || is_bare_model_version_slug(id))
+            {
                 model.proxy_credits_model = Some(types::ProxyCreditsModelHint {
                     api_model_id: model.name.clone(),
                     stripe_model_id,

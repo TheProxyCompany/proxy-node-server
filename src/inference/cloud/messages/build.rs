@@ -293,10 +293,12 @@ pub(crate) fn build_request(request: &InferenceRequest) -> AnthropicRequest {
                 None
             }
         });
-    let max_tokens =
-        Some(request.max_tokens.unwrap_or_else(|| {
-            default_anthropic_max_tokens_with_capabilities(request.model.capabilities.as_ref(), thinking.as_ref())
-        }));
+    let max_tokens = Some(request.max_tokens.unwrap_or_else(|| {
+        default_anthropic_max_tokens_with_capabilities(
+            request.model.capabilities.as_ref(),
+            thinking.as_ref(),
+        )
+    }));
 
     AnthropicRequest {
         model: request.model.name.clone(),
