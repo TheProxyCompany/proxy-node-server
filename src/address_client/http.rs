@@ -271,16 +271,17 @@ pub async fn create_thread(
     party_title: &str,
     agent: &str,
     message: &str,
+    party_prompt: Option<&impl serde::Serialize>,
 ) -> Result<String, ClientError> {
+    let mut payload = json!({
+        "title": title, "party_title": party_title, "kind": "direct",
+        "participant": {"agent_id": agent}, "message": message, "worksite": "none",
+    });
+    if let Some(prompt) = party_prompt {
+        payload["party_prompt"] = json!(prompt);
+    }
     let (status, body) = send(bearer(
-        request(reqwest::Method::POST, base_url, "/client/v1/threads")?.json(&json!({
-            "title": title,
-            "party_title": party_title,
-            "kind": "direct",
-            "participant": {"agent_id": agent},
-            "message": message,
-            "worksite": "none",
-        })),
+        request(reqwest::Method::POST, base_url, "/client/v1/threads")?.json(&payload),
         token,
     ))
     .await?;
@@ -297,8 +298,12 @@ pub async fn send_message(
     thread_id: &str,
     content: &str,
     party_title: Option<&str>,
+    party_prompt: Option<&impl serde::Serialize>,
 ) -> Result<(), ClientError> {
     let mut payload = json!({"content": content});
+    if let Some(prompt) = party_prompt {
+        payload["party_prompt"] = json!(prompt);
+    }
     if let Some(title) = party_title {
         payload["party_title"] = json!(title);
     }
@@ -320,16 +325,10 @@ pub async fn send_passive_message(
     base_url: &str,
     token: &str,
     thread_id: &str,
-    author_display_name: &str,
-    role: &str,
-    content: &str,
+    message: PassiveMessage<'_>,
 ) -> Result<(), ClientError> {
-    let payload = json!({
-        "passive": true,
-        "passive_content": content,
-        "author_display_name": author_display_name,
-        "role": role,
-    });
+    let mut payload = json!(message);
+    payload["passive"] = json!(true);
     let encoded = utf8_percent_encode(thread_id, UNRESERVED);
     let (status, body) = send(bearer(
         request(

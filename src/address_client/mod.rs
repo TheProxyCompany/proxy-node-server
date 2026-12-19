@@ -8,6 +8,20 @@ use serde_json::Value;
 mod http;
 pub use http::*;
 
+#[derive(serde::Serialize)]
+pub struct PassiveMessage<'a> {
+    pub author_display_name: &'a str,
+    pub role: &'a str,
+    #[serde(rename = "passive_content")]
+    pub content: &'a str,
+    #[serde(rename = "party_message_id")]
+    pub message_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author_kind: Option<&'a str>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct RemoteMessagesPage {
     pub items: Vec<RemoteItem>,
