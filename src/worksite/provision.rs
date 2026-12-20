@@ -44,7 +44,8 @@ pub fn provision(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
-    git::fetch_base_ref(project_root, base_ref);
+    super::recycle::prune_invalid_worktree_refs(project_root);
+    let _ = git::fetch_base_ref(project_root, base_ref);
     // Resume-aware: a reconcile-healed provision re-enters with the worktree
     // already registered; `worktree add` would refuse, and submodule init is
     // idempotent from wherever the last run died.
@@ -98,6 +99,7 @@ pub fn provision(
     // `--force` always runs the checkout, so a resumed init repopulates the
     // tree instead of blessing the wreck. No seat has ever held a warming
     // tree, so there is no local work here for `--force` to discard.
+    super::recycle::prune_invalid_worktree_refs(path);
     git::update_submodules(path, submodule_timeout, lower_priority, true, None)?;
     let submodule_init_ms = init_started.elapsed().as_millis() as i64;
 
