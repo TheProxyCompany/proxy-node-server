@@ -34,6 +34,25 @@ pub struct ProxyCreditsSigner {
 }
 
 impl ProxyCreditsSigner {
+    pub async fn for_device(
+        context: &RemoteOrchardContext<impl crate::mesh_sync::host::MeshPoolHost>,
+    ) -> Result<Self, InferenceError> {
+        Self::at_origin(context, ORIGIN).await
+    }
+
+    pub async fn at_origin(
+        context: &RemoteOrchardContext<impl crate::mesh_sync::host::MeshPoolHost>,
+        origin: &str,
+    ) -> Result<Self, InferenceError> {
+        let identity = resolve_billing_identity(context).await?;
+        Ok(Self {
+            identity: context.identity.clone(),
+            origin: origin.to_string(),
+            username: identity.username,
+            device_id: identity.registry_device_id,
+        })
+    }
+
     pub async fn post_json(
         &self,
         http: &Client,
@@ -181,13 +200,7 @@ pub async fn stream_at_origin(
     request.model.name = qualified;
     request.model.api_format = native_format;
 
-    let identity = resolve_billing_identity(context).await?;
-    let signer = ProxyCreditsSigner {
-        identity: context.identity.clone(),
-        origin: origin.to_string(),
-        username: identity.username,
-        device_id: identity.registry_device_id,
-    };
+    let signer = ProxyCreditsSigner::at_origin(context, origin).await?;
 
     match native_format {
         ApiFormat::Messages => messages::stream_proxy_credits(http, &signer, request).await,
