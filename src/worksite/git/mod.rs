@@ -80,46 +80,42 @@ pub fn git_quiet(cwd: &Path, args: &[&str]) {
     let _ = git(cwd, args);
 }
 
-pub fn fetch_base_ref(cwd: &Path, base_ref: &str) {
-    git_quiet(cwd, &["fetch", "origin", "main"]);
+/// Prune invalid whitespace refs and reflogs in both Git stores before fetching.
+pub fn fetch_base_ref(cwd: &Path, base_ref: &str) -> bool {
     let trimmed = base_ref.trim();
-    if trimmed.is_empty() || trimmed == "origin/main" || trimmed == "main" || trimmed == "HEAD" {
-        return;
+    if trimmed == "origin/" {
+        return false;
     }
-    if let Some(branch) = trimmed.strip_prefix("origin/") {
-        if !branch.is_empty() {
-            git_quiet(
-                cwd,
-                &[
-                    "fetch",
-                    "--no-tags",
-                    "origin",
-                    &format!("+refs/heads/{branch}:refs/remotes/origin/{branch}"),
-                ],
-            );
-        }
-        return;
-    }
-    if trimmed.starts_with("refs/pull/") || trimmed.starts_with("refs/tags/") {
-        git_quiet(
-            cwd,
-            &[
-                "fetch",
-                "--no-tags",
-                "origin",
-                &format!("+{trimmed}:{trimmed}"),
-            ],
-        );
-        return;
-    }
-    if git(
+    super::recycle::prune_invalid_worktree_refs(cwd);
+    let main = git(
         cwd,
-        &["rev-parse", "--verify", &format!("{trimmed}^{{commit}}")],
+        &[
+            "fetch",
+            "origin",
+            "+refs/heads/main:refs/remotes/origin/main",
+        ],
     )
-    .is_err()
-    {
-        git_quiet(cwd, &["fetch", "--no-tags", "origin", trimmed]);
-    }
+    .is_ok();
+    let resolves = || {
+        git(
+            cwd,
+            &["rev-parse", "--verify", &format!("{trimmed}^{{commit}}")],
+        )
+        .is_ok()
+    };
+    let refspec = match trimmed {
+        "" | "origin/main" => return main,
+        "main" | "HEAD" => return main && resolves(),
+        name if name.starts_with("origin/") => {
+            format!("+refs/heads/{}:refs/remotes/{name}", &name[7..])
+        }
+        name if name.starts_with("refs/pull/") || name.starts_with("refs/tags/") => {
+            format!("+{name}:{name}")
+        }
+        _ if resolves() => return true,
+        name => name.to_owned(),
+    };
+    git(cwd, &["fetch", "--no-tags", "origin", &refspec]).is_ok() && resolves()
 }
 
 pub enum TimedGitOutcome {
