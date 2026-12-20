@@ -151,11 +151,32 @@ pub fn demolish_kind(root_kind: &str, project_root: &Path, path: &Path) {
     }
 }
 
-/// What the tree holds that exists nowhere else, if anything. A tree that
-/// cannot be read as a repository at all has nothing recorded to lose -- a
-/// half-provisioned site is exactly that, and must still be cleaned up --
-/// but one that reads and is dirty is somebody's only copy.
-fn unsaved_work(root_kind: &str, path: &Path) -> Option<String> {
+/// Forcefully remove a workspace tree and its parent `<ws_id>/` directory
+/// without checking for unsaved work. Used only after an explicit force/discard.
+pub fn demolish_force(root_kind: &str, project_root: &Path, path: &Path) -> Result<(), String> {
+    if root_kind == "git" {
+        demolish(project_root, path);
+        git::git_quiet(project_root, &["worktree", "prune", "--expire", "now"]);
+    } else if let Some(parent) = path.parent()
+        && parent != project_root
+        && parent.exists()
+    {
+        std::fs::remove_dir_all(parent).map_err(|e| format!("remove {}: {e}", parent.display()))?;
+    }
+    if path.exists() {
+        std::fs::remove_dir_all(path).map_err(|e| format!("remove {}: {e}", path.display()))?;
+    }
+    if let Some(parent) = path.parent()
+        && parent != project_root
+        && parent.exists()
+    {
+        let _ = std::fs::remove_dir_all(parent);
+    }
+    Ok(())
+}
+
+/// An unreadable nonempty tree may hold the only copy of a draft.
+pub fn unsaved_work(root_kind: &str, path: &Path) -> Option<String> {
     // Nothing on disk is nothing to lose. Demolition still runs, because the
     // site directory above the tree is what a half-finished provision leaves.
     if !path.exists() {
@@ -163,20 +184,7 @@ fn unsaved_work(root_kind: &str, path: &Path) -> Option<String> {
     }
     if root_kind == "git" {
         let health = git::probe(path);
-        // A tree that will not answer has not said it is empty. The first cut
-        // of this guard deleted on an unreadable probe, which is the same
-        // destructive default in a smaller window: a transient git failure,
-        // an interrupted checkout, a busy index - none of them are evidence
-        // that the tree is clean.
         if !health.probe_ok {
-            if has_dangling_gitdir_pointer(path) {
-                return None;
-            }
-            // An empty directory needs no probe to prove it holds nothing,
-            // and that is what an abandoned partial provision leaves. A tree
-            // with files in it that will not answer is the other case: a
-            // transient git failure, an interrupted checkout, a busy index.
-            // None of those are evidence that the tree is clean.
             return holds_files(path).then(|| "tree could not be read".to_string());
         }
         return (!health.is_clean()).then(|| health.summary());
@@ -201,29 +209,6 @@ fn unsaved_work(root_kind: &str, path: &Path) -> Option<String> {
 /// the same as a bad answer.
 fn holds_files(path: &Path) -> bool {
     std::fs::read_dir(path).map_or(true, |mut entries| entries.next().is_some())
-}
-
-fn has_dangling_gitdir_pointer(path: &Path) -> bool {
-    let dot_git = path.join(".git");
-    let Ok(meta) = std::fs::symlink_metadata(&dot_git) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    let Ok(raw) = std::fs::read_to_string(&dot_git) else {
-        return false;
-    };
-    let Some(target) = raw.lines().next().and_then(|l| l.strip_prefix("gitdir:")) else {
-        return false;
-    };
-    let target_path = Path::new(target.trim());
-    let resolved = if target_path.is_absolute() {
-        target_path.to_path_buf()
-    } else {
-        path.join(target_path)
-    };
-    !resolved.exists()
 }
 
 /// Tear a failed or retired git site off disk: worktree removal plus the
