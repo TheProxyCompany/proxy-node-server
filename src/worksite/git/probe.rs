@@ -9,25 +9,38 @@ use super::{PUSH_TIMEOUT, TimedGitOutcome, git, git_bounded, git_output, git_tim
 const CHERRY_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn submodule_paths(path: &Path) -> Vec<String> {
-    let gitmodules = path.join(".gitmodules");
-    if !gitmodules.exists() {
-        return Vec::new();
+    read_submodules(path).unwrap_or_default()
+}
+
+fn read_submodules(path: &Path) -> Option<Vec<String>> {
+    if !path.join(".gitmodules").try_exists().ok()? {
+        return Some(Vec::new());
     }
-    let Ok(output) = git(
+    let output = git_output(
         path,
         &[
             "config",
+            "-z",
             "--file",
             ".gitmodules",
             "--get-regexp",
-            r"submodule\..*\.path",
+            r"^submodule\..*\.path$",
         ],
-    ) else {
-        return Vec::new();
-    };
-    output
-        .lines()
-        .filter_map(|line| line.split_once(' ').map(|(_, sub)| sub.to_string()))
+    )
+    .ok()?;
+    match output.status.code()? {
+        1 => return Some(Vec::new()),
+        0 => (),
+        _ => return None,
+    }
+    std::str::from_utf8(&output.stdout)
+        .ok()?
+        .split_terminator('\0')
+        .map(|record| {
+            let (_, sub) = record.split_once('\n')?;
+            (super::safe_relative_file(sub) && sub != "." && !path.join(sub).is_symlink())
+                .then(|| sub.to_owned())
+        })
         .collect()
 }
 
@@ -44,64 +57,86 @@ pub fn submodule_branch(path: &Path, sub: &str) -> String {
     .unwrap_or_else(|_| "main".to_string())
 }
 
-fn porcelain_lines(dir: &Path) -> Option<Vec<String>> {
-    let output = git_output(dir, &["status", "--porcelain"]).ok()?;
+fn porcelain_count(dir: &Path, submodules: &[String], root: bool) -> Option<i64> {
+    let output = git_output(
+        dir,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
+    )
+    .ok()?;
     if !output.status.success() {
         return None;
     }
-    Some(
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .map(str::to_string)
-            .collect(),
-    )
-}
-
-fn porcelain_path(line: &str) -> Option<&str> {
-    line.get(2..)
-        .filter(|rest| rest.starts_with(' '))
-        .and_then(|rest| rest.get(1..))
-        .map(|path| path.trim_end_matches('/'))
-        .filter(|path| !path.is_empty())
-}
-
-fn populated_submodule(sub_dir: &Path) -> bool {
-    if !sub_dir.join(".git").exists() {
-        return false;
+    if output.stdout.is_empty() {
+        return Some(0);
     }
-    std::fs::read_dir(sub_dir)
-        .map(|mut entries| {
-            entries.any(|entry| {
-                entry
-                    .ok()
-                    .map(|entry| entry.file_name() != std::ffi::OsStr::new(".git"))
-                    .unwrap_or(false)
-            })
-        })
-        .unwrap_or(true)
-}
-
-fn porcelain_count(dir: &Path) -> Option<i64> {
-    let lines = porcelain_lines(dir)?;
-    let submodules = submodule_paths(dir);
-    let mut count = 0i64;
-    for line in &lines {
-        let file = porcelain_path(line);
-        let nested = file
-            .filter(|file| !file.starts_with('"'))
-            .filter(|file| submodules.iter().any(|sub| sub == file));
-        match nested {
-            Some(sub) => {
-                let sub_dir = dir.join(sub);
-                if populated_submodule(&sub_dir) {
-                    count += porcelain_count(&sub_dir)?;
-                }
+    let mut records = output.stdout.strip_suffix(&[0])?.split(|b| *b == 0);
+    let mut count = 0;
+    while let Some(entry) = records.next() {
+        if entry.len() < 4 || entry[2] != b' ' {
+            return None;
+        }
+        if entry[..2].iter().any(|b| matches!(b, b'R' | b'C')) {
+            records.next().filter(|source| !source.is_empty())?;
+            count += 1;
+            continue;
+        }
+        let name = std::str::from_utf8(&entry[3..]).ok()?.trim_end_matches('/');
+        if name.is_empty() {
+            return None;
+        }
+        if root && name == ".worktree-env" {
+            continue;
+        }
+        if submodules.iter().any(|sub| sub == name) && dir.join(name).join(".git").exists() {
+            if entry[0] != b' ' {
+                count += 1;
             }
-            None => count += 1,
+        } else {
+            count += 1;
         }
     }
     Some(count)
+}
+
+fn root_ahead(path: &Path) -> Option<i64> {
+    let count = |args: &[&str]| git(path, args).ok()?.parse::<i64>().ok();
+    if !git(path, &["for-each-ref", "--count=1", "refs/remotes"])
+        .ok()?
+        .is_empty()
+    {
+        return count(&["rev-list", "--count", "HEAD", "--not", "--remotes"]);
+    }
+    let head = git_output(path, &["symbolic-ref", "--quiet", "HEAD"]).ok()?;
+    match head.status.code()? {
+        1 => return count(&["rev-list", "--count", "HEAD", "--not", "--branches"]),
+        0 => (),
+        _ => return None,
+    }
+    let current = std::str::from_utf8(&head.stdout).ok()?.trim_end();
+    let branches = git(path, &["for-each-ref", "--format=%(refname)", "refs/heads"]).ok()?;
+    if !branches.lines().any(|name| name == current) {
+        return None;
+    }
+    if branches.lines().any(|name| name != current) {
+        // --branches patterns are relative to refs/heads/.
+        let branch = current.strip_prefix("refs/heads/")?;
+        return count(&[
+            "rev-list",
+            "--count",
+            "HEAD",
+            "--not",
+            &format!("--exclude={branch}"),
+            "--branches",
+        ]);
+    }
+    let primary = super::list_worktrees(path).ok()?.into_iter().next()?;
+    if primary.path == path {
+        return Some(0);
+    }
+    if primary.head.is_empty() {
+        return None;
+    }
+    count(&["rev-list", "--count", &format!("{}..HEAD", primary.head)])
 }
 
 fn ahead_count(dir: &Path, branch: &str) -> Option<i64> {
@@ -126,7 +161,7 @@ fn ahead_count(dir: &Path, branch: &str) -> Option<i64> {
 pub fn refresh_upstreams(path: &Path) {
     for sub in submodule_paths(path) {
         let sub_dir = path.join(&sub);
-        if !populated_submodule(&sub_dir) {
+        if !sub_dir.join(".git").exists() {
             continue;
         }
         let branch = submodule_branch(path, &sub);
@@ -157,19 +192,26 @@ pub fn refresh_upstreams(path: &Path) {
     }
 }
 
-fn operation_in(dir: &Path) -> Option<&'static str> {
-    let git_dir = PathBuf::from(git(dir, &["rev-parse", "--absolute-git-dir"]).ok()?);
-    if git_dir.join("rebase-merge").exists() || git_dir.join("rebase-apply").exists() {
-        Some("rebase")
-    } else if git_dir.join("MERGE_HEAD").exists() {
-        Some("merge")
-    } else if git_dir.join("CHERRY_PICK_HEAD").exists() {
-        Some("cherry-pick")
-    } else if git_dir.join("BISECT_LOG").exists() {
-        Some("bisect")
-    } else {
-        None
+fn operation_in(dir: &Path) -> Result<Option<&'static str>, String> {
+    let git_dir = PathBuf::from(git(dir, &["rev-parse", "--absolute-git-dir"])?);
+    for (marker, operation) in [
+        ("rebase-merge", "rebase"),
+        ("rebase-apply", "rebase"),
+        ("MERGE_HEAD", "merge"),
+        ("CHERRY_PICK_HEAD", "cherry-pick"),
+        ("REVERT_HEAD", "revert"),
+        ("BISECT_LOG", "bisect"),
+        ("sequencer", "sequencer"),
+    ] {
+        if git_dir
+            .join(marker)
+            .try_exists()
+            .map_err(|e| e.to_string())?
+        {
+            return Ok(Some(operation));
+        }
     }
+    Ok(None)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -243,51 +285,61 @@ pub fn probe(path: &Path) -> SiteHealth {
         return health;
     }
     health.probe_ok = true;
-    let submodules = submodule_paths(path);
-    match porcelain_lines(path) {
-        Some(lines) => {
-            health.root_dirty_files = lines
-                .iter()
-                .filter(|line| {
-                    let Some(file) = porcelain_path(line) else {
-                        return true;
-                    };
-                    file != ".worktree-env"
-                        && !file.starts_with('"')
-                        && !submodules.iter().any(|sub| sub == file)
-                })
-                .count() as i64;
-        }
+    let Some(submodules) = read_submodules(path) else {
+        return SiteHealth::default();
+    };
+    match porcelain_count(path, &submodules, true) {
+        Some(count) => health.root_dirty_files = count,
         None => health.probe_ok = false,
     }
     health.dirty_files = health.root_dirty_files;
+    match root_ahead(path) {
+        Some(count) => health.ahead_commits = count,
+        None => health.probe_ok = false,
+    }
     health.branch = branch(path);
     health.head_subject = head_subject(path);
-    if let Some(op) = operation_in(path) {
-        health.operation_in_progress = Some(format!("{op} (root)"));
+    match operation_in(path) {
+        Ok(Some(op)) => health.operation_in_progress = Some(format!("{op} (root)")),
+        Ok(None) => (),
+        Err(_) => health.probe_ok = false,
     }
-    for sub in &submodules {
-        let sub_dir = path.join(sub);
-        if !populated_submodule(&sub_dir) {
+    // An unfinished operation need not change the parent gitlink.
+    let mut pending: Vec<_> = submodules.into_iter().map(|sub| (sub, true)).collect();
+    while let Some((sub, direct)) = pending.pop() {
+        let sub_dir = path.join(&sub);
+        if !sub_dir.join(".git").exists() {
             continue;
         }
-        let dirty = porcelain_count(&sub_dir).unwrap_or_else(|| {
+        let Some(children) = read_submodules(&sub_dir) else {
             health.probe_ok = false;
-            0
-        });
-        let ahead = ahead_count(&sub_dir, &submodule_branch(path, sub)).unwrap_or_else(|| {
+            continue;
+        };
+        let dirty = porcelain_count(&sub_dir, &children, false);
+        pending.extend(
+            children
+                .into_iter()
+                .map(|child| (format!("{sub}/{child}"), false)),
+        );
+        let ahead = if direct {
+            ahead_count(&sub_dir, &submodule_branch(path, &sub))
+        } else {
+            root_ahead(&sub_dir)
+        };
+        let (Some(dirty), Some(ahead), Ok(operation)) = (dirty, ahead, operation_in(&sub_dir))
+        else {
             health.probe_ok = false;
-            0
-        });
+            continue;
+        };
         health.dirty_files += dirty;
         health.ahead_commits += ahead;
-        if dirty > 0 || ahead > 0 {
-            health.per_submodule.insert(sub.clone(), (dirty, ahead));
+        if let Some(op) = operation {
+            health
+                .operation_in_progress
+                .get_or_insert_with(|| format!("{op} ({sub})"));
         }
-        if health.operation_in_progress.is_none()
-            && let Some(op) = operation_in(&sub_dir)
-        {
-            health.operation_in_progress = Some(format!("{op} ({sub})"));
+        if dirty > 0 || ahead > 0 {
+            health.per_submodule.insert(sub, (dirty, ahead));
         }
     }
     health
