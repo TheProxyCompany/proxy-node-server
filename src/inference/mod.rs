@@ -10,6 +10,7 @@ pub mod content_cache;
 pub mod credentials;
 pub mod error;
 pub mod http;
+pub mod image_compress;
 pub mod openrouter_reasoning;
 pub mod proxy_credits;
 pub mod remote_orchard;
