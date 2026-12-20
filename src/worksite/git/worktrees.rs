@@ -9,28 +9,53 @@ pub struct WorktreeEntry {
 }
 
 pub fn list_worktrees(project_root: &Path) -> Result<Vec<WorktreeEntry>, String> {
-    let repo = worktrunk::git::Repository::at(project_root)
-        .map_err(|e| format!("open repository {}: {e}", project_root.display()))?;
-    let infos = repo
-        .list_worktrees()
-        .map_err(|e| format!("list worktrees: {e}"))?;
-    Ok(infos
-        .iter()
-        .map(|info| WorktreeEntry {
-            path: info.path.clone(),
-            head: info.head.clone(),
-            branch: info.branch.clone(),
-            detached: info.detached,
-        })
-        .collect())
+    let output = git_output(project_root, &["worktree", "list", "--porcelain", "-z"])?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+    }
+    let mut trees = Vec::new();
+    for record in std::str::from_utf8(&output.stdout)
+        .map_err(|e| e.to_string())?
+        .split("\0\0")
+        .filter(|r| !r.is_empty())
+    {
+        let mut fields = record.split('\0');
+        let path = fields
+            .next()
+            .and_then(|line| line.strip_prefix("worktree "))
+            .ok_or("invalid worktree registry")?;
+        let mut tree = WorktreeEntry {
+            path: path.into(),
+            head: String::new(),
+            branch: None,
+            detached: false,
+        };
+        for field in fields {
+            if let Some(head) = field.strip_prefix("HEAD ") {
+                tree.head = head.into();
+            }
+            if let Some(branch) = field.strip_prefix("branch refs/heads/") {
+                tree.branch = Some(branch.into());
+            }
+            tree.detached |= field == "detached";
+        }
+        trees.push(tree);
+    }
+    Ok(trees)
 }
 
 pub fn remove_worktree(project_root: &Path, worktree_path: &Path) -> Result<(), String> {
     git_quiet(worktree_path, &["fsmonitor--daemon", "stop"]);
-    let repo = worktrunk::git::Repository::at(project_root)
-        .map_err(|e| format!("open repository {}: {e}", project_root.display()))?;
-    repo.remove_worktree(worktree_path, true)
-        .map_err(|e| format!("remove worktree {}: {e}", worktree_path.display()))?;
+    git(
+        project_root,
+        &[
+            "worktree",
+            "remove",
+            "--force",
+            "--",
+            worktree_path.to_str().ok_or("invalid worktree path")?,
+        ],
+    )?;
     if let Some(parent) = worktree_path.parent()
         && parent != project_root
     {
