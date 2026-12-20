@@ -15,10 +15,11 @@ pub use probe::{
     submodule_branch, submodule_paths,
 };
 
-use std::io::Read;
+mod runner;
+pub use runner::with_deadline;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub const REMOTE_TIMEOUT: Duration = Duration::from_secs(20);
 pub const PUSH_TIMEOUT: Duration = Duration::from_secs(600);
@@ -32,14 +33,34 @@ pub(crate) fn safe_relative_file(path: &str) -> bool {
             .all(|component| matches!(component, Component::Normal(_) | Component::CurDir))
 }
 
+fn git_subcommand<'a>(args: &'a [&str]) -> Option<&'a str> {
+    let mut index = 0;
+    while let Some(&arg) = args.get(index) {
+        if matches!(
+            arg,
+            "-c" | "-C" | "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix"
+        ) {
+            index += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            index += 1;
+            continue;
+        }
+        return Some(arg);
+    }
+    None
+}
+
 pub(crate) fn git_output(cwd: &Path, args: &[&str]) -> Result<std::process::Output, String> {
-    Command::new("git")
-        .arg("-C")
-        .arg(cwd)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("git {}: {e}", args.join(" ")))
+    let timeout = match git_subcommand(args) {
+        Some("fetch" | "clone" | "submodule" | "push") => Duration::from_secs(180),
+        Some("status" | "rev-parse" | "config" | "symbolic-ref" | "rev-list" | "for-each-ref") => {
+            Duration::from_secs(15)
+        }
+        _ => Duration::from_secs(60),
+    };
+    runner::run(cwd, args, timeout, false).map_err(|e| format!("git {}: {e}", args.join(" ")))
 }
 
 pub fn git(cwd: &Path, args: &[&str]) -> Result<String, String> {
@@ -113,104 +134,36 @@ pub fn git_timed(
     timeout: Duration,
     lower_priority: bool,
 ) -> TimedGitOutcome {
-    let mut command = if lower_priority && Path::new("/usr/sbin/taskpolicy").exists() {
-        let mut command = Command::new("/usr/sbin/taskpolicy");
-        command.arg("-b").arg("git");
-        command
-    } else {
-        Command::new("git")
-    };
-    command
-        .arg("-C")
-        .arg(cwd)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
+    match runner::run(cwd, args, timeout, lower_priority) {
+        Ok(output) if output.status.success() => TimedGitOutcome::Success,
+        Ok(output) => TimedGitOutcome::Failed(
+            String::from_utf8_lossy(&output.stderr)
+                .trim()
+                .chars()
+                .take(500)
+                .collect(),
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => TimedGitOutcome::TimedOut,
+        Err(e) => TimedGitOutcome::Failed(e.to_string()),
     }
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(e) => return TimedGitOutcome::Failed(format!("spawn git {}: {e}", args.join(" "))),
-    };
-    let stderr = drain(child.stderr.take());
-    let started = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => return TimedGitOutcome::Success,
-            Ok(Some(_)) => {
-                let err_text = stderr.join().unwrap_or_default();
-                return TimedGitOutcome::Failed(format!(
-                    "git {} failed: {}",
-                    args.join(" "),
-                    err_text.trim().chars().take(500).collect::<String>()
-                ));
-            }
-            Ok(None) => {
-                if started.elapsed() > timeout {
-                    kill_process_group(child.id());
-                    let _ = child.wait();
-                    clear_stale_index_locks(cwd, timeout);
-                    return TimedGitOutcome::TimedOut;
-                }
-                std::thread::sleep(Duration::from_millis(500));
-            }
-            Err(e) => return TimedGitOutcome::Failed(format!("wait git {}: {e}", args.join(" "))),
-        }
-    }
-}
-
-fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<String> {
-    std::thread::spawn(move || {
-        let mut text = String::new();
-        if let Some(mut pipe) = pipe {
-            let _ = pipe.read_to_string(&mut text);
-        }
-        text
-    })
 }
 
 pub(crate) fn git_bounded(cwd: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
-    let mut child = Command::new("git")
-        .arg("-C")
-        .arg(cwd)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("spawn git {}: {e}", args.join(" ")))?;
-    let stdout = drain(child.stdout.take());
-    let stderr = drain(child.stderr.take());
-    let started = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() > timeout => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("git {} timed out", args.join(" ")));
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
-            Err(e) => return Err(format!("wait git {}: {e}", args.join(" "))),
-        }
-    };
-    let captured = |handle: std::thread::JoinHandle<String>| handle.join().unwrap_or_default();
-    if status.success() {
-        return Ok(captured(stdout).trim().to_string());
+    let output = runner::run(cwd, args, timeout, false)
+        .map_err(|e| format!("git {}: {e}", args.join(" ")))?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    } else {
+        Err(format!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr)
+                .trim()
+                .chars()
+                .take(500)
+                .collect::<String>()
+        ))
     }
-    Err(format!(
-        "git {} failed: {}",
-        args.join(" "),
-        captured(stderr)
-            .trim()
-            .chars()
-            .take(500)
-            .collect::<String>()
-    ))
 }
 
 pub fn repair_unborn_submodules(repo: &Path) -> Result<usize, String> {
@@ -311,6 +264,7 @@ pub fn update_submodules(
                 tracing::warn!(path = %repo.display(), %error, "submodule update failed; retrying once");
             }
             TimedGitOutcome::TimedOut if attempt == 1 => {
+                clear_stale_index_locks(repo, timeout);
                 tracing::warn!(path = %repo.display(), "submodule update timed out; retrying once");
             }
             TimedGitOutcome::Failed(error) => return Err(error),
@@ -409,14 +363,6 @@ pub fn delete_work_branch(dir: &Path, branch: &str) -> Result<(), String> {
     }
 }
 
-fn kill_process_group(pid: u32) {
-    let _ = Command::new("kill")
-        .args(["-KILL", &format!("-{pid}")])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-}
-
 pub fn clear_stale_index_locks(path: &Path, min_age: Duration) {
     let mut roots = vec![path.to_path_buf()];
     if let Ok(git_dir) = git(path, &["rev-parse", "--absolute-git-dir"]) {
@@ -424,20 +370,17 @@ pub fn clear_stale_index_locks(path: &Path, min_age: Duration) {
     }
     let minutes = min_age.as_secs().div_ceil(60).max(1).to_string();
     for root in roots {
-        let _ = Command::new("find")
-            .arg(&root)
-            .args([
-                "-name",
-                "index.lock",
-                "-type",
-                "f",
-                "-mmin",
-                &format!("+{minutes}"),
-                "-delete",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let mut find = Command::new("find");
+        find.arg(&root).args([
+            "-name",
+            "index.lock",
+            "-type",
+            "f",
+            "-mmin",
+            &format!("+{minutes}"),
+            "-delete",
+        ]);
+        let _ = runner::capture(find, Duration::from_secs(15));
     }
 }
 

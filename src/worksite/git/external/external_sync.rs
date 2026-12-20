@@ -49,16 +49,14 @@ fn restore_retired_files(
 }
 
 fn try_sync_retired_files(
-    repo: &worktrunk::git::Repository,
     submodule: &Path,
     branch: &str,
     target: &str,
 ) -> Result<Option<usize>, WorktreeLifecycleError> {
-    if !run_wt_ok(repo, submodule, &["diff", "--cached", "--quiet", "--"])? {
+    if !run_wt_ok(submodule, &["diff", "--cached", "--quiet", "--"])? {
         return Ok(None);
     }
     if !run_wt_raw(
-        repo,
         submodule,
         &["ls-files", "--others", "--exclude-standard", "-z"],
     )?
@@ -67,7 +65,6 @@ fn try_sync_retired_files(
         return Ok(None);
     }
     let files = nul_paths(&run_wt_raw(
-        repo,
         submodule,
         &["diff", "--name-only", "-z", "--"],
     )?);
@@ -75,15 +72,9 @@ fn try_sync_retired_files(
         return Ok(None);
     }
     for file in &files {
-        if !run_wt_ok(
-            repo,
-            submodule,
-            &["ls-files", "--error-unmatch", "--", file],
-        )? || run_wt_ok(
-            repo,
-            submodule,
-            &["cat-file", "-e", &format!("{target}:{file}")],
-        )? {
+        if !run_wt_ok(submodule, &["ls-files", "--error-unmatch", "--", file])?
+            || run_wt_ok(submodule, &["cat-file", "-e", &format!("{target}:{file}")])?
+        {
             return Ok(None);
         }
         let source = submodule.join(file);
@@ -92,7 +83,7 @@ fn try_sync_retired_files(
         }
     }
 
-    let old_head = run_wt(repo, submodule, &["rev-parse", "HEAD"])?;
+    let old_head = run_wt(submodule, &["rev-parse", "HEAD"])?;
     let backup_root = std::env::temp_dir().join(format!(
         "proxy-worktree-sync-{}",
         uuid::Uuid::new_v4().simple()
@@ -137,20 +128,20 @@ fn try_sync_retired_files(
     let file_refs = files.iter().map(String::as_str).collect::<Vec<_>>();
     let mut restore_args = vec!["restore", "--worktree", "--source=HEAD", "--"];
     restore_args.extend(file_refs.iter().copied());
-    run_wt(repo, submodule, &restore_args)?;
+    run_wt(submodule, &restore_args)?;
 
-    let checkout = run_wt(repo, submodule, &["checkout", "-B", branch, target]);
+    let checkout = run_wt(submodule, &["checkout", "-B", branch, target]);
     if let Err(error) = checkout {
         restore_retired_files(submodule, &backups)?;
         return Err(error);
     }
 
     let ignored = files.iter().try_fold(true, |all_ignored, file| {
-        run_wt_ok(repo, submodule, &["check-ignore", "--quiet", "--", file])
+        run_wt_ok(submodule, &["check-ignore", "--quiet", "--", file])
             .map(|ignored| all_ignored && ignored)
     })?;
     if !ignored {
-        run_wt(repo, submodule, &["checkout", "-B", branch, &old_head])?;
+        run_wt(submodule, &["checkout", "-B", branch, &old_head])?;
         restore_retired_files(submodule, &backups)?;
         let _ = std::fs::remove_dir_all(&backup_root);
         return Ok(None);
@@ -169,11 +160,11 @@ pub fn sync_external_worktree(path: &Path) -> Result<WorktreeSyncOutcome, Worktr
     let _guard = EXTERNAL_LIFECYCLE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let repo = open_registered_worktree(path)?;
+    open_registered_worktree(path)?;
     lifecycle_fetch(path, "main")?;
 
     let mut outcome = WorktreeSyncOutcome::default();
-    if align_external_root(&repo, path)? {
+    if align_external_root(path)? {
         outcome.updated_repositories += 1;
     }
 
@@ -193,26 +184,13 @@ pub fn sync_external_worktree(path: &Path) -> Result<WorktreeSyncOutcome, Worktr
             continue;
         }
 
-        let sub_repo = worktrunk::git::Repository::at(&submodule).map_err(|error| {
-            WorktreeLifecycleError::unavailable(format!(
-                "Could not open submodule {submodule_name}: {error}"
-            ))
-        })?;
-        ensure_no_operation(&sub_repo, &submodule, &submodule_name)?;
-        let target = run_wt(
-            &repo,
-            path,
-            &["rev-parse", &format!("HEAD:{submodule_name}")],
-        )?;
-        let current = run_wt(&sub_repo, &submodule, &["rev-parse", "HEAD"])?;
-        let dirty = sub_repo
-            .worktree_at(&submodule)
-            .dirty_files()
-            .map_err(|error| {
-                WorktreeLifecycleError::unavailable(format!(
-                    "Could not inspect submodule {submodule_name}: {error}"
-                ))
-            })?;
+        ensure_no_operation(&submodule, &submodule_name)?;
+        let target = run_wt(path, &["rev-parse", &format!("HEAD:{submodule_name}")])?;
+        let current = run_wt(&submodule, &["rev-parse", "HEAD"])?;
+        let dirty = nul_paths(&run_wt_raw(
+            &submodule,
+            &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        )?);
         if current == target {
             if !dirty.is_empty() {
                 protected.push(format!("{submodule_name} ({} local files)", dirty.len()));
@@ -223,7 +201,6 @@ pub fn sync_external_worktree(path: &Path) -> Result<WorktreeSyncOutcome, Worktr
         let branch = submodule_branch(path, &submodule_name);
         lifecycle_fetch(&submodule, &branch)?;
         if !run_wt_ok(
-            &sub_repo,
             &submodule,
             &["cat-file", "-e", &format!("{target}^{{commit}}")],
         )? {
@@ -231,13 +208,13 @@ pub fn sync_external_worktree(path: &Path) -> Result<WorktreeSyncOutcome, Worktr
                 "The commit recorded for {submodule_name} is unavailable after fetch."
             )));
         }
-        let ahead = revision_count(&sub_repo, &submodule, &format!("origin/{branch}..HEAD"))?;
+        let ahead = revision_count(&submodule, &format!("origin/{branch}..HEAD"))?;
         if ahead > 0 {
             protected.push(format!("{submodule_name} ({ahead} unpushed commits)"));
             continue;
         }
         if !dirty.is_empty() {
-            match try_sync_retired_files(&sub_repo, &submodule, &branch, &target)? {
+            match try_sync_retired_files(&submodule, &branch, &target)? {
                 Some(preserved) => {
                     outcome.updated_repositories += 1;
                     outcome.preserved_files += preserved;
@@ -247,7 +224,7 @@ pub fn sync_external_worktree(path: &Path) -> Result<WorktreeSyncOutcome, Worktr
             continue;
         }
 
-        run_wt(&sub_repo, &submodule, &["checkout", "-B", &branch, &target])?;
+        run_wt(&submodule, &["checkout", "-B", &branch, &target])?;
         if submodule.join(".gitmodules").is_file() {
             update_submodules(&submodule, EXTERNAL_SUBMODULE_TIMEOUT, false, false, None)
                 .map_err(WorktreeLifecycleError::unavailable)?;
@@ -268,17 +245,7 @@ pub fn delete_external_worktree(path: &Path) -> Result<(), WorktreeLifecycleErro
     let _guard = EXTERNAL_LIFECYCLE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let repo = open_registered_worktree(path)?;
-    let primary = repo
-        .primary_worktree()
-        .map_err(|error| {
-            WorktreeLifecycleError::unavailable(format!(
-                "Could not resolve the primary worktree: {error}"
-            ))
-        })?
-        .ok_or_else(|| {
-            WorktreeLifecycleError::unavailable("The repository has no primary worktree.")
-        })?;
+    let primary = open_registered_worktree(path)?;
     if same_path(&primary, path) {
         return Err(WorktreeLifecycleError::conflict(
             "The primary worktree cannot delete itself.",
@@ -286,9 +253,9 @@ pub fn delete_external_worktree(path: &Path) -> Result<(), WorktreeLifecycleErro
     }
 
     lifecycle_fetch(path, "main")?;
-    ensure_no_operation(&repo, path, "The worktree root")?;
-    let root_changes = root_change_paths(&repo, path)?;
-    let root_ahead = revision_count(&repo, path, "origin/main..HEAD")?;
+    ensure_no_operation(path, "The worktree root")?;
+    let root_changes = root_change_paths(path)?;
+    let root_ahead = revision_count(path, "origin/main..HEAD")?;
     let mut protected = Vec::new();
     if !root_changes.is_empty() {
         protected.push(format!("root ({} local files)", root_changes.len()));
@@ -302,23 +269,14 @@ pub fn delete_external_worktree(path: &Path) -> Result<(), WorktreeLifecycleErro
         if !submodule.join(".git").exists() {
             continue;
         }
-        let sub_repo = worktrunk::git::Repository::at(&submodule).map_err(|error| {
-            WorktreeLifecycleError::unavailable(format!(
-                "Could not open submodule {submodule_name}: {error}"
-            ))
-        })?;
-        ensure_no_operation(&sub_repo, &submodule, &submodule_name)?;
+        ensure_no_operation(&submodule, &submodule_name)?;
         let branch = submodule_branch(path, &submodule_name);
         lifecycle_fetch(&submodule, &branch)?;
-        let dirty = sub_repo
-            .worktree_at(&submodule)
-            .dirty_files()
-            .map_err(|error| {
-                WorktreeLifecycleError::unavailable(format!(
-                    "Could not inspect submodule {submodule_name}: {error}"
-                ))
-            })?;
-        let ahead = revision_count(&sub_repo, &submodule, &format!("origin/{branch}..HEAD"))?;
+        let dirty = nul_paths(&run_wt_raw(
+            &submodule,
+            &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        )?);
+        let ahead = revision_count(&submodule, &format!("origin/{branch}..HEAD"))?;
         if !dirty.is_empty() {
             protected.push(format!("{submodule_name} ({} local files)", dirty.len()));
         }
@@ -346,10 +304,19 @@ pub fn delete_external_worktree(path: &Path) -> Result<(), WorktreeLifecycleErro
     }
 
     git_quiet(path, &["fsmonitor--daemon", "stop"]);
-    repo.remove_worktree(path, true).map_err(|error| {
-        WorktreeLifecycleError::conflict(format!(
-            "Worktrunk could not remove the worktree: {error}"
-        ))
+    run_wt(
+        &primary,
+        &[
+            "worktree",
+            "remove",
+            "--force",
+            "--",
+            path.to_str()
+                .ok_or_else(|| WorktreeLifecycleError::unavailable("Invalid worktree path"))?,
+        ],
+    )
+    .map_err(|error| {
+        WorktreeLifecycleError::conflict(format!("Git could not remove the worktree: {error}"))
     })?;
     if let Some(parent) = path.parent()
         && parent != primary
@@ -359,7 +326,7 @@ pub fn delete_external_worktree(path: &Path) -> Result<(), WorktreeLifecycleErro
     Ok(())
 }
 
-fn same_path(left: &Path, right: &Path) -> bool {
+pub(super) fn same_path(left: &Path, right: &Path) -> bool {
     match (left.canonicalize(), right.canonicalize()) {
         (Ok(left), Ok(right)) => left == right,
         _ => left == right,
