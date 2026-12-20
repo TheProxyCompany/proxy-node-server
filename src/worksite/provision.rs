@@ -44,7 +44,6 @@ pub fn provision(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
-    super::recycle::prune_invalid_worktree_refs(project_root);
     let _ = git::fetch_base_ref(project_root, base_ref);
     // Resume-aware: a reconcile-healed provision re-enters with the worktree
     // already registered; `worktree add` would refuse, and submodule init is

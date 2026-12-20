@@ -60,11 +60,14 @@ pub fn git_quiet(cwd: &Path, args: &[&str]) {
 }
 
 pub fn fetch_base_ref(cwd: &Path, base_ref: &str) -> bool {
-    let main = git(cwd, &["fetch", "origin", "main"]).is_ok();
     let trimmed = base_ref.trim();
+    if trimmed == "origin/" {
+        return false;
+    }
+    super::recycle::prune_invalid_worktree_refs(cwd);
+    let main = git(cwd, &["fetch", "origin", "main"]).is_ok();
     let refspec = match trimmed {
         "" | "origin/main" | "main" | "HEAD" => return main,
-        "origin/" => return false,
         name if name.starts_with("origin/") => {
             format!("+refs/heads/{}:refs/remotes/{name}", &name[7..])
         }

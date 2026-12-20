@@ -93,6 +93,10 @@ fn prune_invalid_refs_in_modules(dir: &Path) -> usize {
 }
 
 fn prune_whitespace_files_under(dir: &Path) -> usize {
+    prune_whitespace_under(dir, false)
+}
+
+fn prune_whitespace_under(dir: &Path, ancestor_has_whitespace: bool) -> usize {
     if !directory(dir) {
         return 0;
     }
@@ -105,16 +109,18 @@ fn prune_whitespace_files_under(dir: &Path) -> usize {
             continue;
         };
         let entry_path = entry.path();
-        if ft.is_dir() {
-            removed += prune_whitespace_files_under(&entry_path);
-        } else if ft.is_file()
-            && entry
+        let has_whitespace = ancestor_has_whitespace
+            || entry
                 .file_name()
                 .as_encoded_bytes()
                 .iter()
-                .any(u8::is_ascii_whitespace)
-            && fs::remove_file(&entry_path).is_ok()
-        {
+                .any(u8::is_ascii_whitespace);
+        if ft.is_dir() {
+            removed += prune_whitespace_under(&entry_path, has_whitespace);
+            if has_whitespace {
+                let _ = fs::remove_dir(&entry_path);
+            }
+        } else if ft.is_file() && has_whitespace && fs::remove_file(&entry_path).is_ok() {
             removed += 1;
         }
     }
@@ -140,9 +146,11 @@ pub fn recycle(path: &Path, base_ref: &str, source: BaseSource) -> Result<Recycl
         ));
     }
 
-    prune_invalid_worktree_refs(path);
-    if source == BaseSource::Remote {
-        let _ = git::fetch_base_ref(path, base_ref);
+    match source {
+        BaseSource::Remote => {
+            let _ = git::fetch_base_ref(path, base_ref);
+        }
+        BaseSource::Local => prune_invalid_worktree_refs(path),
     }
     git::git(path, &["checkout", "--detach", base_ref])?;
 
