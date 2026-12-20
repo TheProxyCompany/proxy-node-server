@@ -111,11 +111,11 @@ pub fn fetch_base_ref(cwd: &Path, base_ref: &str) -> bool {
         )
         .is_ok() =>
         {
-            return main;
+            return true;
         }
         name => name.to_owned(),
     };
-    git(cwd, &["fetch", "--no-tags", "origin", &refspec]).is_ok() && main
+    git(cwd, &["fetch", "--no-tags", "origin", &refspec]).is_ok()
 }
 
 pub enum TimedGitOutcome {
