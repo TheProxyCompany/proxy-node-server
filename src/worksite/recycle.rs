@@ -134,6 +134,7 @@ pub enum BaseSource {
 }
 
 pub fn recycle(path: &Path, base_ref: &str, source: BaseSource) -> Result<RecycleOutcome, String> {
+    let base_ref = base_ref.trim();
     let started = Instant::now();
     let health = git::probe(path);
     if !health.probe_ok {

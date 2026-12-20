@@ -39,6 +39,7 @@ pub fn provision(
     submodule_timeout: Duration,
     lower_priority: bool,
 ) -> Result<ProvisionTimings, String> {
+    let base_ref = base_ref.trim();
     let started = Instant::now();
 
     if let Some(parent) = path.parent() {

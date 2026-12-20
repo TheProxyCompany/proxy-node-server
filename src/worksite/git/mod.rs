@@ -59,13 +59,23 @@ pub fn git_quiet(cwd: &Path, args: &[&str]) {
     let _ = git(cwd, args);
 }
 
+/// Prune invalid whitespace refs and reflogs in both Git stores before fetching.
 pub fn fetch_base_ref(cwd: &Path, base_ref: &str) -> bool {
     let trimmed = base_ref.trim();
     if trimmed == "origin/" {
         return false;
     }
     super::recycle::prune_invalid_worktree_refs(cwd);
-    let main = git(cwd, &["fetch", "origin", "main"]).is_ok();
+    let main = git(
+        cwd,
+        &[
+            "fetch",
+            "--no-tags",
+            "origin",
+            "+refs/heads/main:refs/remotes/origin/main",
+        ],
+    )
+    .is_ok();
     let refspec = match trimmed {
         "" | "origin/main" | "main" | "HEAD" => return main,
         name if name.starts_with("origin/") => {
