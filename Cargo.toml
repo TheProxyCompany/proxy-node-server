@@ -31,7 +31,7 @@ harness = ["pull-http", "dep:clap"]
 sqlite = ["dep:rusqlite", "dep:chrono"]
 test-support = ["pull-http"]
 node-host = ["discovery", "sqlite", "dep:async-stream", "dep:bytes", "dep:chrono-tz", "dep:dirs",
-    "dep:futures", "dep:html2text", "dep:iana-time-zone", "dep:notify", "dep:once_cell", "dep:parking_lot",
+    "dep:futures", "dep:html2text", "dep:iana-time-zone", "dep:image", "dep:notify", "dep:once_cell", "dep:parking_lot",
     "dep:regex", "dep:serde_yaml", "dep:tokio-tungstenite",
     "dep:toml", "dep:tower", "dep:tower-http", "dep:unsafe-libyaml", "dep:urlencoding",
     "dep:uuid", "dep:worktrunk", "dep:tempfile"]
@@ -75,6 +75,7 @@ toml = { version = "0.8", optional = true }
 uuid = { version = "1", features = ["v4", "v5"], optional = true }
 worktrunk = { version = "=0.70.0", default-features = false, optional = true }
 html2text = { version = "0.14", optional = true }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"], optional = true }
 serde_yaml = { version = "0.9", optional = true }
 unsafe-libyaml = { version = "0.2", optional = true }
 futures = { version = "0.3", optional = true }
