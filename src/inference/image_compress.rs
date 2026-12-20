@@ -1,73 +1,27 @@
-//! In-memory downscaling and JPEG compression for oversized inference image payloads.
-//!
-//! Original files in `~/Proxy/content/` remain lossless and untouched on disk.
-//! This module only compresses the transient inference copy so multi-screenshot
-//! turns stay well below upstream gateway payload limits.
-
+//! Prepare only the transient inference copy. The budget never depends on later turns.
+// Keep the encoder aligned with proxy-harness/src/content_image_compress.rs.
 use std::borrow::Cow;
 use std::io::Cursor;
 
+use super::types::{decode_flexible_base64, parse_data_uri, resolve_media_type};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use image::codecs::jpeg::JpegEncoder;
+use image::codecs::{gif::GifDecoder, jpeg::JpegEncoder, webp::WebPDecoder};
 use image::imageops::FilterType;
-use image::{DynamicImage, GenericImageView, ImageReader, Limits, Rgb, RgbImage};
+use image::metadata::Orientation;
+use image::{
+    AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, Rgb, RgbImage,
+};
 use serde_json::Value;
 
-use super::types::{decode_flexible_base64, parse_data_uri, resolve_media_type};
-
-/// Maximum long-edge dimension (in pixels) for inference image payloads.
 pub const DEFAULT_MAX_LONG_EDGE: u32 = 2048;
-
-/// Images at or below both `DEFAULT_MAX_LONG_EDGE` and this raw byte threshold pass through
-/// untouched so small crisp screenshots, icons, and alpha PNGs stay lossless.
-pub const COMPRESSION_TRIGGER_BYTES: usize = 512 * 1024;
-
-/// Base64 length threshold matching `COMPRESSION_TRIGGER_BYTES` for fast-path checks.
-pub const BASE64_COMPRESSION_TRIGGER_LEN: usize = (COMPRESSION_TRIGGER_BYTES * 4 / 3) + 4;
-
-/// Default per-image raw byte budget (~1.5 MB raw, ~2.0 MB base64).
 pub const DEFAULT_TARGET_MAX_IMAGE_BYTES: usize = 1_500_000;
-
-/// Combined raw image byte budget across all images in a single request (~6 MiB raw, ~8 MiB base64).
-pub const MAX_REQUEST_TOTAL_IMAGE_BYTES: usize = 6 * 1024 * 1024;
-
-/// Combined base64 byte budget across all images in a single request (~8 MiB base64).
-pub const MAX_REQUEST_TOTAL_IMAGE_BASE64_BYTES: usize = (MAX_REQUEST_TOTAL_IMAGE_BYTES * 4 / 3) + 4;
-
-/// Minimum per-image raw byte budget when many images share a single request.
-pub const MIN_PER_IMAGE_BUDGET_BYTES: usize = 256 * 1024;
-
 const MAX_DECODED_IMAGE_DIMENSION: u32 = 16_384;
 const MAX_DECODED_IMAGE_BYTES: u64 = 128 * 1024 * 1024;
-const INITIAL_QUALITIES: &[u8] = &[85, 75, 65, 55];
-const FALLBACK_EDGES: &[u32] = &[1536, 1280, 1024, 768];
-const FALLBACK_QUALITIES: &[u8] = &[75, 60];
-
 /// Result of preparing an image byte slice for outbound inference serialization.
 pub struct PreparedInferenceImage<'a> {
     pub media_type: Cow<'a, str>,
     pub bytes: Cow<'a, [u8]>,
-}
-
-/// Compute a per-image raw byte budget for a request containing `image_count` images.
-pub fn per_image_byte_budget(image_count: usize) -> usize {
-    let count = image_count.max(1);
-    (MAX_REQUEST_TOTAL_IMAGE_BYTES / count)
-        .clamp(MIN_PER_IMAGE_BUDGET_BYTES, DEFAULT_TARGET_MAX_IMAGE_BYTES)
-}
-
-/// True when a normalized base64 image payload is large enough to inspect for compression.
-pub fn base64_exceeds_compression_trigger(media_type: &str, base64_data: &str) -> bool {
-    let mime = media_type
-        .split(';')
-        .next()
-        .unwrap_or(media_type)
-        .trim()
-        .to_ascii_lowercase();
-    mime.starts_with("image/")
-        && mime != "image/svg+xml"
-        && base64_data.len() > BASE64_COMPRESSION_TRIGGER_LEN
 }
 
 fn image_limits() -> Limits {
@@ -104,209 +58,184 @@ fn encode_jpeg(rgb: &RgbImage, quality: u8) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn record_candidate(best: &mut Option<Vec<u8>>, candidate: Vec<u8>, budget: usize) -> bool {
-    let fits = candidate.len() <= budget;
-    let is_smaller = best
-        .as_ref()
-        .is_none_or(|prev| candidate.len() < prev.len());
-    if is_smaller {
-        *best = Some(candidate);
+fn animated(bytes: &[u8], format: ImageFormat) -> image::ImageResult<bool> {
+    match format {
+        ImageFormat::Gif => {
+            let mut gif = GifDecoder::new(Cursor::new(bytes))?;
+            gif.set_limits(image_limits())?;
+            Ok(gif.into_frames().nth(1).is_some())
+        }
+        ImageFormat::WebP => Ok(WebPDecoder::new(Cursor::new(bytes))?.has_animation()),
+        ImageFormat::Png => {
+            image::codecs::png::PngDecoder::with_limits(Cursor::new(bytes), image_limits())?
+                .is_apng()
+        }
+        _ => Ok(false),
     }
-    fits
 }
 
-/// Downscale oversized images and transcode large images to JPEG in memory for inference.
-///
-/// Small images within `DEFAULT_MAX_LONG_EDGE` and `COMPRESSION_TRIGGER_BYTES` (and within
-/// `target_max_bytes`), non-image payloads, SVGs, or undecodable inputs are returned untouched.
 pub fn prepare_image_for_inference<'a>(
     bytes: &'a [u8],
     media_type: &'a str,
-    target_max_bytes: usize,
 ) -> PreparedInferenceImage<'a> {
-    let normalized_mime = media_type
-        .split(';')
-        .next()
-        .unwrap_or(media_type)
-        .trim()
-        .to_ascii_lowercase();
-    if !normalized_mime.starts_with("image/") || normalized_mime == "image/svg+xml" {
-        return PreparedInferenceImage {
-            media_type: Cow::Borrowed(media_type),
-            bytes: Cow::Borrowed(bytes),
-        };
-    }
-
-    let effective_budget = target_max_bytes.max(MIN_PER_IMAGE_BUDGET_BYTES);
-
-    let Ok(header_reader) = ImageReader::new(Cursor::new(bytes)).with_guessed_format() else {
-        return PreparedInferenceImage {
-            media_type: Cow::Borrowed(media_type),
-            bytes: Cow::Borrowed(bytes),
-        };
-    };
-    let Ok((width, height)) = header_reader.into_dimensions() else {
-        return PreparedInferenceImage {
-            media_type: Cow::Borrowed(media_type),
-            bytes: Cow::Borrowed(bytes),
-        };
-    };
-    if width == 0
-        || height == 0
-        || width > MAX_DECODED_IMAGE_DIMENSION
-        || height > MAX_DECODED_IMAGE_DIMENSION
-    {
-        return PreparedInferenceImage {
-            media_type: Cow::Borrowed(media_type),
-            bytes: Cow::Borrowed(bytes),
-        };
-    }
-
-    let long_edge = width.max(height);
-    let pass_through_limit = COMPRESSION_TRIGGER_BYTES.min(effective_budget);
-    if long_edge <= DEFAULT_MAX_LONG_EDGE && bytes.len() <= pass_through_limit {
-        return PreparedInferenceImage {
-            media_type: Cow::Borrowed(media_type),
-            bytes: Cow::Borrowed(bytes),
-        };
-    }
-
-    let Ok(mut reader) = ImageReader::new(Cursor::new(bytes)).with_guessed_format() else {
-        return PreparedInferenceImage {
-            media_type: Cow::Borrowed(media_type),
-            bytes: Cow::Borrowed(bytes),
-        };
-    };
-    reader.limits(image_limits());
-    let Ok(decoded) = reader.decode() else {
-        return PreparedInferenceImage {
-            media_type: Cow::Borrowed(media_type),
-            bytes: Cow::Borrowed(bytes),
-        };
-    };
-
-    let (dec_w, dec_h) = decoded.dimensions();
-    let was_downscaled = dec_w > DEFAULT_MAX_LONG_EDGE || dec_h > DEFAULT_MAX_LONG_EDGE;
-    let mut current = if was_downscaled {
-        decoded.resize(
-            DEFAULT_MAX_LONG_EDGE,
-            DEFAULT_MAX_LONG_EDGE,
-            FilterType::Triangle,
-        )
-    } else {
-        decoded
-    };
-
-    let mut best_jpeg: Option<Vec<u8>> = None;
-
-    let rgb = flatten_to_rgb8(&current);
-    for &quality in INITIAL_QUALITIES {
-        if let Some(encoded) = encode_jpeg(&rgb, quality)
-            && record_candidate(&mut best_jpeg, encoded, effective_budget)
-        {
-            break;
-        }
-    }
-
-    if best_jpeg
-        .as_ref()
-        .is_none_or(|buf| buf.len() > effective_budget)
-    {
-        for &edge in FALLBACK_EDGES {
-            let (cur_w, cur_h) = current.dimensions();
-            if cur_w.max(cur_h) > edge {
-                current = current.resize(edge, edge, FilterType::Triangle);
-            }
-            let scaled_rgb = flatten_to_rgb8(&current);
-            let mut satisfied = false;
-            for &quality in FALLBACK_QUALITIES {
-                if let Some(encoded) = encode_jpeg(&scaled_rgb, quality)
-                    && record_candidate(&mut best_jpeg, encoded, effective_budget)
-                {
-                    satisfied = true;
-                    break;
-                }
-            }
-            if satisfied {
-                break;
-            }
-        }
-    }
-
-    if let Some(jpeg) = best_jpeg
-        && (was_downscaled || jpeg.len() < bytes.len())
-    {
-        return PreparedInferenceImage {
-            media_type: Cow::Borrowed("image/jpeg"),
-            bytes: Cow::Owned(jpeg),
-        };
-    }
-
-    PreparedInferenceImage {
+    let original = PreparedInferenceImage {
         media_type: Cow::Borrowed(media_type),
         bytes: Cow::Borrowed(bytes),
+    };
+    if !media_type.starts_with("image/") || media_type.starts_with("image/svg+xml") {
+        return original;
     }
-}
-
-fn count_data_images(value: &Value) -> usize {
-    match value {
-        Value::String(s) => {
-            usize::from(s.starts_with("data:image/") && !s.starts_with("data:image/svg+xml"))
+    let Ok(mut reader) = ImageReader::new(Cursor::new(bytes)).with_guessed_format() else {
+        return original;
+    };
+    let Some(format) = reader.format() else {
+        return original;
+    };
+    reader.limits(image_limits());
+    let Ok(mut decoder) = reader.into_decoder() else {
+        return original;
+    };
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let (w, h) = decoder.dimensions();
+    if orientation == Orientation::NoTransforms
+        && w.max(h) <= DEFAULT_MAX_LONG_EDGE
+        && bytes.len() <= DEFAULT_TARGET_MAX_IMAGE_BYTES
+    {
+        return original;
+    }
+    if w.min(h) == 0 || decoder.total_bytes() > MAX_DECODED_IMAGE_BYTES {
+        return original;
+    }
+    if animated(bytes, format).unwrap_or(false) {
+        if bytes.len() <= DEFAULT_TARGET_MAX_IMAGE_BYTES {
+            return original;
         }
-        Value::Array(items) => items.iter().map(count_data_images).sum(),
-        Value::Object(map) => map.values().map(count_data_images).sum(),
-        _ => 0,
+        eprintln!("Animation exceeds the inference image limit. Sending a still preview only.");
     }
-}
-
-fn compress_data_images_walk(value: &mut Value, budget: usize) {
-    match value {
-        Value::String(s) => {
-            if !s.starts_with("data:image/") || s.starts_with("data:image/svg+xml") {
-                return;
-            }
-            let Some((uri_mime, payload)) = parse_data_uri(s) else {
-                return;
+    let Ok(mut image) = DynamicImage::from_decoder(decoder) else {
+        return original;
+    };
+    image.apply_orientation(orientation);
+    if image.width().max(image.height()) > DEFAULT_MAX_LONG_EDGE {
+        image = image.resize(
+            DEFAULT_MAX_LONG_EDGE,
+            DEFAULT_MAX_LONG_EDGE,
+            FilterType::CatmullRom,
+        );
+    }
+    if format != ImageFormat::Jpeg {
+        let mut png = Cursor::new(Vec::new());
+        if image.write_to(&mut png, ImageFormat::Png).is_ok()
+            && png.get_ref().len() <= DEFAULT_TARGET_MAX_IMAGE_BYTES
+        {
+            return PreparedInferenceImage {
+                media_type: Cow::Borrowed("image/png"),
+                bytes: Cow::Owned(png.into_inner()),
             };
-            let mime_hint = uri_mime.unwrap_or("image/png");
-            if payload.len() <= BASE64_COMPRESSION_TRIGGER_LEN
-                && payload.len() <= (budget * 4 / 3) + 4
+        }
+    }
+    for edge in [DEFAULT_MAX_LONG_EDGE, 1536, 1280, 1024, 768, 512] {
+        if edge != DEFAULT_MAX_LONG_EDGE {
+            if image.width().max(image.height()) <= edge {
+                continue;
+            }
+            image = image.resize(edge, edge, FilterType::CatmullRom);
+        }
+        let rgb = flatten_to_rgb8(&image);
+        for quality in [85, 75, 65, 55] {
+            if let Some(jpeg) =
+                encode_jpeg(&rgb, quality).filter(|buf| buf.len() <= DEFAULT_TARGET_MAX_IMAGE_BYTES)
             {
-                return;
-            }
-            let Some(decoded) = decode_flexible_base64(payload) else {
-                return;
-            };
-            let resolved_mime = resolve_media_type(Some(mime_hint), None, Some(&decoded));
-            let prepared = prepare_image_for_inference(&decoded, &resolved_mime, budget);
-            if matches!(prepared.bytes, Cow::Owned(_)) {
-                *s = format!(
-                    "data:{};base64,{}",
-                    prepared.media_type,
-                    STANDARD.encode(prepared.bytes.as_ref())
-                );
+                return PreparedInferenceImage {
+                    media_type: Cow::Borrowed("image/jpeg"),
+                    bytes: Cow::Owned(jpeg),
+                };
             }
         }
+    }
+    original
+}
+
+pub(super) const OMITTED_IMAGE: &str =
+    "[Older inline image omitted to stay within 18 MiB request image limit]";
+
+#[derive(Default)]
+pub(super) struct ImageBudget(usize);
+
+impl ImageBudget {
+    // Visit newest first. Never change the encoding to fit a later attachment.
+    pub(super) fn retain(&mut self, bytes: usize) -> bool {
+        let newest = self.0 == 0;
+        self.0 = self.0.saturating_add(bytes);
+        newest || self.0 <= 18 * 1024 * 1024
+    }
+}
+
+pub fn compress_oversized_data_images_in_json(value: &mut Value) {
+    normalize_parts(value, &mut ImageBudget::default());
+}
+
+fn normalize_parts(value: &mut Value, budget: &mut ImageBudget) {
+    match value {
         Value::Array(items) => {
-            for item in items {
-                compress_data_images_walk(item, budget);
+            for item in items.iter_mut().rev() {
+                normalize_parts(item, budget);
             }
         }
         Value::Object(map) => {
-            for val in map.values_mut() {
-                compress_data_images_walk(val, budget);
+            let input = map.get("type").is_some_and(|kind| kind == "input_image");
+            let image = input
+                || matches!(
+                    map.get("type").and_then(Value::as_str),
+                    Some("image_url" | "image")
+                );
+            if image {
+                let key = if map.contains_key("image_url") {
+                    "image_url"
+                } else {
+                    "url"
+                };
+                if let Some(field) = map.get_mut(key) {
+                    let url = match field {
+                        Value::Object(fields) => fields.get_mut("url"),
+                        other => Some(other),
+                    };
+                    if let Some(Value::String(uri)) = url
+                        && uri.starts_with("data:image/")
+                    {
+                        normalize_uri(uri);
+                        if !budget.retain(
+                            uri.split_once(',')
+                                .map_or(uri.len(), |(_, data)| data.len()),
+                        ) {
+                            *value = serde_json::json!({"type": if input {"input_text"} else {"text"}, "text": OMITTED_IMAGE});
+                        }
+                    }
+                }
+            } else {
+                for child in map.values_mut().rev() {
+                    normalize_parts(child, budget);
+                }
             }
         }
         _ => {}
     }
 }
 
-/// Compress oversized `data:image/*;base64,...` strings in place across a raw JSON request body.
-pub fn compress_oversized_data_images_in_json(value: &mut Value) {
-    let image_count = count_data_images(value);
-    if image_count == 0 {
+fn normalize_uri(uri: &mut String) {
+    let Some((mime, payload)) = parse_data_uri(uri) else {
         return;
+    };
+    let Some(decoded) = decode_flexible_base64(payload) else {
+        return;
+    };
+    let resolved = resolve_media_type(mime, None, Some(&decoded));
+    let prepared = prepare_image_for_inference(&decoded, &resolved);
+    if let Cow::Owned(bytes) = prepared.bytes {
+        *uri = format!(
+            "data:{};base64,{}",
+            prepared.media_type,
+            STANDARD.encode(bytes)
+        );
     }
-    let budget = per_image_byte_budget(image_count);
-    compress_data_images_walk(value, budget);
 }

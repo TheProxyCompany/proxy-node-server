@@ -151,49 +151,40 @@ impl InferenceRequest {
         Ok(())
     }
 
-    /// Normalize all media sources in place (resolving `data:` URIs, `proxy://content/` URIs,
-    /// generic MIME base64, and macOS UTIs) without fetching arbitrary remote URLs, and tighten
-    /// multi-image requests so combined inline image bytes stay within gateway payload limits.
+    /// Each image is independent of the number and size of later attachments.
     pub fn normalize_media_sources(&mut self) {
-        let mut image_count = 0usize;
-        let mut total_b64_bytes = 0usize;
-        for message in &mut self.messages {
-            for block in &mut message.content {
-                if let ContentBlock::Image { source } = block {
-                    let taken = std::mem::replace(
-                        source,
-                        ImageSource::Url {
-                            url: String::new(),
-                            media_type: None,
-                        },
-                    );
-                    *source = taken.into_normalized();
-                    if let ImageSource::Base64 { media_type, data } = source
-                        && media_type.starts_with("image/")
-                        && media_type != "image/svg+xml"
-                    {
-                        image_count += 1;
-                        total_b64_bytes = total_b64_bytes.saturating_add(data.len());
-                    }
-                }
-            }
-        }
-        if total_b64_bytes > crate::inference::image_compress::MAX_REQUEST_TOTAL_IMAGE_BASE64_BYTES
-            && image_count > 0
-        {
-            let budget = crate::inference::image_compress::per_image_byte_budget(image_count);
-            for message in &mut self.messages {
-                for block in &mut message.content {
-                    if let ContentBlock::Image { source } = block {
-                        source.compress_to_budget(budget);
+        use crate::inference::image_compress::{ImageBudget, OMITTED_IMAGE};
+        let mut budget = ImageBudget::default();
+        for (mi, message) in self.messages.iter_mut().enumerate().rev() {
+            for (bi, block) in message.content.iter_mut().enumerate().rev() {
+                let ContentBlock::Image { source } = block else {
+                    continue;
+                };
+                let taken = std::mem::replace(
+                    source,
+                    ImageSource::Url {
+                        url: String::new(),
+                        media_type: None,
+                    },
+                );
+                *source = taken.into_normalized();
+                if !source.is_video()
+                    && let ImageSource::Base64 { data, .. } = source
+                    && !budget.retain(data.len())
+                {
+                    *block = ContentBlock::Text {
+                        text: OMITTED_IMAGE.into(),
+                        cache_control: None,
+                    };
+                    if let Some(native) = &mut self.native_responses {
+                        std::sync::Arc::make_mut(native).apply_caption(mi, bi, OMITTED_IMAGE);
                     }
                 }
             }
         }
     }
 
-    /// Reject any internal `proxy://` media URL that failed local store hydration so
-    /// unresolved internal references never leak to external providers as raw URLs.
+    /// Reject unresolved internal references before external dispatch.
     pub fn reject_unresolved_internal_media(&self) -> Result<(), String> {
         for message in &self.messages {
             for block in &message.content {

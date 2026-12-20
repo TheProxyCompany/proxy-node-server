@@ -6,11 +6,9 @@ use super::media::{
     decode_flexible_base64, is_missing_or_generic_media_type, map_uti_or_alias_to_mime,
     media_type_from_path_or_url, parse_data_uri, resolve_media_type,
 };
-use crate::inference::content_cache::{is_normalized_base64, resolve_proxy_content_url};
+use crate::inference::content_cache::resolve_proxy_content_url;
 pub use crate::inference::content_cache::{register_content_data_dir, warm_content_image_cache};
-use crate::inference::image_compress::{
-    DEFAULT_TARGET_MAX_IMAGE_BYTES, base64_exceeds_compression_trigger, prepare_image_for_inference,
-};
+use crate::inference::image_compress::prepare_image_for_inference;
 
 /// Image source for multimodal content.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -64,15 +62,11 @@ impl ImageSource {
     /// via magic-byte sniffing when missing, generic, or a macOS UTI, and downscale
     /// or JPEG-compress oversized images in memory before inference.
     pub fn normalized_base64(media_type: &str, data: &str) -> Self {
-        if is_normalized_base64(media_type, data)
-            && !base64_exceeds_compression_trigger(media_type, data)
-        {
-            return Self::Base64 {
-                media_type: media_type.to_string(),
-                data: data.to_string(),
-            };
-        }
-        let (effective_media_type, payload) = match parse_data_uri(data) {
+        Self::normalize_data(media_type, std::borrow::Cow::Borrowed(data))
+    }
+
+    fn normalize_data(media_type: &str, data: std::borrow::Cow<'_, str>) -> Self {
+        let (effective_media_type, payload) = match parse_data_uri(&data) {
             Some((uri_mime, inner_payload)) => {
                 let chosen = if is_missing_or_generic_media_type(Some(media_type)) {
                     uri_mime.unwrap_or(media_type)
@@ -81,7 +75,7 @@ impl ImageSource {
                 };
                 (chosen, inner_payload)
             }
-            None => (media_type, data),
+            None => (media_type, data.as_ref()),
         };
 
         if let Some(decoded) = decode_flexible_base64(payload) {
@@ -89,14 +83,19 @@ impl ImageSource {
             use base64::engine::general_purpose::STANDARD;
             let resolved_media_type =
                 resolve_media_type(Some(effective_media_type), None, Some(&decoded));
-            let prepared = prepare_image_for_inference(
-                &decoded,
-                &resolved_media_type,
-                DEFAULT_TARGET_MAX_IMAGE_BYTES,
-            );
+            let prepared = prepare_image_for_inference(&decoded, &resolved_media_type);
+            let canonical = payload.len() == data.len()
+                && payload.len() == decoded.len().div_ceil(3) * 4
+                && !payload
+                    .bytes()
+                    .any(|b| b.is_ascii_whitespace() || matches!(b, b'-' | b'_'));
             Self::Base64 {
                 media_type: prepared.media_type.into_owned(),
-                data: STANDARD.encode(prepared.bytes.as_ref()),
+                data: if canonical && matches!(prepared.bytes, std::borrow::Cow::Borrowed(_)) {
+                    data.into_owned()
+                } else {
+                    STANDARD.encode(prepared.bytes.as_ref())
+                },
             }
         } else {
             let resolved_media_type = resolve_media_type(Some(effective_media_type), None, None);
@@ -111,46 +110,13 @@ impl ImageSource {
         }
     }
 
-    /// Re-compress an inline base64 image in place if it exceeds `target_max_bytes`.
-    pub fn compress_to_budget(&mut self, target_max_bytes: usize) {
-        let Self::Base64 { media_type, data } = self else {
-            return;
-        };
-        if !media_type.starts_with("image/") || media_type == "image/svg+xml" {
-            return;
-        }
-        let b64_budget = (target_max_bytes * 4 / 3) + 4;
-        if data.len() <= b64_budget {
-            return;
-        }
-        let Some(decoded) = decode_flexible_base64(data) else {
-            return;
-        };
-        let prepared = prepare_image_for_inference(&decoded, media_type, target_max_bytes);
-        if let std::borrow::Cow::Owned(new_bytes) = prepared.bytes {
-            use base64::Engine as _;
-            use base64::engine::general_purpose::STANDARD;
-            let new_media_type = prepared.media_type.into_owned();
-            *media_type = new_media_type;
-            *data = STANDARD.encode(&new_bytes);
-        }
-    }
-
     /// Normalize `ImageSource` before dispatching to captioning or a provider adapter.
     pub fn into_normalized(self) -> Self {
         match self {
             Self::Url { url, media_type } => {
                 Self::from_url_with_media_type(&url, media_type.as_deref())
             }
-            Self::Base64 {
-                ref media_type,
-                ref data,
-            } if is_normalized_base64(media_type, data)
-                && !base64_exceeds_compression_trigger(media_type, data) =>
-            {
-                self
-            }
-            Self::Base64 { media_type, data } => Self::normalized_base64(&media_type, &data),
+            Self::Base64 { media_type, data } => Self::normalize_data(&media_type, data.into()),
         }
     }
 
