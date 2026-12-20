@@ -91,31 +91,31 @@ pub fn fetch_base_ref(cwd: &Path, base_ref: &str) -> bool {
         cwd,
         &[
             "fetch",
-            "--no-tags",
             "origin",
             "+refs/heads/main:refs/remotes/origin/main",
         ],
     )
     .is_ok();
+    let resolves = || {
+        git(
+            cwd,
+            &["rev-parse", "--verify", &format!("{trimmed}^{{commit}}")],
+        )
+        .is_ok()
+    };
     let refspec = match trimmed {
-        "" | "origin/main" | "main" | "HEAD" => return main,
+        "" | "origin/main" => return main,
+        "main" | "HEAD" => return main && resolves(),
         name if name.starts_with("origin/") => {
             format!("+refs/heads/{}:refs/remotes/{name}", &name[7..])
         }
         name if name.starts_with("refs/pull/") || name.starts_with("refs/tags/") => {
             format!("+{name}:{name}")
         }
-        name if git(
-            cwd,
-            &["rev-parse", "--verify", &format!("{name}^{{commit}}")],
-        )
-        .is_ok() =>
-        {
-            return true;
-        }
+        _ if resolves() => return true,
         name => name.to_owned(),
     };
-    git(cwd, &["fetch", "--no-tags", "origin", &refspec]).is_ok()
+    git(cwd, &["fetch", "--no-tags", "origin", &refspec]).is_ok() && resolves()
 }
 
 pub enum TimedGitOutcome {
