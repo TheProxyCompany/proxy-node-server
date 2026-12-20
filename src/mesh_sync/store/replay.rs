@@ -8,7 +8,7 @@ use super::classify::{delete_pending_op, queue_pending_op};
 use super::projection::{
     byte_bounded_id_page, enqueue_pending_wakes, maintenance_deadline_for_page,
 };
-use super::row::{FkSuspendGuard, stats_refresh_conversation_id, thread_conversation_id};
+use super::row::{FkSuspendGuard, thread_conversation_id};
 use super::{
     ByteBoundedIdPage, Mutation, NodeRowStore, ORIGIN_REMOTE, PendingWakeBatch, ProxyDbOp,
     REPLAY_CLAIM_TTL, REPLAY_COMPLETION_CLAIM_TTL, REPLAY_MAX_COMMIT_RESERVE,
@@ -187,7 +187,7 @@ impl<H: RowSyncHost> NodeRowStore<H> {
                     claimed_until,
                     signed,
                     row,
-                    deadline,
+                    self.transaction_budget,
                 )? {
                     super::close_gate::ReplayCloseDecision::Proceed(prepared) => prepared,
                     super::close_gate::ReplayCloseDecision::Deferred(deferred) => {
@@ -200,19 +200,35 @@ impl<H: RowSyncHost> NodeRowStore<H> {
                 None
             };
             let fk = if kind == Some(ReplayMutationKind::Upsert) {
-                Some(FkSuspendGuard::for_mutation(
+                FkSuspendGuard::for_mutation(
                     self.db.sqlite_conn(),
                     &Mutation::Upsert { columns: vec![] },
-                )?)
+                )?
+            } else if starts_with_close {
+                let (_, Ok((signed, row))) = &run[0] else {
+                    unreachable!("starts_with_close checked Ok");
+                };
+                crate::mesh_sync::conversation_image::fk_guard(
+                    self.db.sqlite_conn(),
+                    row,
+                    signed.order_key(),
+                )?
             } else {
                 None
             };
-            let timeout = remaining_maintenance_time(deadline)?;
+            let run_deadline = if prepared_close.is_some() {
+                deadline.max(std::time::Instant::now() + self.transaction_budget)
+            } else {
+                deadline
+            };
+            let timeout = remaining_maintenance_time(run_deadline)?;
             let commit_reserve = (timeout / 4)
                 .max(REPLAY_MIN_COMMIT_RESERVE)
                 .min(REPLAY_MAX_COMMIT_RESERVE)
                 .min(timeout);
-            let work_deadline = deadline.checked_sub(commit_reserve).unwrap_or(deadline);
+            let work_deadline = run_deadline
+                .checked_sub(commit_reserve)
+                .unwrap_or(run_deadline);
             let mut run_scanned = 0;
             let mut run_failed = 0;
             let mut post_commit = Vec::new();
@@ -361,7 +377,7 @@ impl<H: RowSyncHost> NodeRowStore<H> {
                         true
                     } else if force_retirement_yield {
                         false
-                    } else if let Ok(timeout) = remaining_maintenance_time(deadline) {
+                    } else if let Ok(timeout) = remaining_maintenance_time(run_deadline) {
                         match self.db.with_immediate_transaction_timeout(
                             "mesh_retire_replayed_rows",
                             timeout.min(REPLAY_RELEASE_BUDGET),
@@ -371,7 +387,7 @@ impl<H: RowSyncHost> NodeRowStore<H> {
                             Err(error)
                                 if error.is_operation_interrupted()
                                     || error.is_transient_database_contention()
-                                    || std::time::Instant::now() >= deadline =>
+                                    || std::time::Instant::now() >= run_deadline =>
                             {
                                 false
                             }

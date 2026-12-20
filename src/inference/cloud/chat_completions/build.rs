@@ -47,7 +47,7 @@ pub fn merged_request_body_with_reasoning(
         }
         openrouter_reasoning::validate_history(&message.content)?;
     }
-    if anthropic_reasoning::is_anthropic_model(&request.model.name) {
+    if anthropic_reasoning::is_anthropic_model_id(&request.model) {
         for message in &request.messages {
             for block in anthropic_reasoning::history_blocks(&message.content) {
                 if is_openrouter_route {
@@ -147,7 +147,7 @@ pub(crate) fn build_request_with_reasoning(
     let openrouter_video = is_openrouter_route && allow_video;
     // The caller's prompt-cache marks mean something only to Anthropic models.
     let carry_cache_marks =
-        carry_cache_marks && anthropic_reasoning::is_anthropic_model(&request.model.name);
+        carry_cache_marks && anthropic_reasoning::is_anthropic_model_id(&request.model);
 
     // Kimi-class chat models require every `tool` message to carry a resolvable name.
     let mut tool_name_by_id: HashMap<&str, String> = HashMap::new();
@@ -310,7 +310,7 @@ pub(crate) fn build_request_with_reasoning(
         };
 
         let thinking = if msg.role == Role::Assistant
-            && anthropic_reasoning::is_anthropic_model(&request.model.name)
+            && anthropic_reasoning::is_anthropic_model_id(&request.model)
         {
             anthropic_reasoning::history_blocks(&msg.content)
         } else {
@@ -327,9 +327,29 @@ pub(crate) fn build_request_with_reasoning(
         let has_provider_reasoning = msg.content.iter().any(|b| {
             matches!(b, ContentBlock::ProviderReasoning { .. }) && !b.is_local_engine_state()
         });
+        let is_deepseek_provider = request
+            .model
+            .auth_provider
+            .as_deref()
+            .is_some_and(|p| p.eq_ignore_ascii_case("deepseek"))
+            || request
+                .model
+                .name
+                .trim()
+                .strip_prefix("proxy-credits:")
+                .unwrap_or(request.model.name.trim())
+                .to_ascii_lowercase()
+                .starts_with("deepseek/")
+            || request
+                .model
+                .capabilities
+                .as_ref()
+                .and_then(|c| c.get("requires_reasoning_content_on_tool_calls"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
         let deepseek_tool = (request.reasoning == Some(true) || request.reasoning_effort.is_some())
             && tool_calls.is_some()
-            && request.model.name.to_ascii_lowercase().contains("deepseek");
+            && is_deepseek_provider;
         let reasoning_content = (msg.role == Role::Assistant && !has_provider_reasoning)
             .then(|| {
                 msg.reasoning_content

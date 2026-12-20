@@ -13,7 +13,7 @@ pub(super) fn admits(host: &impl RowSyncHost, op: &ProxyDbOp) -> Result<bool, Sq
     let conn = host.sqlite_conn();
     Ok(
         remote_op_allowed(op, |name| host.is_replicated_app_config_key(name))
-            && crate::sqlite::rows::matches_local_schema(conn, op)?
+            && crate::sqlite::rows::matches_local_schema(conn, op, op.table != "conversations")?
             && !incoming_cdn_suppressed(conn, op)?
             && !only_device_local_changes(op),
     )
@@ -65,30 +65,33 @@ impl<H: RowSyncHost> Store for NodeRowStore<H> {
         }
         let prepared_close =
             super::close_gate::prepare_direct_apply_close(&self.db, &op, ctx.order_key)?;
-        let fk = FkSuspendGuard::for_mutation(self.db.sqlite_conn(), &op.mutation)?;
+        let fk = crate::mesh_sync::conversation_image::fk_guard(
+            self.db.sqlite_conn(),
+            &op,
+            ctx.order_key,
+        )?;
         let applied_op = self.db.with_immediate_transaction("mesh_apply", || {
             let conn = self.db.sqlite_conn();
             crate::sqlite::rows::with_row_savepoint(
                 conn,
                 || {
-                    let op = resolve_row(conn, op)?;
+                    let mut op = resolve_row(conn, op)?;
                     if incoming_cdn_suppressed(conn, &op)? {
-                        return Ok(None);
+                        return Ok((RowWrite::Refused, op));
                     }
-                    let stats_conversation = stats_refresh_conversation_id(conn, &op)?;
-                    let applied = write_row_if_newer(&self.db, conn, &op, ctx.order_key)?
-                        == RowWrite::Changed;
-                    if applied {
-                        self.db
-                            .on_row_written_in_txn(&op, stats_conversation.as_deref())?;
+                    let sequence_owner = sequence_owner_before_write(conn, &op)?;
+                    let result = write_row_if_newer(&self.db, conn, &mut op, ctx.order_key)?;
+                    if result == RowWrite::Changed {
+                        notify_row_written(&self.db, &op, sequence_owner)?;
                     }
-                    Ok(applied.then_some(op))
+                    Ok((result, op))
                 },
-                Option::is_some,
+                // An unchanged row still keeps the conversation registers its op advanced.
+                |(result, _)| *result != RowWrite::Refused,
             )
         })?;
         drop(fk);
-        if let Some(op) = applied_op {
+        if let (RowWrite::Changed, op) = applied_op {
             if let Some(prepared) = &prepared_close {
                 self.db.release_conversation_close(prepared);
             }
@@ -101,7 +104,7 @@ impl<H: RowSyncHost> Store for NodeRowStore<H> {
     }
 }
 
-pub(super) fn stats_refresh_conversation_id(
+pub(super) fn sequence_owner_before_write(
     conn: &rusqlite::Connection,
     op: &ProxyDbOp,
 ) -> Result<Option<String>, SqliteError> {
@@ -124,23 +127,27 @@ pub(super) fn stats_refresh_conversation_id(
             .map_err(|error| {
                 SqliteError::Other(format!("sequence delete conversation lookup: {error}"))
             }),
-        ("conversations", Mutation::Upsert { .. }) => {
-            let id = op.row_pk();
-            let has_local_rows = conn
-                .query_row(
-                    "SELECT 1 FROM sequences WHERE conversation_id = ?1 LIMIT 1",
-                    params![&id],
-                    |_| Ok(()),
-                )
-                .optional()
-                .map_err(|error| {
-                    SqliteError::Other(format!("conversation stats presence lookup: {error}"))
-                })?
-                .is_some();
-            Ok(has_local_rows.then_some(id))
-        }
         _ => Ok(None),
     }
+}
+
+pub(super) fn notify_row_written(
+    host: &impl RowSyncHost,
+    op: &ProxyDbOp,
+    sequence_owner: Option<String>,
+) -> Result<(), SqliteError> {
+    let owner = if op.table == "conversations" && matches!(op.mutation, Mutation::Upsert { .. }) {
+        host.sqlite_conn()
+            .query_row(
+                "SELECT conversation_id FROM sequences WHERE conversation_id = ?1 LIMIT 1",
+                [op.row_pk()],
+                |row| row.get(0),
+            )
+            .optional()?
+    } else {
+        sequence_owner
+    };
+    host.on_row_written_in_txn(op, owner.as_deref())
 }
 
 pub(super) fn incoming_cdn_suppressed(
@@ -225,7 +232,7 @@ pub(super) fn needs_post_commit(op: &ProxyDbOp) -> bool {
 pub(super) fn write_row_if_newer(
     host: &impl RowSyncHost,
     conn: &rusqlite::Connection,
-    op: &ProxyDbOp,
+    op: &mut ProxyDbOp,
     order_key: OrderKey,
 ) -> Result<RowWrite, SqliteError> {
     if !remote_op_allowed(op, |name| host.is_replicated_app_config_key(name))
@@ -233,62 +240,33 @@ pub(super) fn write_row_if_newer(
     {
         return Ok(RowWrite::Refused);
     }
-    let project = |row: &ProxyDbOp| {
-        crate::sqlite::rows::project_row_if_newer(
-            conn,
-            crate::mesh_sync::op::STORE_ID,
-            row,
-            order_key,
-            remote_writable_tables(),
-        )
-    };
-    if super::subagent_archive::single_child(conn, op)?
-        && super::subagent_archive::keep_local_open(conn, &op.row_pk(), |id| {
-            host.is_conversation_closing(id)
-        })?
-    {
-        let result = crate::sqlite::rows::with_row_savepoint(conn, || project(op), |_| false)?;
-        return Ok(if result == RowWrite::Refused {
-            result
-        } else {
-            RowWrite::Unchanged
-        });
+    if op.table == "conversations" {
+        return write_conversation(host, conn, op, order_key);
     }
-    let scope = super::subagent_archive::archived_scope(conn, op)?;
-    if let (Some(scope), Mutation::Upsert { columns }) = (&scope, &op.mutation)
-        && !super::close_gate::is_newer_than_applied(conn, op, order_key)?
-    {
-        let result = project(op)?;
-        return Ok(
-            if result != RowWrite::Refused && scope.apply_older(conn, &op.row_pk(), columns)? {
-                RowWrite::Changed
-            } else {
-                result
-            },
-        );
-    }
+    let op: &ProxyDbOp = op;
     let local_cols = crate::mesh_sync::emit::device_local_columns(&op.table);
     let sanitized;
-    let effective_op = if !local_cols.is_empty() || scope.is_some() {
-        if let Mutation::Upsert { columns } = &op.mutation {
-            let mut filtered = columns.clone();
-            filtered.retain(|col| !local_cols.contains(&col.name.as_str()));
-            if let Some(scope) = scope {
-                scope.preserve(&mut filtered);
-            }
-            sanitized = ProxyDbOp {
-                table: op.table.clone(),
-                key: op.key.clone(),
-                mutation: Mutation::Upsert { columns: filtered },
-            };
-            &sanitized
-        } else {
-            op
-        }
+    let effective_op = if !local_cols.is_empty()
+        && let Mutation::Upsert { columns } = &op.mutation
+    {
+        let mut filtered = columns.clone();
+        filtered.retain(|col| !local_cols.contains(&col.name.as_str()));
+        sanitized = ProxyDbOp {
+            table: op.table.clone(),
+            key: op.key.clone(),
+            mutation: Mutation::Upsert { columns: filtered },
+        };
+        &sanitized
     } else {
         op
     };
-    let applied = project(effective_op)?;
+    let applied = crate::sqlite::rows::project_row_if_newer(
+        conn,
+        crate::mesh_sync::op::STORE_ID,
+        effective_op,
+        order_key,
+        remote_writable_tables(),
+    )?;
     if applied == RowWrite::Changed
         && op.table == "party_files"
         && let Some((party_id, path)) = op.row_pk().split_once('\u{1f}')
@@ -297,6 +275,49 @@ pub(super) fn write_row_if_newer(
         host.on_party_file_written_in_txn(conn, party_id, path, is_delete)?;
     }
     Ok(applied)
+}
+
+/// The row holds the image its registers materialize, and `op` leaves as that
+/// image. The signed op still decides whether a running child stays open and
+/// how far an older archive advances.
+fn write_conversation(
+    host: &impl RowSyncHost,
+    conn: &rusqlite::Connection,
+    op: &mut ProxyDbOp,
+    order_key: OrderKey,
+) -> Result<RowWrite, SqliteError> {
+    use super::subagent_archive::{archived_scope, keep_local_open, single_child};
+    let signed = op.clone();
+    if !crate::mesh_sync::conversation_image::project(conn, op, order_key)? {
+        return Ok(RowWrite::Unchanged);
+    }
+    let write =
+        |row: &ProxyDbOp| crate::sqlite::rows::project_row(conn, row, remote_writable_tables());
+    if (single_child(conn, &signed)? || single_child(conn, op)?)
+        && keep_local_open(conn, &op.row_pk(), |id| host.is_conversation_closing(id))?
+    {
+        let result = crate::sqlite::rows::with_row_savepoint(conn, || write(op), |_| false)?;
+        return Ok(if result == RowWrite::Refused {
+            result
+        } else {
+            RowWrite::Unchanged
+        });
+    }
+    if let (Some(scope), Mutation::Upsert { columns }) =
+        (archived_scope(conn, op)?, &mut op.mutation)
+    {
+        scope.preserve(columns);
+    }
+    let result = write(op)?;
+    if result != RowWrite::Refused
+        && let Mutation::Upsert { columns } = &signed.mutation
+        && !super::close_gate::is_newer_than_applied(conn, &signed, order_key)?
+        && let Some(scope) = archived_scope(conn, &signed)?
+        && scope.apply_older(conn, &signed.row_pk(), columns)?
+    {
+        return Ok(RowWrite::Changed);
+    }
+    Ok(result)
 }
 
 pub(super) enum Candidate {
@@ -320,30 +341,25 @@ pub(super) fn project_candidate(
             let materialized = canonical_row(conn, decoded)?;
             if check_pruned {
                 let row = materialized.as_ref().unwrap_or(decoded);
-                if super::oplog::is_covered_by_pruned_head(
-                    conn,
-                    crate::mesh_sync::op::STORE_ID,
-                    &row.table,
-                    &row.row_pk(),
-                    signed.order_key(),
-                )? && !super::subagent_archive::advances_archive(conn, materialized.as_ref())?
+                if crate::mesh_sync::conversation_image::covered(conn, row, signed.order_key())?
+                    && !super::subagent_archive::advances_archive(conn, materialized.as_ref())?
                 {
                     return Ok(Candidate::Covered);
                 }
             }
-            let Some(row) = materialized else {
+            let Some(mut row) = materialized else {
                 return Ok(Candidate::Waiting);
             };
-            let conversation = stats_refresh_conversation_id(conn, &row)?;
+            let sequence_owner = sequence_owner_before_write(conn, &row)?;
             let result = project_and_log_row(
                 host,
                 signed,
-                &row,
+                &mut row,
                 signed.order_key(),
                 origin,
                 already_logged,
             )?;
-            Ok(Candidate::Evaluated(row, result, conversation))
+            Ok(Candidate::Evaluated(row, result, sequence_owner))
         },
         |candidate| {
             matches!(
@@ -361,7 +377,7 @@ pub(super) fn project_candidate(
 fn project_and_log_row(
     host: &impl RowSyncHost,
     signed: &crate::SignedOp,
-    op: &ProxyDbOp,
+    op: &mut ProxyDbOp,
     order_key: OrderKey,
     origin: i64,
     already_logged: bool,

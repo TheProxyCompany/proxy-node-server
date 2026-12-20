@@ -4,7 +4,7 @@ use super::projection::{
     byte_bounded_id_page, enqueue_pending_wakes, maintenance_deadline_for_page,
 };
 use super::replay::*;
-use super::row::{FkSuspendGuard, stats_refresh_conversation_id, thread_conversation_id};
+use super::row::{FkSuspendGuard, notify_row_written, thread_conversation_id};
 use super::{
     ByteBoundedIdPage, Mutation, NodeRowStore, ORIGIN_REMOTE, PendingWakeBatch, ProxyDbOp,
     REPLAY_CLAIM_TTL, REPLAY_COMPLETION_CLAIM_TTL, REPLAY_MAX_COMMIT_RESERVE,
@@ -287,6 +287,12 @@ pub(super) fn defer_replay_job(
     reason: &str,
 ) -> Result<bool, SqliteError> {
     let retry_at = unix_millis().saturating_add(delay.as_millis().min(i64::MAX as u128) as i64);
+    // retry_at doubles as the claim token. A completed defer must disarm it.
+    let retry_at = if retry_at == claimed_until {
+        retry_at.checked_add(1).unwrap_or(i64::MAX - 1)
+    } else {
+        retry_at
+    };
     conn.prepare_cached(
         "UPDATE external_row_replay_queue
          SET retry_at = ?2, last_error = ?3, updated_at = datetime('now')
@@ -377,13 +383,13 @@ pub(super) fn replay_projection_in_txn(
         durable_envelope.is_some(),
         false,
     )?;
-    let (materialized, result, stats_conversation) = match candidate {
+    let (materialized, result, sequence_owner) = match candidate {
         super::row::Candidate::Waiting => {
             queue_pending_op(conn, signed, signed_decoded, origin, None)?;
             return Ok(ReplayProjection::Waiting);
         }
         super::row::Candidate::Covered => return Ok(ReplayProjection::Refused),
-        super::row::Candidate::Evaluated(row, result, conversation) => (row, result, conversation),
+        super::row::Candidate::Evaluated(row, result, owner) => (row, result, owner),
     };
     delete_pending_op(conn, &signed.id)?;
     if result == crate::sqlite::rows::RowWrite::Refused {
@@ -398,7 +404,7 @@ pub(super) fn replay_projection_in_txn(
     identities.dedup();
     enqueue_pending_wakes(conn, &identities)?;
     if applied {
-        db.on_row_written_in_txn(&materialized, stats_conversation.as_deref())?;
+        notify_row_written(db, &materialized, sequence_owner)?;
     }
     Ok(ReplayProjection::Projected {
         applied,
