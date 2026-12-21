@@ -14,7 +14,7 @@ struct Probe {
 }
 
 #[derive(Clone)]
-pub(super) enum Failure {
+pub enum Failure {
     Missing(String),
     Blocked(String),
 }
@@ -28,7 +28,7 @@ pub fn check_root(root: &Path, kind: &str) -> Result<(), String> {
     })
 }
 
-pub(super) fn inspect(root: &Path, kind: &str) -> Result<(), Failure> {
+pub fn inspect(root: &Path, kind: &str) -> Result<(), Failure> {
     if kind == "blank" {
         return Ok(());
     }
