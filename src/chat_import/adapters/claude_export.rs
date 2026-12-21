@@ -50,15 +50,17 @@ impl ChatImportAdapter for ClaudeExportAdapter {
             let Ok(bytes) = fs::read(path) else {
                 return 0;
             };
-            if let Ok(entries) = read_zip_entries(&bytes, is_conv_name) {
-                if entries.iter().any(|(_, p)| looks_like_claude_conversations(p)) {
-                    return 96;
-                }
+            if let Ok(entries) = read_zip_entries(&bytes, is_conv_name)
+                && entries
+                    .iter()
+                    .any(|(_, p)| looks_like_claude_conversations(p))
+            {
+                return 96;
             }
-            if let Ok(entries) = read_zip_entries(&bytes, is_projects_name) {
-                if entries.iter().any(|(_, p)| looks_like_claude_projects(p)) {
-                    return 94;
-                }
+            if let Ok(entries) = read_zip_entries(&bytes, is_projects_name)
+                && entries.iter().any(|(_, p)| looks_like_claude_projects(p))
+            {
+                return 94;
             }
             return 0;
         }
@@ -79,7 +81,8 @@ impl ChatImportAdapter for ClaudeExportAdapter {
             let mut out = Vec::new();
             let mut found_any = false;
             if conv.is_file() {
-                let raw = fs::read(&conv).map_err(|e| format!("reading {}: {e}", conv.display()))?;
+                let raw =
+                    fs::read(&conv).map_err(|e| format!("reading {}: {e}", conv.display()))?;
                 out.extend(parse_anthropic_json(&raw, fallback_ts)?);
                 found_any = true;
             }
@@ -308,10 +311,9 @@ fn parse_anthropic_projects_json(
                     Some(name) => format!("Project Document: {name}\n\n{doc_body}"),
                     None => doc_body.to_string(),
                 };
-                let doc_ts = parse_timestamp_secs(
-                    doc.get("updated_at").or_else(|| doc.get("created_at")),
-                )
-                .unwrap_or(updated_at);
+                let doc_ts =
+                    parse_timestamp_secs(doc.get("updated_at").or_else(|| doc.get("created_at")))
+                        .unwrap_or(updated_at);
                 turns.push(ImportedTurn {
                     role: "user".to_string(),
                     content,
