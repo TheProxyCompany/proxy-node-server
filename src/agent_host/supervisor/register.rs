@@ -318,13 +318,8 @@ impl AgentHost {
         if process.stop.is_some() {
             return Ok(());
         }
-        if let Some(finished) = process.finished.take() {
-            let _ = finished.await;
-            if agent.unreaped.lock().await.is_some() {
-                return Err(HostError::Busy);
-            }
-        }
-        if agent.pid.load(Ordering::SeqCst) != 0 {
+        process.wait_for_supervisor().await;
+        if agent.unreaped.lock().await.is_some() || agent.pid.load(Ordering::SeqCst) != 0 {
             return Err(HostError::Busy);
         }
         let spec = agent.spec.lock().unwrap().clone();

@@ -323,14 +323,9 @@ impl AgentHost {
         if let Some(stop) = process.stop.take() {
             let _ = stop.send(Some(mode));
         }
-        let waited_for_supervise = if let Some(finished) = process.finished.take() {
-            let _ = finished.await;
-            true
-        } else {
-            false
-        };
+        let waited_for_supervise = process.wait_for_supervisor().await;
         let mut unreaped = agent.unreaped.lock().await;
-        if let Some(mut child) = unreaped.take() {
+        if let Some(child) = unreaped.as_mut() {
             let reaped = if waited_for_supervise && !had_unreaped {
                 child.try_wait().and_then(|status| {
                     status.ok_or_else(|| {
@@ -341,11 +336,11 @@ impl AgentHost {
                     })
                 })
             } else {
-                super::supervise::reap_child_bounded(&mut child, Duration::from_secs(2)).await
+                super::supervise::reap_child_bounded(child, Duration::from_secs(2)).await
             };
             match reaped {
                 Ok(status) => {
-                    super::supervise::clear_stdin_bounded(agent).await;
+                    *unreaped = None;
                     agent.pid.store(0, Ordering::SeqCst);
                     let _ = publish(
                         agent,
@@ -353,7 +348,6 @@ impl AgentHost {
                     );
                 }
                 Err(_) => {
-                    *unreaped = Some(child);
                     return Err(HostError::Rejected(
                         "runtime child did not exit after kill; process remains fenced".into(),
                     ));
@@ -361,12 +355,11 @@ impl AgentHost {
             }
         }
         drop(unreaped);
-        if running && agent.pid.load(Ordering::SeqCst) != 0 {
+        if agent.pid.load(Ordering::SeqCst) != 0 {
             return Err(HostError::Rejected(
                 "runtime stopped without confirming process exit; process remains fenced".into(),
             ));
         }
-        agent.pid.store(0, Ordering::SeqCst);
         super::supervise::clear_stdin_bounded(agent).await;
         *agent.readiness.lock().unwrap() = None;
         let log_cleanup_confirmed = {
@@ -419,12 +412,17 @@ impl AgentHost {
             if let Some(stop) = process.stop.take() {
                 let _ = stop.send(Some(mode));
             }
-            if let Some(finished) = process.finished.take() {
-                let _ = finished.await;
-            }
-            if let Some(mut child) = agent.unreaped.lock().await.take() {
-                let _ =
-                    super::supervise::reap_child_bounded(&mut child, Duration::from_secs(2)).await;
+            process.wait_for_supervisor().await;
+            let mut unreaped = agent.unreaped.lock().await;
+            let Some(child) = unreaped.as_mut() else {
+                return;
+            };
+            if super::supervise::reap_child_bounded(child, Duration::from_secs(2))
+                .await
+                .is_ok()
+            {
+                *unreaped = None;
+                agent.pid.store(0, Ordering::SeqCst);
             }
         }))
         .await;

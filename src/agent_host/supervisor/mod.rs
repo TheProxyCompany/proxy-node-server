@@ -208,6 +208,18 @@ pub(super) struct ProcessState {
     pub(super) finished: Option<oneshot::Receiver<()>>,
 }
 
+impl ProcessState {
+    async fn wait_for_supervisor(&mut self) -> bool {
+        // Cancellation must leave the exit fence available to the next waiter.
+        let Some(finished) = self.finished.as_mut() else {
+            return false;
+        };
+        let _ = finished.await;
+        self.finished = None;
+        true
+    }
+}
+
 type Acknowledgements = HashMap<String, Vec<oneshot::Sender<Result<Value, String>>>>;
 
 pub use event_log::CleanupReceiptState;
