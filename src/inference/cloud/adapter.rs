@@ -300,8 +300,10 @@ pub fn adapt_provider_stream(
     let adapter_metadata = metadata.clone();
     let model = model.into();
     let relay = tokio::spawn(async move {
+        let relay_started_at = std::time::Instant::now();
         let mut adapter = ResponseEventAdapter::new(model, adapter_metadata);
         let mut started = false;
+        let mut chunks_seen: usize = 0;
 
         loop {
             let chunk_result = tokio::select! {
@@ -312,6 +314,7 @@ pub fn adapt_provider_stream(
                     None => break,
                 },
             };
+            chunks_seen += 1;
             match chunk_result {
                 Ok(ProviderChunk::Error {
                     error_type,
@@ -353,6 +356,13 @@ pub fn adapt_provider_stream(
         }
 
         if !started {
+            tracing::warn!(
+                model = %adapter.model,
+                started,
+                chunks = chunks_seen,
+                elapsed_ms = relay_started_at.elapsed().as_millis() as u64,
+                "synthesizing BackendUnavailable: upstream stream closed unexpectedly before first event"
+            );
             let _ = tx.send(Err(InferenceError::BackendUnavailable(
                 "Upstream stream closed unexpectedly".to_string(),
             )));
@@ -360,6 +370,13 @@ pub fn adapt_provider_stream(
         }
 
         if !adapter.is_terminal() {
+            tracing::warn!(
+                model = %adapter.model,
+                started,
+                chunks = chunks_seen,
+                elapsed_ms = relay_started_at.elapsed().as_millis() as u64,
+                "synthesizing upstream_unavailable: upstream stream closed unexpectedly before terminal event"
+            );
             for event in adapter.on_error_with_type(
                 "upstream_unavailable",
                 "Upstream stream closed unexpectedly".to_string(),
