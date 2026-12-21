@@ -187,7 +187,6 @@ pub(super) const REPLICATED_TABLES: &[(&str, &[&str])] = &[
     ("models", &["id"]),
     ("model_families", &["id"]),
     ("harnesses", &["id"]),
-    ("mcps", &["id"]),
     ("skillsets", &["id"]),
     // Config children
     ("format_roles", &["id"]),

@@ -291,6 +291,18 @@ fn write_conversation(
     if !crate::mesh_sync::conversation_image::project(conn, op, order_key)? {
         return Ok(RowWrite::Unchanged);
     }
+    let id = op.row_pk();
+    if let Mutation::Upsert { columns } = &mut op.mutation {
+        let local = conn
+            .query_row(
+                "SELECT metadata FROM conversations WHERE id = ?1",
+                [&id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map_err(|e| SqliteError::Other(format!("read local conversation metadata: {e}")))?;
+        crate::mesh_sync::conversation_image::local_bearer(columns, local.flatten().as_deref());
+    }
     let write =
         |row: &ProxyDbOp| crate::sqlite::rows::project_row(conn, row, remote_writable_tables());
     if (single_child(conn, &signed)? || single_child(conn, op)?)

@@ -179,24 +179,11 @@ pub(super) async fn resolve_participant_from_agent(
     }
 }
 
-pub(super) fn tool_caller(
-    address: Option<AddressCaller>,
-    grant: ToolGrant,
-    agent_id: Option<&str>,
-    participant_id: Option<&str>,
-    allows_unattributed_owner: bool,
-) -> ToolCaller {
+pub(super) fn tool_caller(address: Option<AddressCaller>) -> ToolCaller {
     match address {
         Some(address) => ToolCaller::Address {
             owner_proven: address.owner_proven,
         },
-        None if !allows_unattributed_owner
-            || grant != ToolGrant::Full
-            || agent_id.is_some()
-            || participant_id.is_some() =>
-        {
-            ToolCaller::Agent
-        }
-        None => ToolCaller::Owner,
+        None => ToolCaller::Agent,
     }
 }

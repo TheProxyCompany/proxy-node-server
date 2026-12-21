@@ -36,6 +36,9 @@ pub fn device_local_columns(table: &str) -> &'static [&'static str] {
 }
 
 pub fn strip_device_local_columns(table: &str, columns: &mut Vec<Column>) {
+    if table == "conversations" {
+        super::conversation_image::local_bearer(columns, None);
+    }
     let local = device_local_columns(table);
     if !local.is_empty() {
         columns.retain(|col| !local.contains(&col.name.as_str()));
@@ -125,6 +128,16 @@ pub fn emit(
         ) {
             continue;
         }
+        let mut sanitized;
+        let record = if record.table == "conversations" {
+            sanitized = record.clone();
+            if let Mutation::Upsert { columns } = &mut sanitized.mutation {
+                strip_device_local_columns(&record.table, columns);
+            }
+            &sanitized
+        } else {
+            record
+        };
         let payload = record
             .encode_bytes()
             .map_err(|e| SqliteError::Other(format!("encode proxydb op: {e}")))?;

@@ -47,6 +47,23 @@ fn metadata(columns: &[Column]) -> Map<String, Value> {
         .unwrap_or_default()
 }
 
+pub(super) fn local_bearer(columns: &mut [Column], local: Option<&str>) {
+    let Some(column) = columns.iter_mut().find(|c| c.name == "metadata") else {
+        return;
+    };
+    let mut fields = metadata(std::slice::from_ref(column));
+    let key = "party_bearer";
+    let bearer = local
+        .and_then(|json| serde_json::from_str::<Map<String, Value>>(json).ok())
+        .and_then(|mut object| object.remove(key));
+    if let Some(value) = bearer {
+        fields.insert(key.to_owned(), value);
+    } else if fields.remove(key).is_none() {
+        return;
+    }
+    column.value = Scalar::Text(Value::Object(fields).to_string());
+}
+
 impl Images {
     fn include(&mut self, order: OrderKey, mutation: &Mutation) {
         let stamp = (
