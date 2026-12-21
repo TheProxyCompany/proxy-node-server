@@ -215,10 +215,12 @@ fn holds_files(path: &Path) -> bool {
 /// Tear a failed or retired git site off disk: worktree removal plus the
 /// parent `<root>/<ws_id>/` directory. Safe on partial trees.
 pub fn demolish(project_root: &Path, path: &Path) {
-    if super::access::check_root(project_root, "git").is_err() {
-        return;
-    }
-    if let Err(error) = git::remove_worktree(project_root, path) {
+    let removed = match super::access::check_root(project_root, "git") {
+        Ok(()) => git::remove_worktree(project_root, path),
+        Err(error) if matches!(project_root.try_exists(), Ok(false)) => Err(error),
+        Err(_) => return,
+    };
+    if let Err(error) = removed {
         tracing::warn!(path = %path.display(), %error, "worktree removal failed; deleting path directly");
         if let Some(parent) = path.parent()
             && parent != project_root
