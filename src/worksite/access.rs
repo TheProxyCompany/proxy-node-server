@@ -9,19 +9,31 @@ use super::git;
 
 #[derive(Default)]
 struct Probe {
-    cached: Option<(Instant, Result<(), String>)>,
+    cached: Option<(Instant, Result<(), Failure>)>,
     failures: u32,
+}
+
+#[derive(Clone)]
+pub(super) enum Failure {
+    Missing(String),
+    Blocked(String),
 }
 
 type Roots = HashMap<(PathBuf, bool), Arc<Mutex<Probe>>>;
 static ROOTS: LazyLock<Mutex<Roots>> = LazyLock::new(Default::default);
 
 pub fn check_root(root: &Path, kind: &str) -> Result<(), String> {
+    inspect(root, kind).map_err(|error| match error {
+        Failure::Missing(reason) | Failure::Blocked(reason) => reason,
+    })
+}
+
+pub(super) fn inspect(root: &Path, kind: &str) -> Result<(), Failure> {
     if kind == "blank" {
         return Ok(());
     }
     if root.as_os_str().is_empty() {
-        return Err("Missing workspace root".to_string());
+        return Err(Failure::Blocked("Missing workspace root".to_string()));
     }
     let repository = kind == "git";
     let mut roots = ROOTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -42,19 +54,27 @@ pub fn check_root(root: &Path, kind: &str) -> Result<(), String> {
         .clone();
     drop(roots);
     // Serialize only probes for this root, never hold the registry across I/O.
-    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+    const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+    let budget_error = || {
+        Failure::Blocked(format!(
+            "Cannot inspect {}: time budget exhausted",
+            root.display()
+        ))
+    };
+    let end = Instant::now() + PROBE_TIMEOUT;
+    let mut state = if git::deadline(end) < end {
+        state.try_lock().map_err(|_| budget_error())?
+    } else {
+        state.lock().unwrap_or_else(|e| e.into_inner())
+    };
     if let Some((until, result)) = &state.cached
         && Instant::now() < *until
     {
         return result.clone();
     }
-    const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
     let deadline = Instant::now() + PROBE_TIMEOUT;
     if git::deadline(deadline) < deadline {
-        return Err(format!(
-            "Cannot inspect {}: time budget exhausted",
-            root.display()
-        ));
+        return Err(budget_error());
     }
     let result = probe(root, repository, deadline);
     let seconds = if result.is_ok() {
@@ -72,14 +92,17 @@ pub fn check_root(root: &Path, kind: &str) -> Result<(), String> {
     result
 }
 
-fn probe(root: &Path, repository: bool, deadline: Instant) -> Result<(), String> {
+fn probe(root: &Path, repository: bool, deadline: Instant) -> Result<(), Failure> {
     // A linked worktree has a gitfile, not a directory. Resolve its stores in
     // the same bounded child, before opening either store in this process.
     let mut command = Command::new("/bin/sh");
     command.env("LC_ALL", "C").args(["-ec", r#"
         readable() { /usr/bin/find "$1/" -mindepth 1 -maxdepth 1 -quit; }
         case "$1" in /*) ;; *) set -- "./$1" "$2" ;; esac
-        readable "$1"
+        if ! reason=$(readable "$1" 2>&1); then
+            printf '%s\n' "$reason" >&2
+            case "$reason" in *": No such file or directory") exit 44 ;; *) exit 1 ;; esac
+        fi
         if [ "$2" = git ]; then
             target=$(cd -- "$1" && pwd -P)
             parent=$(dirname -- "$target")
@@ -92,14 +115,20 @@ fn probe(root: &Path, repository: bool, deadline: Instant) -> Result<(), String>
     "#, "worksite"]).arg(root).arg(if repository { "git" } else { "folder" });
     let detail = match git::capture_until(&mut command, deadline) {
         Ok(out) if out.status.success() => return Ok(()),
+        Ok(out) if out.status.code() == Some(44) => {
+            return Err(Failure::Missing(format!(
+                "Cannot read {}: No such file or directory",
+                root.display()
+            )));
+        }
         Ok(out) => String::from_utf8_lossy(&out.stderr).trim().to_string(),
         Err(error) => error.to_string(),
     };
     let reason = format!("Cannot read {}: {detail}", root.display());
     if cfg!(target_os = "macos") && !detail.contains("No such file or directory") {
-        return Err(format!(
+        return Err(Failure::Blocked(format!(
             "{reason}. Check Proxy.app in System Settings > Privacy & Security > Files & Folders > Documents or Full Disk Access. Answer any pending prompt. Proxy retries automatically."
-        ));
+        )));
     }
-    Err(reason)
+    Err(Failure::Blocked(reason))
 }

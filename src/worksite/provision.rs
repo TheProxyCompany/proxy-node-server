@@ -156,20 +156,21 @@ pub fn demolish_kind(root_kind: &str, project_root: &Path, path: &Path) {
 /// without checking for unsaved work. Used only after an explicit force/discard.
 pub fn demolish_force(root_kind: &str, project_root: &Path, path: &Path) -> Result<(), String> {
     if root_kind == "git" {
+        super::access::check_root(project_root, "git")?;
         demolish(project_root, path);
         git::git_quiet(project_root, &["worktree", "prune", "--expire", "now"]);
     } else if let Some(parent) = path.parent()
         && parent != project_root
-        && parent.exists()
+        && parent.try_exists().map_err(|e| e.to_string())?
     {
         std::fs::remove_dir_all(parent).map_err(|e| format!("remove {}: {e}", parent.display()))?;
     }
-    if path.exists() {
+    if path.try_exists().map_err(|e| e.to_string())? {
         std::fs::remove_dir_all(path).map_err(|e| format!("remove {}: {e}", path.display()))?;
     }
     if let Some(parent) = path.parent()
         && parent != project_root
-        && parent.exists()
+        && parent.try_exists().map_err(|e| e.to_string())?
     {
         let _ = std::fs::remove_dir_all(parent);
     }
@@ -215,10 +216,10 @@ fn holds_files(path: &Path) -> bool {
 /// Tear a failed or retired git site off disk: worktree removal plus the
 /// parent `<root>/<ws_id>/` directory. Safe on partial trees.
 pub fn demolish(project_root: &Path, path: &Path) {
-    let removed = match super::access::check_root(project_root, "git") {
+    let removed = match super::access::inspect(project_root, "git") {
         Ok(()) => git::remove_worktree(project_root, path),
-        Err(error) if matches!(project_root.try_exists(), Ok(false)) => Err(error),
-        Err(_) => return,
+        Err(super::access::Failure::Missing(error)) => Err(error),
+        Err(super::access::Failure::Blocked(_)) => return,
     };
     if let Err(error) = removed {
         tracing::warn!(path = %path.display(), %error, "worktree removal failed; deleting path directly");

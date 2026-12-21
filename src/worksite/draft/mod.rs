@@ -304,6 +304,9 @@ pub(super) fn collect_changes(
         let kind = if try_present(&captured)? {
             match compare(&captured, &proposed) {
                 Same::Yes => continue,
+                Same::Unknown if walk_for == Walk::Inspect => {
+                    return Err(format!("cannot compare {path}"));
+                }
                 _ => CHANGED,
             }
         } else if let Some(root) = source {
@@ -315,7 +318,11 @@ pub(super) fn collect_changes(
             CREATED
         };
         let (additions, deletions) = match (walk_for, kind) {
-            (Walk::Inspect, _) => (0, 0),
+            (Walk::Inspect, _) => {
+                inspect_file(&proposed)?;
+                inspect_file(&captured)?;
+                (0, 0)
+            }
             (_, CREATED) => (line_count(&proposed), 0),
             _ => match (read_lines(&captured), read_lines(&proposed)) {
                 (Some(before), Some(after)) => counts(&before, &after),
@@ -347,7 +354,10 @@ pub(super) fn collect_changes(
                 capture_base(site, source, &path);
                 line_count(&original)
             }
-            Walk::Inspect => 0,
+            Walk::Inspect => {
+                inspect_file(&original)?;
+                0
+            }
         };
         changes.push(DraftChange {
             path,

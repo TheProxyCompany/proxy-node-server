@@ -9,6 +9,16 @@ pub(super) fn try_present(path: &Path) -> Result<bool, String> {
     }
 }
 
+pub(super) fn inspect_file(path: &Path) -> Result<(), String> {
+    match entry(path) {
+        Entry::File(_) => std::fs::File::open(path)
+            .map(drop)
+            .map_err(|e| format!("read {}: {e}", path.display())),
+        Entry::Opaque => Err(format!("cannot inspect {}", path.display())),
+        _ => Ok(()),
+    }
+}
+
 pub(crate) enum Entry {
     Absent,
     File(u64),
