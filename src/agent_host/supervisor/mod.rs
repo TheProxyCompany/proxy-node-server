@@ -227,6 +227,7 @@ pub(super) struct Agent {
     creator: Option<String>,
     pub(super) spec: Mutex<AgentSpec>,
     pub(super) process: AsyncMutex<ProcessState>,
+    pub(super) unreaped: AsyncMutex<Option<Child>>,
     pub(super) generation: AtomicU64,
     pub(super) retired: AtomicBool,
     pub(super) shutdown_confirmed: AtomicU8,

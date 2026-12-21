@@ -180,6 +180,7 @@ impl AgentHost {
                 stop: None,
                 finished: None,
             }),
+            unreaped: AsyncMutex::new(None),
             generation: AtomicU64::new(0),
             retired: AtomicBool::new(false),
             shutdown_confirmed: AtomicU8::new(shutdown_confirmed),
@@ -290,6 +291,9 @@ impl AgentHost {
         if agent.log.lock().unwrap().stop_reason.as_deref() == Some("completed") {
             return Err(HostError::Stopped);
         }
+        if agent.unreaped.lock().await.is_some() {
+            return Err(HostError::Busy);
+        }
         if agent.process.lock().await.stop.is_some() {
             return Ok(());
         }
@@ -308,8 +312,20 @@ impl AgentHost {
         if agent.log.lock().unwrap().stop_reason.as_deref() == Some("completed") {
             return Err(HostError::Stopped);
         }
+        if agent.unreaped.lock().await.is_some() {
+            return Err(HostError::Busy);
+        }
         if process.stop.is_some() {
             return Ok(());
+        }
+        if let Some(finished) = process.finished.take() {
+            let _ = finished.await;
+            if agent.unreaped.lock().await.is_some() {
+                return Err(HostError::Busy);
+            }
+        }
+        if agent.pid.load(Ordering::SeqCst) != 0 {
+            return Err(HostError::Busy);
         }
         let spec = agent.spec.lock().unwrap().clone();
         if agent.log.lock().unwrap().stop_reason.is_some() {
@@ -339,12 +355,12 @@ impl AgentHost {
     ) {
         let generation = agent.generation.fetch_add(1, Ordering::SeqCst) + 1;
         agent.mark_starting(child.id().unwrap_or(0));
-        let (stop, stopped) = watch::channel(None);
+        let (stop_tx, stopped) = watch::channel(None);
         if shutdown.is_some() {
-            let _ = stop.send(shutdown);
+            let _ = stop_tx.send(shutdown);
         }
         let (finished, completion) = oneshot::channel();
-        process.stop = Some(stop);
+        process.stop = Some(stop_tx);
         process.finished = Some(completion);
         tokio::spawn(supervise(
             Arc::clone(agent),
