@@ -81,15 +81,13 @@ fn probe(root: &Path, repository: bool, deadline: Instant) -> Result<(), String>
         case "$1" in /*) ;; *) set -- "./$1" "$2" ;; esac
         readable "$1"
         if [ "$2" = git ]; then
-            if [ -f "$1/.git" ]; then
-                store() { git -c core.fsmonitor=false -C "$1" rev-parse --path-format=absolute "$2"; }
-                local_dir=$(store "$1" --absolute-git-dir)
-                common=$(store "$1" --git-common-dir)
-                readable "$common"
-                readable "$local_dir"
-            else
-                readable "$1/.git"
-            fi
+            target=$(cd -- "$1" && pwd -P)
+            parent=$(dirname -- "$target")
+            store() { GIT_CEILING_DIRECTORIES="$parent" git -c core.fsmonitor=false -C "$target" rev-parse --path-format=absolute "$1"; }
+            local_dir=$(store --absolute-git-dir)
+            common=$(store --git-common-dir)
+            readable "$common"
+            readable "$local_dir"
         fi
     "#, "worksite"]).arg(root).arg(if repository { "git" } else { "folder" });
     let detail = match git::capture_until(&mut command, deadline) {
