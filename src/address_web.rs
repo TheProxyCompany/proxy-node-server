@@ -12,6 +12,7 @@ use serde_json::json;
 
 const STYLE: &str = include_str!("address_web/page.css");
 const AGENT_PAGE: &str = include_str!("address_web/agent.html");
+const BOARD_PAGE: &str = include_str!("address_web/board.html");
 const NOT_FOUND_PAGE: &str = include_str!("address_web/not_found.html");
 
 pub const CONTACT_KINDS: &[&str] = &["seat", "web"];
@@ -119,6 +120,50 @@ pub fn agent_page_response(address: &str, id: &str, name: &str) -> Response {
     let rendered = fill(AGENT_PAGE, address)
         .replace("{{agent_id}}", &escape_html(id))
         .replace("{{agent_name}}", &escape_html(name));
+    html_response(StatusCode::OK, rendered)
+}
+
+/// Canonical deep link used by browser handoff pages and JSON discovery cards
+/// for `/boards/{board_id}`.
+pub fn board_deep_link(address: &str, board_id: &str) -> String {
+    let host = address
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/');
+    format!("another://board/{board_id}?host={host}")
+}
+
+/// JSON discovery card for `GET /boards/{board_id}` when `Accept: application/json`.
+pub fn board_card_response(address: &str, board_id: &str, namespace: &str) -> Response {
+    let host = address
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/');
+    let body = json!({
+        "kind": "board",
+        "address": host,
+        "board_id": board_id,
+        "namespace": namespace,
+        "sync_url": format!("https://{host}/sync/v1/docs/{namespace}/{board_id}"),
+        "content_url": format!("https://{host}/sync/v1/content"),
+        "deep_link": board_deep_link(host, board_id),
+    });
+    with_headers(StatusCode::OK, Json(body))
+}
+
+/// HTML "Open in Another" handoff page for `GET /boards/{board_id}` in browsers.
+pub fn board_page_response(address: &str, board_id: &str) -> Response {
+    let host = address
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/');
+    let deep_link = board_deep_link(host, board_id);
+    let rendered = fill(BOARD_PAGE, host)
+        .replace("{{board_id}}", &escape_html(board_id))
+        .replace("{{deep_link}}", &escape_html(&deep_link));
     html_response(StatusCode::OK, rendered)
 }
 

@@ -110,9 +110,35 @@ pub fn is_public_pages_request(method: &Method, path: &str) -> bool {
     (method == Method::GET || method == Method::HEAD)
         && (path == "/v1/public-profile"
             || path == "/client/v1/public-profile"
-            || ["/client/p", "/p", "/inbox", "/client/inbox"]
-                .iter()
-                .any(|prefix| path == *prefix || path.starts_with(&format!("{prefix}/"))))
+            || [
+                "/client/p",
+                "/p",
+                "/inbox",
+                "/client/inbox",
+                "/boards",
+                "/client/boards",
+            ]
+            .iter()
+            .any(|prefix| path == *prefix || path.starts_with(&format!("{prefix}/"))))
+}
+
+/// Parse `/sync/v1/docs/{namespace}/{doc_id}[/...]` (or `/client/sync/v1/docs/...`).
+pub fn sync_doc_route(path: &str) -> Option<(&str, &str)> {
+    let rest = path
+        .strip_prefix("/sync/v1/docs/")
+        .or_else(|| path.strip_prefix("/client/sync/v1/docs/"))?;
+    let mut parts = rest.split('/');
+    let namespace = parts.next()?;
+    let doc_id = parts.next()?;
+    (!namespace.is_empty() && !doc_id.is_empty()).then_some((namespace, doc_id))
+}
+
+/// Whether `path` targets the binary CAS content API (`/sync/v1/content/...`).
+pub fn is_sync_content_route(path: &str) -> bool {
+    path == "/sync/v1/content"
+        || path.starts_with("/sync/v1/content/")
+        || path == "/client/sync/v1/content"
+        || path.starts_with("/client/sync/v1/content/")
 }
 
 pub fn is_edge_mail_inbound_request(method: &Method, path: &str, headers: &HeaderMap) -> bool {
@@ -174,6 +200,20 @@ pub fn family_of(method: &Method, path: &str) -> Option<&'static str> {
     }
     if under("/mcp/messages") {
         return Some("messages");
+    }
+    if sync_doc_route(path).is_some() {
+        return match *method {
+            Method::GET | Method::HEAD => Some("sync:read"),
+            Method::POST | Method::PUT | Method::PATCH | Method::DELETE => Some("sync:write"),
+            _ => None,
+        };
+    }
+    if is_sync_content_route(path) {
+        return match *method {
+            Method::GET | Method::HEAD => Some("content:read"),
+            Method::PUT | Method::POST | Method::DELETE => Some("content:write"),
+            _ => None,
+        };
     }
     if is_inference_path(path) {
         return Some("inference");

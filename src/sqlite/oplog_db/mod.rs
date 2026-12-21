@@ -319,6 +319,22 @@ pub fn ensure_oplog_db_schema(conn: &Connection) -> Result<(), SqliteError> {
             drained_at     TEXT NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS {s}.app_oplog_checkpoints (
+            store_id   TEXT NOT NULL,
+            doc_id     TEXT NOT NULL,
+            op_id      BLOB NOT NULL,
+            hlc        INTEGER NOT NULL,
+            device_id  BLOB NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (store_id, doc_id)
+        );
+        CREATE INDEX IF NOT EXISTS {s}.idx_app_oplog_checkpoints_op
+            ON app_oplog_checkpoints(op_id);
+
+        CREATE INDEX IF NOT EXISTS {s}.idx_oplog_app_doc
+            ON oplog(store_id, table_name, hlc, device_id, op_id)
+            WHERE store_id >= 'app.' AND store_id < 'app/';
+
         INSERT OR IGNORE INTO {s}.mesh_relay_state (
             singleton, stream_epoch, compacted_through_seq
         ) VALUES (1, randomblob(32), 0);

@@ -18,6 +18,7 @@ pub(crate) struct PinTables {
     pub external_row_replay_queue: bool,
     pub mesh_verified_ops: bool,
     pub mesh_unverified_ops: bool,
+    pub app_oplog_checkpoints: bool,
     pub idx_oplog_store: bool,
     pub idx_oplog_order: bool,
     pub idx_oplog_lww: bool,
@@ -38,6 +39,7 @@ impl PinTables {
             external_row_replay_queue: main_table_exists(conn, "external_row_replay_queue")?,
             mesh_verified_ops: oplog_table_exists(conn, "mesh_verified_ops")?,
             mesh_unverified_ops: oplog_table_exists(conn, "mesh_unverified_ops")?,
+            app_oplog_checkpoints: oplog_table_exists(conn, "app_oplog_checkpoints")?,
             idx_oplog_store: oplog_index_exists(conn, "idx_oplog_store")?,
             idx_oplog_order: oplog_index_exists(conn, "idx_oplog_order")?,
             idx_oplog_lww: oplog_index_exists(conn, "idx_oplog_lww")?,
@@ -289,6 +291,16 @@ pub(crate) fn is_candidate_pinned(
     {
         return Ok(true);
     }
+    if tables.app_oplog_checkpoints
+        && conn
+            .prepare_cached(
+                "SELECT 1 FROM oplog_db.app_oplog_checkpoints WHERE op_id = ?1 LIMIT 1",
+            )
+            .and_then(|mut s| s.exists(params![op_id]))
+            .map_err(|e| GCError::Other(format!("compaction app checkpoint probe: {e}")))?
+    {
+        return Ok(true);
+    }
     Ok(false)
 }
 
@@ -332,6 +344,11 @@ pub(crate) fn chunk_pin_clauses(tables: &PinTables, alias: &str, on_oplog: bool)
     if tables.external_row_replay_queue {
         clauses.push(format!(
             "NOT EXISTS (SELECT 1 FROM external_row_replay_queue AS rq WHERE rq.op_id = {alias}.op_id AND rq.state != 'failed')"
+        ));
+    }
+    if tables.app_oplog_checkpoints {
+        clauses.push(format!(
+            "NOT EXISTS (SELECT 1 FROM oplog_db.app_oplog_checkpoints AS ac WHERE ac.op_id = {alias}.op_id)"
         ));
     }
     if tables.trellis_projection_failures {

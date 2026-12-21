@@ -9,6 +9,37 @@ use crate::row_op::{ProxyDbOp, STORE_ID as PROXYDB_STORE_ID, is_valid_ident};
 
 pub const SCOPE_FULL: &str = "full";
 pub const TRELLIS_STORE_ID: &str = "trellis";
+pub const APP_STORE_PREFIX: &str = "app.";
+pub const MAX_APP_NAMESPACE_LEN: usize = 48;
+
+/// Validate an app sync namespace (`[a-z0-9][a-z0-9_-]{0,47}`).
+pub fn is_valid_app_namespace(namespace: &str) -> bool {
+    let bytes = namespace.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_APP_NAMESPACE_LEN {
+        return false;
+    }
+    if !matches!(bytes[0], b'a'..=b'z' | b'0'..=b'9') {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'))
+}
+
+/// Whether `store` is a valid app sync store (`app.<namespace>`).
+pub fn is_app_store(store: &str) -> bool {
+    store
+        .strip_prefix(APP_STORE_PREFIX)
+        .is_some_and(is_valid_app_namespace)
+}
+
+/// Format an app namespace into its canonical oplog store id (`app.<namespace>`).
+pub fn app_store_id(namespace: &str) -> Result<String, String> {
+    if !is_valid_app_namespace(namespace) {
+        return Err(format!("invalid app namespace '{namespace}'"));
+    }
+    Ok(format!("{APP_STORE_PREFIX}{namespace}"))
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum MeshScope {
@@ -37,7 +68,7 @@ impl MeshScope {
             return Err("mesh scope: stores must be non-empty".to_string());
         }
         for store in &shape.stores {
-            if store != PROXYDB_STORE_ID && store != TRELLIS_STORE_ID {
+            if store != PROXYDB_STORE_ID && store != TRELLIS_STORE_ID && !is_app_store(store) {
                 return Err(format!("mesh scope: unknown store '{store}'"));
             }
         }

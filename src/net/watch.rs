@@ -51,6 +51,22 @@ impl HeadWatch {
         Self { rx: None }
     }
 
+    /// Mark the current watch value as seen before polling storage.
+    pub fn mark_seen(&mut self) {
+        if let Some(rx) = self.rx.as_mut() {
+            rx.borrow_and_update();
+        }
+    }
+
+    /// Wait for the next advisory head publication tick. Returns `false` if the
+    /// publisher has been dropped. An inert watch pends indefinitely.
+    pub async fn wait_tick(&mut self) -> bool {
+        match self.rx.as_mut() {
+            Some(rx) => rx.changed().await.is_ok(),
+            None => std::future::pending().await,
+        }
+    }
+
     /// Block until `log.head() > known` or `wait` elapses, then return the head
     /// to report.
     pub async fn until_head_changes<L: LogSource>(

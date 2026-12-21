@@ -485,13 +485,29 @@ fn address_of(issuer: &str) -> String {
 
 /// Human-readable description of what `scope` opens.
 pub fn scope_words(scope: Option<&str>) -> String {
-    let words: Vec<&str> = scope_families(scope)
+    let mut words: Vec<String> = scope_families(scope)
         .into_iter()
-        .map(family_words)
+        .map(|family| family_words(family).to_string())
         .collect();
+    for app in super::app_scopes_of(scope) {
+        let mode = if app.access.can_write() {
+            "read and write"
+        } else {
+            "read"
+        };
+        words.push(format!("{mode} data for the {} app", app.namespace));
+    }
+    for doc in super::doc_scopes_of(scope) {
+        words.push(format!(
+            "access {}/{} as {}",
+            doc.namespace,
+            doc.doc_id,
+            doc.role.as_str()
+        ));
+    }
     match words.as_slice() {
         [] => "nothing at your address itself".to_string(),
-        [one] => (*one).to_string(),
+        [one] => one.clone(),
         [first @ .., last] => format!("{}, and {last}", first.join(", ")),
     }
 }

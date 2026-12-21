@@ -138,6 +138,8 @@ pub mod usage;
 
 #[cfg(feature = "pull-http")]
 pub mod address_web;
+#[cfg(all(feature = "pull-http", feature = "sqlite"))]
+pub mod app_sync;
 #[cfg(feature = "pull-http")]
 pub mod mail;
 #[cfg(feature = "daemon")]
