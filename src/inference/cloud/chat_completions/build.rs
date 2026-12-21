@@ -99,27 +99,19 @@ pub fn merged_request_body_with_reasoning(
 
 /// Proxy-internal `model_catalog.request_config` keys that must never be overlaid onto
 /// upstream provider HTTP JSON request bodies.
-pub fn is_catalog_metadata_key(key: &str) -> bool {
-    matches!(
-        key,
-        "rollover_policy"
-            | "pricing_tiers"
-            | "pricing_per_image"
-            | "price_per_image_usd"
-            | "pricing_per_second"
-            | "pricing_per_minute"
-            | "price_per_minute_usd"
-            | "pricing_per_1m_characters"
-            | "pricing_per_million_characters"
-            | "pricing_per_1k_characters"
-            | "pricing_per_1k_chars"
-            | "price_per_1k_chars"
-            | "pricing_per_character"
-            | "audio_pricing_input"
-            | "audio_pricing_output"
-            | "image_video_pricing_input"
-            | "vertex_location"
-    )
+fn is_catalog_metadata_key(key: &str) -> bool {
+    key.starts_with("pricing_per_")
+        || key.starts_with("audio_pricing_")
+        || matches!(
+            key,
+            "rollover_policy"
+                | "pricing_tiers"
+                | "price_per_image_usd"
+                | "price_per_minute_usd"
+                | "price_per_1k_chars"
+                | "image_video_pricing_input"
+                | "vertex_location"
+        )
 }
 
 /// Whether a `request_config` `thinking` extra asks for reasoning to be on.
