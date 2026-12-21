@@ -18,7 +18,9 @@ use crate::mesh_sync::store::NodeRowStore;
 use crate::scope::MeshScope;
 use crate::sqlite::SqliteError;
 
-use super::{Admission, admit_completed_relayed_ops, admit_relayed_ops};
+use super::{
+    Admission, admit_completed_relayed_ops, admit_relayed_ops, admit_relayed_ops_with_seqs,
+};
 
 /// Admit a large transport page in fair writer quanta. Novel operations use
 /// [`admit_relayed_ops`] under the shared writer permit; a completed duplicate
@@ -206,7 +208,7 @@ pub async fn apply_relay_page<
         admitted,
         error: admit_error,
         ..
-    } = admit_relayed_ops(
+    } = admit_relayed_ops_with_seqs(
         pool,
         graph,
         mesh,
@@ -214,6 +216,7 @@ pub async fn apply_relay_page<
         scope,
         peer,
         &ops,
+        Some(&seqs),
         skip_unattested,
         required_vouch,
         None,

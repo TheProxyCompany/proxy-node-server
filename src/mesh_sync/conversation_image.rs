@@ -208,7 +208,9 @@ fn initial_images(
             &resolved.as_ref().unwrap_or(&decoded).mutation,
         );
     }
-    if let Some((stamp, payload)) = head {
+    if let Some((stamp, payload)) = head
+        && !payload.is_empty()
+    {
         state.include(stamp, &ProxyDbOp::decode(&payload)?.mutation);
     }
     Ok(state)
@@ -217,12 +219,18 @@ fn initial_images(
 pub(crate) fn seed(conn: &Connection, id: &str) -> Result<(), SqliteError> {
     let old = conn
         .prepare_cached(
-            "SELECT hlc,device_id,op_id,payload FROM oplog_db.oplog_heads
-         WHERE store_id='proxydb' AND table_name='conversations' AND row_pk=?1
-           AND NOT EXISTS(SELECT 1 FROM oplog_db.conversation_images WHERE row_id=?1)",
+            "SELECT h.hlc, h.device_id, h.op_id, h.payload,
+                    CASE WHEN length(h.payload) = 0 THEN o.envelope END
+             FROM oplog_db.oplog_heads AS h
+             LEFT JOIN oplog_db.oplog AS o ON o.op_id = h.op_id
+             WHERE h.store_id='proxydb' AND h.table_name='conversations' AND h.row_pk=?1
+               AND NOT EXISTS(SELECT 1 FROM oplog_db.conversation_images WHERE row_id=?1)",
         )?
         .query_row([id], |row| {
-            Ok((oplog::order_key_from_row(row)?, row.get(3)?))
+            let envelope: Option<Vec<u8>> = row.get(4)?;
+            let payload =
+                crate::sqlite::oplog_heads::resolve_payload(row.get(3)?, envelope.as_deref());
+            Ok((oplog::order_key_from_row(row)?, payload))
         })
         .optional()?;
     if old.is_some() {
@@ -410,6 +418,9 @@ pub(super) fn projected_head(
     id: &str,
     raw: &[u8],
 ) -> Result<Option<Vec<u8>>, SqliteError> {
+    if raw.is_empty() {
+        return Ok(None);
+    }
     let Some(image) = projected_mutation(conn, id)? else {
         return Ok(None);
     };

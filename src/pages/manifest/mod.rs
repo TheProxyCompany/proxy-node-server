@@ -145,11 +145,14 @@ pub fn newest_head(db: &impl MeshDbHost, slug: &str) -> Result<Option<NewestHead
             None if local.as_deref() == Some(author.as_str()) => op::ORIGIN_LOCAL,
             None => op::ORIGIN_REMOTE,
         };
-        Ok((author, origin, row.get::<_, Vec<u8>>(2)?))
+        let envelope: Option<Vec<u8>> = row.get(3)?;
+        let payload = crate::sqlite::oplog_heads::resolve_payload(row.get(2)?, envelope.as_deref());
+        Ok((author, origin, payload))
     };
     let head = conn
         .query_row(
-            "SELECT heads.device_id, history.origin, heads.payload
+            "SELECT heads.device_id, history.origin, heads.payload,
+                    CASE WHEN length(heads.payload) = 0 THEN history.envelope END
              FROM oplog_db.oplog_heads AS heads
              LEFT JOIN oplog_db.oplog AS history ON history.op_id = heads.op_id
              WHERE heads.store_id = ?1 AND heads.table_name = ?2 AND heads.row_pk = ?3",
@@ -185,14 +188,15 @@ pub fn newest_head(db: &impl MeshDbHost, slug: &str) -> Result<Option<NewestHead
             .optional()
             .map_err(|error| SqliteError::Other(format!("{TABLE} op lookup: {error}")))?,
     };
-    head.map(|(device_hex, origin, payload)| {
-        Ok(NewestHead {
-            device_hex,
-            origin,
-            mutation: ProxyDbOp::decode(&payload)?.mutation,
+    head.filter(|(_, _, payload)| !payload.is_empty())
+        .map(|(device_hex, origin, payload)| {
+            Ok(NewestHead {
+                device_hex,
+                origin,
+                mutation: ProxyDbOp::decode(&payload)?.mutation,
+            })
         })
-    })
-    .transpose()
+        .transpose()
 }
 
 /// Whether the newest op ever seen for `slug` is a Delete: positive
