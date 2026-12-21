@@ -133,6 +133,9 @@ pub fn change_count(site: &Path, source: Option<&Path>) -> Option<i64> {
 }
 
 pub fn capture_base(site: &Path, source: &Path, rel: &str) {
+    if super::access::check_root(source, "folder").is_err() {
+        return;
+    }
     let Ok(slot) = descend(&base_dir(site), rel) else {
         return;
     };
@@ -154,7 +157,10 @@ pub fn capture_base(site: &Path, source: &Path, rel: &str) {
 }
 
 pub fn capture_deletions(site: &Path, source: &Path) {
-    for path in deleted_paths(site) {
+    let Ok(paths) = deleted_paths(site) else {
+        return;
+    };
+    for path in paths {
         capture_base(site, source, &path);
     }
 }
@@ -213,17 +219,13 @@ fn clone_or_copy(from: &Path, to: &Path) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-fn walk(draft: &Path) -> Vec<String> {
+fn walk(draft: &Path) -> std::io::Result<Vec<String>> {
     let mut found = Vec::new();
     let mut queue = vec![PathBuf::new()];
     while let Some(relative) = queue.pop() {
-        let Ok(entries) = std::fs::read_dir(draft.join(&relative)) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
+        for entry in std::fs::read_dir(draft.join(&relative))? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
             let name = entry.file_name();
             if name == ".git" {
                 continue;
@@ -240,7 +242,7 @@ fn walk(draft: &Path) -> Vec<String> {
         }
     }
     found.sort();
-    found
+    Ok(found)
 }
 
 pub(super) fn is_normal_relative_path(path: &str) -> bool {
@@ -251,9 +253,11 @@ pub(super) fn is_normal_relative_path(path: &str) -> bool {
             .all(|component| matches!(component, Component::Normal(_)))
 }
 
-pub(super) fn deleted_paths(site: &Path) -> Vec<String> {
-    let Ok(raw) = std::fs::read_to_string(deleted_list(site)) else {
-        return Vec::new();
+pub(super) fn deleted_paths(site: &Path) -> Result<Vec<String>, String> {
+    let raw = match std::fs::read_to_string(deleted_list(site)) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.to_string()),
     };
     let mut paths = Vec::new();
     for line in raw.lines() {
@@ -265,7 +269,7 @@ pub(super) fn deleted_paths(site: &Path) -> Vec<String> {
             paths.push(path.to_string());
         }
     }
-    paths
+    Ok(paths)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -279,6 +283,9 @@ pub(super) fn collect_changes(
     source: Option<&Path>,
     walk_for: Walk,
 ) -> Result<Vec<DraftChange>, String> {
+    if let Some(root) = source {
+        super::access::check_root(root, "folder")?;
+    }
     let draft = draft_dir(site);
     if !draft.is_dir() {
         return Err(format!(
@@ -288,19 +295,22 @@ pub(super) fn collect_changes(
     }
     let base = base_dir(site);
     let mut changes = Vec::new();
-    for path in walk(&draft) {
+    for path in walk(&draft).map_err(|e| format!("read {}: {e}", draft.display()))? {
         if let (Walk::Review, Some(source)) = (walk_for, source) {
             capture_base(site, source, &path);
         }
         let captured = base.join(&path);
         let proposed = draft.join(&path);
-        let kind = if present(&captured) {
+        let kind = if try_present(&captured)? {
             match compare(&captured, &proposed) {
                 Same::Yes => continue,
                 _ => CHANGED,
             }
-        } else if source.is_some_and(|root| descend(root, &path).is_ok_and(|at| present(&at))) {
-            CHANGED
+        } else if let Some(root) = source {
+            match descend(root, &path) {
+                Ok(at) if try_present(&at)? => CHANGED,
+                _ => CREATED,
+            }
         } else {
             CREATED
         };
@@ -322,14 +332,14 @@ pub(super) fn collect_changes(
     let Some(source) = source else {
         return Ok(changes);
     };
-    for path in deleted_paths(site) {
-        if present(&draft.join(&path)) {
+    for path in deleted_paths(site)? {
+        if try_present(&draft.join(&path))? {
             continue;
         }
         let Ok(original) = descend(source, &path) else {
             continue;
         };
-        if !present(&original) {
+        if !try_present(&original)? {
             continue;
         }
         let deletions = match walk_for {

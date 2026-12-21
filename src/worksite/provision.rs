@@ -39,6 +39,7 @@ pub fn provision(
     submodule_timeout: Duration,
     lower_priority: bool,
 ) -> Result<ProvisionTimings, String> {
+    super::access::check_root(project_root, "git")?;
     let base_ref = base_ref.trim();
     let started = Instant::now();
 
@@ -49,7 +50,7 @@ pub fn provision(
     // Resume-aware: a reconcile-healed provision re-enters with the worktree
     // already registered; `worktree add` would refuse, and submodule init is
     // idempotent from wherever the last run died.
-    if !path.join(".git").exists() {
+    if !path.join(".git").try_exists().map_err(|e| e.to_string())? {
         match git::git_timed(
             project_root,
             &[
@@ -179,7 +180,7 @@ pub fn demolish_force(root_kind: &str, project_root: &Path, path: &Path) -> Resu
 pub fn unsaved_work(root_kind: &str, path: &Path) -> Option<String> {
     // Nothing on disk is nothing to lose. Demolition still runs, because the
     // site directory above the tree is what a half-finished provision leaves.
-    if !path.exists() {
+    if matches!(path.try_exists(), Ok(false)) {
         return None;
     }
     if root_kind == "git" {
@@ -192,7 +193,7 @@ pub fn unsaved_work(root_kind: &str, path: &Path) -> Option<String> {
     // A draft site keeps its proposals in its own canvas, so the source is
     // not needed to know whether anything is in there.
     let draft_dir = draft::draft_dir(path);
-    if !draft_dir.exists() {
+    if matches!(draft_dir.try_exists(), Ok(false)) {
         return None;
     }
     match std::fs::read_dir(&draft_dir) {
@@ -214,6 +215,9 @@ fn holds_files(path: &Path) -> bool {
 /// Tear a failed or retired git site off disk: worktree removal plus the
 /// parent `<root>/<ws_id>/` directory. Safe on partial trees.
 pub fn demolish(project_root: &Path, path: &Path) {
+    if super::access::check_root(project_root, "git").is_err() {
+        return;
+    }
     if let Err(error) = git::remove_worktree(project_root, path) {
         tracing::warn!(path = %path.display(), %error, "worktree removal failed; deleting path directly");
         if let Some(parent) = path.parent()

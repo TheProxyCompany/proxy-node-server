@@ -66,9 +66,7 @@ impl DraftWatch {
                 draft::draft_dir(&site).display()
             ));
         }
-        if !source.is_dir() {
-            return Err(format!("no folder at {}", source.display()));
-        }
+        super::access::check_root(source, "folder")?;
         let source = source.to_path_buf();
 
         let (tx, rx) = mpsc::channel::<PathBuf>();

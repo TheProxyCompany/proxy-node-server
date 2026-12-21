@@ -1,8 +1,12 @@
 use super::*;
 use std::io::Read;
 
-pub(crate) fn present(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok()
+pub(super) fn try_present(path: &Path) -> Result<bool, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("inspect {}: {e}", path.display())),
+    }
 }
 
 pub(crate) enum Entry {
@@ -13,8 +17,10 @@ pub(crate) enum Entry {
 }
 
 pub(crate) fn entry(path: &Path) -> Entry {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return Entry::Absent;
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Entry::Absent,
+        Err(_) => return Entry::Opaque,
     };
     if meta.file_type().is_symlink() {
         return match std::fs::read_link(path) {
