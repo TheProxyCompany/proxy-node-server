@@ -120,6 +120,13 @@ pub fn stream_error_kind(error: &BackendError) -> &'static str {
         BackendError::Status(status, _) if *status == StatusCode::TOO_MANY_REQUESTS => {
             "rate_limit_error"
         }
+        BackendError::Status(status, message)
+            if *status == StatusCode::FORBIDDEN
+                && (message.contains("model_not_eligible")
+                    || message.contains("proxy_billing_error")) =>
+        {
+            "model_not_eligible"
+        }
         BackendError::Status(status, _)
             if *status == StatusCode::UNAUTHORIZED || *status == StatusCode::FORBIDDEN =>
         {
