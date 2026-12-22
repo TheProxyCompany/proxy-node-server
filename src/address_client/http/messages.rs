@@ -1,24 +1,53 @@
 use super::*;
 
+pub struct ThreadCreateRequest<'a> {
+    pub title: &'a str,
+    pub party_title: &'a str,
+    pub agent: &'a str,
+    pub message: &'a str,
+    pub attachments: &'a [RemoteAttachment],
+    pub part_roles: &'a [&'a str],
+}
+
+pub struct PassiveMessageRequest<'a> {
+    pub thread_id: &'a str,
+    pub author_display_name: &'a str,
+    pub role: &'a str,
+    pub content: &'a str,
+    pub attachments: &'a [RemoteAttachment],
+    pub sender_address: Option<&'a str>,
+    pub party_message_id: Option<&'a str>,
+}
+
+fn attach_part_roles(payload: &mut Value, part_roles: &[&str]) {
+    if !part_roles
+        .iter()
+        .any(|role| role.eq_ignore_ascii_case("assistant") || role.eq_ignore_ascii_case("agent"))
+    {
+        return;
+    }
+    payload["part_roles"] = json!(part_roles);
+    if part_roles.len() == 1 {
+        payload["role"] = json!(part_roles[0]);
+    }
+}
+
 pub async fn create_thread(
     base_url: &str,
     token: &str,
-    title: &str,
-    party_title: &str,
-    agent: &str,
-    message: &str,
-    attachments: &[RemoteAttachment],
+    req: ThreadCreateRequest<'_>,
 ) -> Result<String, ClientError> {
     let mut payload = json!({
-        "title": title,
-        "party_title": party_title,
+        "title": req.title,
+        "party_title": req.party_title,
         "kind": "direct",
-        "participant": {"agent_id": agent},
-        "message": message,
+        "participant": {"agent_id": req.agent},
+        "message": req.message,
         "worksite": "none",
     });
-    if !attachments.is_empty() {
-        payload["attachments"] = attachments_payload(attachments);
+    attach_part_roles(&mut payload, req.part_roles);
+    if !req.attachments.is_empty() {
+        payload["attachments"] = attachments_payload(req.attachments);
     }
     let (status, body) = send(bearer(
         request(reqwest::Method::POST, base_url, "/client/v1/threads")?.json(&payload),
@@ -39,8 +68,10 @@ pub async fn send_message(
     content: &str,
     party_title: Option<&str>,
     attachments: &[RemoteAttachment],
+    part_roles: &[&str],
 ) -> Result<(), ClientError> {
     let mut payload = json!({"content": content});
+    attach_part_roles(&mut payload, part_roles);
     if !attachments.is_empty() {
         payload["attachments"] = attachments_payload(attachments);
     }
@@ -53,22 +84,31 @@ pub async fn send_message(
 pub async fn send_passive_message(
     base_url: &str,
     token: &str,
-    thread_id: &str,
-    author_display_name: &str,
-    role: &str,
-    content: &str,
-    attachments: &[RemoteAttachment],
+    req: PassiveMessageRequest<'_>,
 ) -> Result<(), ClientError> {
     let mut payload = json!({
         "passive": true,
-        "passive_content": content,
-        "author_display_name": author_display_name,
-        "role": role,
+        "passive_content": req.content,
+        "author_display_name": req.author_display_name,
+        "role": req.role,
     });
-    if !attachments.is_empty() {
-        payload["attachments"] = attachments_payload(attachments);
+    if req.role.eq_ignore_ascii_case("assistant") || req.role.eq_ignore_ascii_case("agent") {
+        payload["author_kind"] = json!("agent");
     }
-    post_message(base_url, token, thread_id, &payload).await
+    if let Some(addr) = req.sender_address.map(str::trim).filter(|s| !s.is_empty()) {
+        payload["sender_address"] = json!(addr);
+    }
+    if let Some(message_id) = req
+        .party_message_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        payload["party_message_id"] = json!(message_id);
+    }
+    if !req.attachments.is_empty() {
+        payload["attachments"] = attachments_payload(req.attachments);
+    }
+    post_message(base_url, token, req.thread_id, &payload).await
 }
 
 async fn post_message(
