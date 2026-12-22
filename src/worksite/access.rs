@@ -129,11 +129,13 @@ fn probe(root: &Path, repository: bool, deadline: Instant) -> Result<(), Failure
         if [ "$2" = git ]; then
             target=$(cd -- "$1" && pwd -P)
             parent=$(dirname -- "$target")
-            store() { GIT_CEILING_DIRECTORIES="$parent" git -c core.fsmonitor=false -C "$target" rev-parse --path-format=absolute "$1"; }
+            store() { GIT_CEILING_DIRECTORIES="$parent" git -c core.fsmonitor=false -C "$target" rev-parse --path-format=absolute "$@"; }
             local_dir=$(store --absolute-git-dir)
             common=$(store --git-common-dir)
             readable "$common"
             readable "$local_dir"
+            objects=$(store --git-path objects)
+            readable "$objects"
         fi
     "#, "worksite"]).arg(root).arg(if repository { "git" } else { "folder" });
     let detail = match git::capture_until(&mut command, deadline) {
