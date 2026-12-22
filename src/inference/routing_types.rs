@@ -16,6 +16,7 @@ pub enum RouteKind {
     ProxyCredits,
     ByokDirect,
     OpenRouter,
+    OpenCodeGoSubscription,
 }
 
 impl RouteKind {
@@ -24,6 +25,7 @@ impl RouteKind {
             Self::Local => "local",
             Self::ProxyCredits => "proxy_credits",
             Self::ByokDirect | Self::OpenRouter => "byok",
+            Self::OpenCodeGoSubscription => "harness",
         }
     }
 }

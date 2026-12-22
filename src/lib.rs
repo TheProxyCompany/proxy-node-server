@@ -148,6 +148,8 @@ pub mod mcp_server;
 
 #[cfg(feature = "pull-http")]
 pub mod codex_mesh;
+#[cfg(feature = "pull-http")]
+pub mod subscription_auth;
 
 #[cfg(feature = "node-host")]
 pub mod address_http_client;

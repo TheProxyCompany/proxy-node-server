@@ -75,6 +75,65 @@ pub async fn stream(
     Ok(stream_response_for_model(response, &request.model).await)
 }
 
+/// Send a streaming Chat Completions request directly to OpenCode Go using local
+/// OpenCode credentials (`~/.local/share/opencode/auth.json` or `OPENCODE_GO_API_KEY`).
+pub async fn stream_opencode_go_subscription(
+    http: &Client,
+    mut request: InferenceRequest,
+) -> Result<InferenceStream, InferenceError> {
+    let env = std::collections::BTreeMap::new();
+    let cred = crate::subscription_auth::read_local_opencode_go_credential(None, &env)
+        .ok_or_else(|| InferenceError::NoCredentials("opencode-go".to_string()))?;
+    if cred.is_expired_with_skew(60) {
+        return Err(InferenceError::ApiError {
+            status: 401,
+            message:
+                "Local OpenCode Go OAuth access token expired; run `opencode auth login` to refresh"
+                    .to_string(),
+            error_type: Some("authentication_error".to_string()),
+            code: Some("token_expired".to_string()),
+        });
+    }
+    if let Some(stripped) = request
+        .model
+        .name
+        .strip_prefix("opencode-go/")
+        .or_else(|| request.model.name.strip_prefix("opencode/"))
+    {
+        request.model.name = stripped.to_string();
+    }
+    let body = merged_request_body(&request, false)?;
+    let api_url = openai_compatible::api_url(
+        Some(crate::subscription_auth::DEFAULT_OPENCODE_GO_BASE_URL),
+        "chat/completions",
+    );
+    tracing::debug!(
+        model = %request.model.name,
+        api_url = %api_url,
+        "sending opencode-go subscription chat completions inference request"
+    );
+
+    let response = http
+        .post(&api_url)
+        .header("content-type", "application/json")
+        .header("Authorization", format!("Bearer {}", cred.token))
+        .json(&body)
+        .send()
+        .await?;
+
+    let status = response.status();
+    if !status.is_success() {
+        let error_text = response.text().await.unwrap_or_default();
+        return Err(openai_compatible::error_from_body(
+            status,
+            error_text,
+            "opencode-go",
+        ));
+    }
+
+    Ok(stream_response_for_model(response, &request.model).await)
+}
+
 /// Parse the shared OpenAI streaming protocol, including incremental tool calls and trailing usage.
 pub async fn stream_response(response: reqwest::Response, model: String) -> InferenceStream {
     let gemini = is_gemini_model(&model);

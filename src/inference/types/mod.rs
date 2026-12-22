@@ -55,6 +55,9 @@ pub struct ModelId {
     /// than `"proxy-credits"`, so BYOK runs first with Proxy Credits failover.
     #[serde(skip)]
     pub prefer_byok_route: bool,
+    /// True when a loadout or seat opted into a local subscription route.
+    #[serde(skip)]
+    pub use_own_subscription: bool,
     /// Optional OpenAI-compatible base URL override.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
@@ -102,6 +105,7 @@ impl ModelId {
             proxy_credits_model: None,
             explicit_use_proxy_credits: None,
             prefer_byok_route: false,
+            use_own_subscription: false,
             endpoint: None,
             auth_provider: Some("orchard".to_string()),
             request_config: None,
@@ -119,6 +123,7 @@ impl ModelId {
             proxy_credits_model: None,
             explicit_use_proxy_credits: None,
             prefer_byok_route: false,
+            use_own_subscription: false,
             endpoint: None,
             auth_provider: None,
             request_config: None,
@@ -136,6 +141,7 @@ impl ModelId {
             proxy_credits_model: None,
             explicit_use_proxy_credits: None,
             prefer_byok_route: false,
+            use_own_subscription: false,
             endpoint: None,
             auth_provider: None,
             request_config: None,
@@ -153,6 +159,7 @@ impl ModelId {
             proxy_credits_model: None,
             explicit_use_proxy_credits: None,
             prefer_byok_route: false,
+            use_own_subscription: false,
             endpoint: None,
             auth_provider: None,
             request_config: None,
@@ -170,6 +177,7 @@ impl ModelId {
             proxy_credits_model: None,
             explicit_use_proxy_credits: None,
             prefer_byok_route: false,
+            use_own_subscription: false,
             endpoint: None,
             auth_provider: None,
             request_config: None,
