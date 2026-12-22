@@ -1,5 +1,18 @@
 use super::*;
 
+fn attach_part_roles(payload: &mut Value, part_roles: &[&str]) {
+    if !part_roles
+        .iter()
+        .any(|role| role.eq_ignore_ascii_case("assistant") || role.eq_ignore_ascii_case("agent"))
+    {
+        return;
+    }
+    payload["part_roles"] = json!(part_roles);
+    if part_roles.len() == 1 {
+        payload["role"] = json!(part_roles[0]);
+    }
+}
+
 pub async fn create_thread(
     base_url: &str,
     token: &str,
@@ -8,6 +21,7 @@ pub async fn create_thread(
     agent: &str,
     message: &str,
     attachments: &[RemoteAttachment],
+    part_roles: &[&str],
 ) -> Result<String, ClientError> {
     let mut payload = json!({
         "title": title,
@@ -17,6 +31,7 @@ pub async fn create_thread(
         "message": message,
         "worksite": "none",
     });
+    attach_part_roles(&mut payload, part_roles);
     if !attachments.is_empty() {
         payload["attachments"] = attachments_payload(attachments);
     }
@@ -39,8 +54,10 @@ pub async fn send_message(
     content: &str,
     party_title: Option<&str>,
     attachments: &[RemoteAttachment],
+    part_roles: &[&str],
 ) -> Result<(), ClientError> {
     let mut payload = json!({"content": content});
+    attach_part_roles(&mut payload, part_roles);
     if !attachments.is_empty() {
         payload["attachments"] = attachments_payload(attachments);
     }
@@ -58,6 +75,8 @@ pub async fn send_passive_message(
     role: &str,
     content: &str,
     attachments: &[RemoteAttachment],
+    sender_address: Option<&str>,
+    party_message_id: Option<&str>,
 ) -> Result<(), ClientError> {
     let mut payload = json!({
         "passive": true,
@@ -65,6 +84,15 @@ pub async fn send_passive_message(
         "author_display_name": author_display_name,
         "role": role,
     });
+    if role.eq_ignore_ascii_case("assistant") || role.eq_ignore_ascii_case("agent") {
+        payload["author_kind"] = json!("agent");
+    }
+    if let Some(addr) = sender_address.map(str::trim).filter(|s| !s.is_empty()) {
+        payload["sender_address"] = json!(addr);
+    }
+    if let Some(message_id) = party_message_id.map(str::trim).filter(|s| !s.is_empty()) {
+        payload["party_message_id"] = json!(message_id);
+    }
     if !attachments.is_empty() {
         payload["attachments"] = attachments_payload(attachments);
     }
