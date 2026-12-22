@@ -151,9 +151,12 @@ pub(super) fn for_each_live_row(
     let mut live_rows = read_row_images_chunk(conn, table, key_cols, chunk)?;
 
     for (key, row_pk) in keys.iter().zip(&row_pks) {
-        let Some(live) = live_rows.remove(row_pk) else {
+        let Some(mut live) = live_rows.remove(row_pk) else {
             continue;
         };
+        if table == "conversations" {
+            emit::strip_device_local_columns(table, &mut live);
+        }
         let newest_bytes = newest.get(row_pk).map(Vec::as_slice);
         let projection = if table == "conversations"
             && let Some(raw) = newest_bytes

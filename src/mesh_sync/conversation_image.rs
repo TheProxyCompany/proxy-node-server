@@ -52,7 +52,7 @@ pub(super) fn local_bearer(columns: &mut [Column], local: Option<&str>) {
         return;
     };
     let mut fields = metadata(std::slice::from_ref(column));
-    let key = "party_bearer";
+    let key = crate::net::gate::PARTY_BEARER_METADATA_KEY;
     let bearer = local
         .and_then(|json| serde_json::from_str::<Map<String, Value>>(json).ok())
         .and_then(|mut object| object.remove(key));
@@ -62,6 +62,25 @@ pub(super) fn local_bearer(columns: &mut [Column], local: Option<&str>) {
         return;
     }
     column.value = Scalar::Text(Value::Object(fields).to_string());
+}
+
+pub(super) fn preserve_local_bearer(
+    conn: &Connection,
+    id: &str,
+    mutation: &mut Mutation,
+) -> Result<(), SqliteError> {
+    if let Mutation::Upsert { columns } = mutation {
+        let local = conn
+            .query_row(
+                "SELECT metadata FROM conversations WHERE id = ?1",
+                [id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map_err(|e| SqliteError::Other(format!("read local conversation metadata: {e}")))?;
+        local_bearer(columns, local.flatten().as_deref());
+    }
+    Ok(())
 }
 
 impl Images {
@@ -203,11 +222,12 @@ fn initial_images(
         .map(completion::decode)
         .transpose()?
         .unwrap_or_default();
-    if checkpoint.is_none()
-        && let Some(columns) = rows::read_row_image(conn, "conversations", "id", id)?
-    {
-        state.include(OrderKey::MIN, &Mutation::Upsert { columns });
-    }
+        if checkpoint.is_none()
+            && let Some(mut columns) = rows::read_row_image(conn, "conversations", "id", id)?
+        {
+            local_bearer(&mut columns, None);
+            state.include(OrderKey::MIN, &Mutation::Upsert { columns });
+        }
     let mut history = conn.prepare_cached("SELECT envelope, origin FROM oplog_db.oplog WHERE store_id='proxydb' AND table_name='conversations' AND row_pk=? AND applied=1 AND op_id!=?")?;
     let mut entries = history.query(params![id, exclude.as_bytes().as_slice()])?;
     while let Some(entry) = entries.next()? {
@@ -295,7 +315,11 @@ struct Prepared {
 
 fn prepare(conn: &Connection, op: &ProxyDbOp, order: OrderKey) -> Result<Prepared, SqliteError> {
     let mut state = current(conn, op, order)?;
-    state.include(order, &op.mutation);
+    let mut incoming = op.mutation.clone();
+    if let Mutation::Upsert { columns } = &mut incoming {
+        local_bearer(columns, None);
+    }
+    state.include(order, &incoming);
     let image = state
         .materialized()
         .ok_or_else(|| SqliteError::Other("Empty conversation projection".into()))?;
@@ -314,11 +338,12 @@ pub(super) fn record_local(
 ) -> Result<(), SqliteError> {
     let Prepared {
         state,
-        mutation: image,
+        mutation: mut image,
         ready,
     } = prepare(conn, op, order)?;
     save(conn, &op.row_pk(), &state)?;
     if ready && image != op.mutation {
+        preserve_local_bearer(conn, &op.row_pk(), &mut image)?;
         rows::write_row(
             conn,
             &ProxyDbOp {

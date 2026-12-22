@@ -51,6 +51,14 @@ pub fn upsert_covered_by_newest(
     key: &[(&str, &str)],
     live: &[Column],
 ) -> Result<bool, SqliteError> {
+    let mut sanitized;
+    let live = if table == "conversations" {
+        sanitized = live.to_vec();
+        strip_device_local_columns(table, &mut sanitized);
+        sanitized.as_slice()
+    } else {
+        live
+    };
     match newest_mutation(conn, table, key)? {
         Some(Mutation::Upsert { columns: logged }) => Ok(material_image_matches(
             &logged,
