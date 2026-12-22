@@ -185,12 +185,15 @@ pub fn newest_head(db: &impl MeshDbHost, slug: &str) -> Result<Option<NewestHead
             .optional()
             .map_err(|error| SqliteError::Other(format!("{TABLE} op lookup: {error}")))?,
     };
-    head.map(|(device_hex, origin, payload)| {
-        Ok(NewestHead {
+    head.and_then(|(device_hex, origin, payload)| {
+        if payload.is_empty() {
+            return None;
+        }
+        Some(ProxyDbOp::decode(&payload).map(|op| NewestHead {
             device_hex,
             origin,
-            mutation: ProxyDbOp::decode(&payload)?.mutation,
-        })
+            mutation: op.mutation,
+        }))
     })
     .transpose()
 }
