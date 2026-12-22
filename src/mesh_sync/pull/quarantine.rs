@@ -3,9 +3,10 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 pub use crate::sqlite::quarantine::{
-    QuarantineReplayCadence, QuarantineReplayError, QuarantineReplayReport, QuarantineWriteReport,
-    encode_quarantined_candidates, finish_quarantine_replay, new_unattested_signers,
-    quarantine_ops, quarantined_rows,
+    FailedOpRecord, MAX_DETERMINISTIC_OP_FAILURES, QuarantineReplayCadence, QuarantineReplayError,
+    QuarantineReplayReport, QuarantineWriteReport, encode_quarantined_candidates,
+    finish_quarantine_replay, is_deterministic_op_apply_error, new_unattested_signers,
+    quarantine_ops, quarantined_rows, record_failed_op,
 };
 use crate::{DeviceId, DeviceRegistry, SignedOp};
 use sha2::{Digest, Sha256};
@@ -21,6 +22,29 @@ use crate::mesh_sync::retention::TRELLIS_STORE_ID;
 use crate::mesh_sync::store::NodeRowStore;
 use crate::scope::MeshScope;
 use crate::sqlite::SqliteError;
+
+pub fn record_deterministic_op_failure<
+    P: crate::mesh_sync::host::MeshPoolHost<Db: crate::mesh_sync::store::RowSyncHost>,
+>(
+    pool: &Arc<P>,
+    peer: &DeviceId,
+    op: &SignedOp,
+    relay_seq: Option<u64>,
+    error: &str,
+) -> Result<FailedOpRecord, SqliteError> {
+    let now = chrono::Utc::now().to_rfc3339();
+    pool.with_oplog_transaction("record failed mesh op", |conn| {
+        record_failed_op(
+            conn,
+            peer,
+            op,
+            relay_seq,
+            error,
+            &now,
+            MAX_DETERMINISTIC_OP_FAILURES,
+        )
+    })
+}
 
 pub fn quarantine_unattested_ops<
     P: crate::mesh_sync::host::MeshPoolHost<Db: crate::mesh_sync::store::RowSyncHost>,

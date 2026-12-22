@@ -314,6 +314,19 @@ pub fn ensure_oplog_db_schema(conn: &Connection) -> Result<(), SqliteError> {
                               CHECK (state IN ('pending', 'out_of_scope', 'invalid')),
             PRIMARY KEY (candidate_id, source_peer_id)
         );
+        CREATE TABLE IF NOT EXISTS {s}.mesh_failed_ops (
+            peer_device_id  BLOB NOT NULL CHECK (length(peer_device_id) = 32),
+            op_id           BLOB NOT NULL CHECK (length(op_id) = 32),
+            relay_seq       INTEGER,
+            store_id        TEXT NOT NULL,
+            envelope        BLOB NOT NULL,
+            error           TEXT NOT NULL,
+            attempts        INTEGER NOT NULL DEFAULT 1 CHECK (attempts > 0),
+            first_failed_at TEXT NOT NULL,
+            last_failed_at  TEXT NOT NULL,
+            quarantined_at  TEXT,
+            PRIMARY KEY (peer_device_id, op_id)
+        );
         CREATE TABLE IF NOT EXISTS {s}.mesh_pull_drains (
             peer_device_id BLOB PRIMARY KEY,
             drained_at     TEXT NOT NULL

@@ -82,6 +82,9 @@ pub(super) fn skip_derived_row(
         return Ok(false);
     }
     if let Some(bytes) = head {
+        if bytes.is_empty() {
+            return Ok(false);
+        }
         let previous = crate::mesh_sync::ProxyDbOp::decode(bytes)?;
         let crate::mesh_sync::Mutation::Upsert { columns } = previous.mutation else {
             return Ok(false);
@@ -105,14 +108,29 @@ pub(super) fn skip_derived_row(
             let Some(id) = col_text(live, "loadout_id") else {
                 return Ok(false);
             };
-            let parent: Option<Vec<u8>> = conn.query_row(
-                "SELECT payload FROM oplog_db.oplog_heads WHERE store_id=?1 AND table_name='agent_loadouts' AND row_pk=?2",
-                params![STORE_ID, row_pk_of(&[("id", id)])], |row| row.get(0),
-            ).optional()?;
+            let parent: Option<Vec<u8>> = conn
+                .query_row(
+                    "SELECT h.payload, CASE WHEN length(h.payload) = 0 THEN o.envelope END
+                     FROM oplog_db.oplog_heads AS h
+                     LEFT JOIN oplog_db.oplog AS o ON o.op_id = h.op_id
+                     WHERE h.store_id=?1 AND h.table_name='agent_loadouts' AND h.row_pk=?2",
+                    params![STORE_ID, row_pk_of(&[("id", id)])],
+                    |row| {
+                        let envelope: Option<Vec<u8>> = row.get(1)?;
+                        Ok(crate::sqlite::oplog_heads::resolve_payload(
+                            row.get(0)?,
+                            envelope.as_deref(),
+                        ))
+                    },
+                )
+                .optional()?;
             match parent {
                 None => true,
-                Some(bytes) => matches!(crate::mesh_sync::ProxyDbOp::decode(&bytes)?.mutation,
-                    crate::mesh_sync::Mutation::Upsert { columns } if col_text(&columns, "source") == Some("cdn")),
+                Some(bytes) if bytes.is_empty() => false,
+                Some(bytes) => matches!(
+                    crate::mesh_sync::ProxyDbOp::decode(&bytes)?.mutation,
+                    crate::mesh_sync::Mutation::Upsert { columns } if col_text(&columns, "source") == Some("cdn")
+                ),
             }
         }
         _ => false,

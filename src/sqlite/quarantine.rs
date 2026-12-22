@@ -471,3 +471,103 @@ pub fn record_verified_ops(
     }
     Ok(())
 }
+
+/// Number of deterministic local decode/apply failures on the same
+/// `(peer_device_id, op_id)` before the op is dead-lettered into
+/// `oplog_db.mesh_failed_ops` and the peer cursor advances past it.
+pub const MAX_DETERMINISTIC_OP_FAILURES: i64 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FailedOpRecord {
+    pub attempts: i64,
+    pub quarantined: bool,
+}
+
+/// Distinguish deterministic per-op decode/apply errors from transient SQLite
+/// contention, interruption, storage/I/O, network, or peer-authority failures.
+pub fn is_deterministic_op_apply_error(error: &SqliteError) -> bool {
+    if error.is_transient_database_contention() || error.is_operation_interrupted() {
+        return false;
+    }
+    let message = error.to_string().to_ascii_lowercase();
+    let non_deterministic = [
+        "mesh pull authority revoked",
+        "vouched_keys lock poisoned",
+        "http request failed",
+        "connection refused",
+        "connection reset",
+        "timed out",
+        "database or disk is full",
+        "disk full",
+        "no space left",
+        "disk i/o error",
+        "readonly database",
+        "database disk image is malformed",
+        "unable to open database",
+        "cannot start a transaction",
+    ];
+    !non_deterministic
+        .iter()
+        .any(|needle| message.contains(needle))
+}
+
+/// Record one deterministic per-op decode/apply failure in
+/// `oplog_db.mesh_failed_ops`. Once `attempts >= max_attempts`, `quarantined_at`
+/// is stamped and `FailedOpRecord.quarantined` returns `true` so admission can
+/// advance the peer cursor past the poisoned op.
+pub fn record_failed_op(
+    conn: &rusqlite::Connection,
+    peer: &DeviceId,
+    op: &SignedOp,
+    relay_seq: Option<u64>,
+    error: &str,
+    now: &str,
+    max_attempts: i64,
+) -> Result<FailedOpRecord, SqliteError> {
+    let envelope = op
+        .to_bytes()
+        .map_err(|err| SqliteError::Other(format!("encode failed mesh op: {err}")))?;
+    let max_attempts = max_attempts.max(1);
+    let initial_quarantined_at = (max_attempts <= 1).then_some(now);
+    conn.execute(
+        "INSERT INTO oplog_db.mesh_failed_ops (
+             peer_device_id, op_id, relay_seq, store_id, envelope, error,
+             attempts, first_failed_at, last_failed_at, quarantined_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?7, ?8)
+         ON CONFLICT(peer_device_id, op_id) DO UPDATE SET
+             relay_seq = COALESCE(excluded.relay_seq, mesh_failed_ops.relay_seq),
+             error = excluded.error,
+             attempts = mesh_failed_ops.attempts + 1,
+             last_failed_at = excluded.last_failed_at,
+             quarantined_at = CASE
+                 WHEN mesh_failed_ops.quarantined_at IS NOT NULL THEN mesh_failed_ops.quarantined_at
+                 WHEN mesh_failed_ops.attempts + 1 >= ?9 THEN excluded.last_failed_at
+                 ELSE NULL
+             END",
+        params![
+            peer.as_bytes().as_slice(),
+            op.id.as_bytes().as_slice(),
+            relay_seq.and_then(|seq| i64::try_from(seq).ok()),
+            op.body.store.as_str(),
+            envelope.as_slice(),
+            error,
+            now,
+            initial_quarantined_at,
+            max_attempts,
+        ],
+    )
+    .map_err(|err| SqliteError::Other(format!("record failed mesh op: {err}")))?;
+    let (attempts, quarantined): (i64, bool) = conn
+        .query_row(
+            "SELECT attempts, quarantined_at IS NOT NULL
+             FROM oplog_db.mesh_failed_ops
+             WHERE peer_device_id = ?1 AND op_id = ?2",
+            params![peer.as_bytes().as_slice(), op.id.as_bytes().as_slice()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|err| SqliteError::Other(format!("read failed mesh op status: {err}")))?;
+    Ok(FailedOpRecord {
+        attempts,
+        quarantined,
+    })
+}
