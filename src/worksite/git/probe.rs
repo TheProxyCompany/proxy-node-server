@@ -265,7 +265,7 @@ impl SiteHealth {
 }
 
 pub fn probe_kind(root_kind: &str, project_root: &str, path: &Path) -> SiteHealth {
-    if super::super::access::check_root(Path::new(project_root), root_kind).is_err() {
+    if super::super::access::inspect_existing_root(Path::new(project_root), root_kind).is_err() {
         return SiteHealth::default();
     }
     if root_kind == "git" {

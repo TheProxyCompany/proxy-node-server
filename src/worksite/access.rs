@@ -28,6 +28,23 @@ pub fn check_root(root: &Path, kind: &str) -> Result<(), String> {
     })
 }
 
+/// True only when the parent itself owns Git worktrees.
+pub fn inspect_existing_root(root: &Path, kind: &str) -> Result<bool, Failure> {
+    if kind != "git" {
+        return inspect(root, kind).map(|()| false);
+    }
+    // A registered checkout can live under a plain project directory.
+    inspect(root, "folder")?;
+    match root.join(".git").symlink_metadata() {
+        Ok(_) => inspect(root, "git").map(|()| true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(Failure::Blocked(format!(
+            "Cannot inspect {}: {error}",
+            root.display()
+        ))),
+    }
+}
+
 pub fn inspect(root: &Path, kind: &str) -> Result<(), Failure> {
     if kind == "blank" {
         return Ok(());
