@@ -35,14 +35,20 @@ pub fn inspect_existing_root(root: &Path, kind: &str) -> Result<bool, Failure> {
     }
     // A registered checkout can live under a plain project directory.
     inspect(root, "folder")?;
-    match root.join(".git").symlink_metadata() {
-        Ok(_) => inspect(root, "git").map(|()| true),
+    let has_entry = |name: &str| match root.join(name).symlink_metadata() {
+        Ok(_) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(Failure::Blocked(format!(
             "Cannot inspect {}: {error}",
             root.display()
         ))),
+    };
+    // Bare repositories keep the Git store directly at the root.
+    if has_entry(".git")? || (has_entry("HEAD")? && has_entry("objects")? && has_entry("refs")?) {
+        inspect(root, "git")?;
+        return Ok(true);
     }
+    Ok(false)
 }
 
 pub fn inspect(root: &Path, kind: &str) -> Result<(), Failure> {
