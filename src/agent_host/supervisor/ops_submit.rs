@@ -20,63 +20,75 @@ impl AgentHost {
             return Err(HostError::Busy);
         }
         let agent = self.agent(id)?;
-        self.ensure_started(id).await?;
-        let submission = agent.submission.lock().await;
-        if self.is_handoff_fenced(id) {
-            return Err(HostError::Busy);
-        }
-        if agent.log.lock().unwrap().stop_reason.as_deref() == Some("completed") {
-            return Err(HostError::Stopped);
-        }
-        let (sender, response) = oneshot::channel();
-        agent
-            .acknowledgements
-            .lock()
-            .unwrap()
-            .entry(input.id.clone())
-            .or_default()
-            .push(sender);
-        let newly_pending = agent.inputs.lock().unwrap().insert(input.id.clone());
-        if newly_pending {
+        for attempt in 0..2 {
+            self.ensure_started(id).await?;
+            let submission = agent.submission.lock().await;
+            if self.is_handoff_fenced(id) {
+                return Err(HostError::Busy);
+            }
+            if agent.log.lock().unwrap().stop_reason.as_deref() == Some("completed") {
+                return Err(HostError::Stopped);
+            }
+            let (sender, response) = oneshot::channel();
             agent
-                .input_conversations
+                .acknowledgements
                 .lock()
                 .unwrap()
-                .push((input.id.clone(), input.conversation_id.clone()));
-        }
-        let mut wire = serde_json::to_value(&input)?;
-        {
-            let spec = agent.spec.lock().unwrap();
-            wire["agent_id"] = spec
-                .seat_config
-                .get("agent_id")
-                .and_then(Value::as_str)
-                .unwrap_or(&spec.id)
-                .into();
-        }
-        if let Err(error) = agent.write(&wire).await {
-            drop(response);
-            prune_closed_waiters(&agent, &input.id);
-            if newly_pending && matches!(error, HostError::Stopped) {
-                agent.inputs.lock().unwrap().remove(&input.id);
+                .entry(input.id.clone())
+                .or_default()
+                .push(sender);
+            let newly_pending = agent.inputs.lock().unwrap().insert(input.id.clone());
+            if newly_pending {
                 agent
                     .input_conversations
                     .lock()
                     .unwrap()
-                    .retain(|(id, _)| id != &input.id);
-            } else if matches!(error, HostError::Stopped) {
-                return Err(HostError::AcceptanceUnknown);
+                    .push((input.id.clone(), input.conversation_id.clone()));
             }
-            return Err(error);
+            let mut wire = serde_json::to_value(&input)?;
+            {
+                let spec = agent.spec.lock().unwrap();
+                wire["agent_id"] = spec
+                    .seat_config
+                    .get("agent_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&spec.id)
+                    .into();
+            }
+            if let Err(error) = agent.write(&wire).await {
+                drop(response);
+                prune_closed_waiters(&agent, &input.id);
+                if newly_pending && matches!(error, HostError::Stopped) {
+                    agent.inputs.lock().unwrap().remove(&input.id);
+                    agent
+                        .input_conversations
+                        .lock()
+                        .unwrap()
+                        .retain(|(id, _)| id != &input.id);
+                    drop(submission);
+                    if attempt == 0
+                        && !self.closing.load(Ordering::SeqCst)
+                        && !self.is_handoff_fenced(id)
+                    {
+                        self.respawn_if_stopped(id, &agent).await?;
+                        continue;
+                    }
+                    return Err(error);
+                } else if matches!(error, HostError::Stopped) {
+                    return Err(HostError::AcceptanceUnknown);
+                }
+                return Err(error);
+            }
+            drop(submission);
+            let result = match tokio::time::timeout(Duration::from_secs(30), response).await {
+                Ok(Ok(Ok(ack))) => Ok(ack),
+                Ok(Ok(Err(error))) => Err(HostError::Rejected(error)),
+                _ => Err(HostError::AcceptanceUnknown),
+            };
+            prune_closed_waiters(&agent, &input.id);
+            return result;
         }
-        drop(submission);
-        let result = match tokio::time::timeout(Duration::from_secs(30), response).await {
-            Ok(Ok(Ok(ack))) => Ok(ack),
-            Ok(Ok(Err(error))) => Err(HostError::Rejected(error)),
-            _ => Err(HostError::AcceptanceUnknown),
-        };
-        prune_closed_waiters(&agent, &input.id);
-        result
+        Err(HostError::Stopped)
     }
 
     pub fn recorded_status(&self, id: &str) -> Result<Option<Value>, HostError> {

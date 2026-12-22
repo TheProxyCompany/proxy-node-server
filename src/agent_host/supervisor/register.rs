@@ -311,6 +311,36 @@ impl AgentHost {
         if process.stop.is_some() {
             return Ok(());
         }
+        self.spawn_and_supervise_locked(agent, &mut process)
+    }
+
+    pub(super) async fn respawn_if_stopped(
+        &self,
+        id: &str,
+        agent: &Arc<Agent>,
+    ) -> Result<(), HostError> {
+        let mut process = agent.process.lock().await;
+        if self.closing.load(Ordering::SeqCst) {
+            return Err(HostError::Stopped);
+        }
+        if self.is_handoff_fenced(id) {
+            return Err(HostError::Busy);
+        }
+        agent.check_active()?;
+        if agent.log.lock().unwrap().stop_reason.as_deref() == Some("completed") {
+            return Err(HostError::Stopped);
+        }
+        if process.stop.is_some() {
+            let _ = Self::stop_locked(agent, &mut process, ShutdownMode::PreserveShell).await;
+        }
+        self.spawn_and_supervise_locked(agent, &mut process)
+    }
+
+    fn spawn_and_supervise_locked(
+        &self,
+        agent: &Arc<Agent>,
+        process: &mut ProcessState,
+    ) -> Result<(), HostError> {
         let spec = agent.spec.lock().unwrap().clone();
         if agent.log.lock().unwrap().stop_reason.is_some() {
             publish(agent, json!({"type":"host_resumed"}))?;
@@ -326,7 +356,7 @@ impl AgentHost {
                 return Err(error);
             }
         };
-        self.supervise_instance(agent, child, &mut process, None);
+        self.supervise_instance(agent, child, process, None);
         Ok(())
     }
 

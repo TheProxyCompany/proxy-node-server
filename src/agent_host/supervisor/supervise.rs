@@ -63,8 +63,20 @@ pub(super) async fn supervise(
                 }
             }
         };
-        let _ = output.await;
-        let _ = errors.await;
+        let mut output = output;
+        if tokio::time::timeout(Duration::from_secs(2), &mut output)
+            .await
+            .is_err()
+        {
+            output.abort();
+        }
+        let mut errors = errors;
+        if tokio::time::timeout(Duration::from_secs(1), &mut errors)
+            .await
+            .is_err()
+        {
+            errors.abort();
+        }
         if stop
             .borrow()
             .is_some_and(|mode| !mode.confirmed(agent.shutdown_confirmed.load(Ordering::SeqCst)))
