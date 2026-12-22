@@ -5,7 +5,7 @@ use serde::Serialize;
 
 use super::{FIRE_MAX_SKEW, FIRE_STORE_ID, FireRequest};
 use crate::mesh_sync::device_book;
-use crate::mesh_sync::host::MeshPoolHost;
+use crate::mesh_sync::host::{MeshDbHost, MeshPoolHost};
 use crate::sqlite::SqliteError;
 use crate::{
     DeviceId, DeviceIdentity, ENVELOPE_VERSION, NodeClock, OpBody, OpId, SignedOp, StoreId,
@@ -195,6 +195,17 @@ pub fn verify_fire_request(
         EnvelopeError::Unauthorized(detail) => FireReject::Unauthorized(detail),
         EnvelopeError::Registry(error) => FireStage::Registry.reject()(error),
     })?;
+    // An agent identity replicates but never schedules work onto this machine.
+    let agent = pool
+        .get()
+        .map_err(FireStage::Pool.reject())?
+        .agent_id_for_device(&op.body.device.to_hex())
+        .map_err(FireStage::Registry.reject())?;
+    if agent.is_some() {
+        return Err(FireReject::Unauthorized(
+            "sender is an agent device".to_string(),
+        ));
+    }
     let request = FireRequest::decode(&op.body.payload)
         .map_err(|error| FireReject::Malformed(format!("payload: {error}")))?;
     if request.target_device != local.to_hex() {
