@@ -12,7 +12,11 @@ pub const DEFAULT_REASONING_EFFORT: &str = "medium";
 pub fn is_hosted_response_item(kind: &str) -> bool {
     matches!(
         kind,
-        "web_search_call"
+        "reasoning_deadline"
+            | "current_time_reminder"
+            | "clock_call"
+            | "clock_call_output"
+            | "web_search_call"
             | "file_search_call"
             | "code_interpreter_call"
             | "mcp_call"
