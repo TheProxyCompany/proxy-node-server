@@ -10,7 +10,8 @@ pub(super) fn spawn(spec: &AgentSpec) -> Result<Child, HostError> {
         use std::os::unix::process::CommandExt;
         command
             .as_std_mut()
-            .arg0(spec.display_name.as_deref().unwrap_or(&spec.id));
+            .arg0(spec.display_name.as_deref().unwrap_or(&spec.id))
+            .process_group(0);
     }
     command
         .args(&spec.args)
@@ -27,6 +28,36 @@ pub(super) fn spawn(spec: &AgentSpec) -> Result<Child, HostError> {
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     Ok(command.spawn()?)
+}
+
+pub(super) async fn kill_process_group_id(group: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(pid) = group
+        .and_then(|id| i32::try_from(id).ok())
+        .filter(|pid| *pid > 1)
+    {
+        use tokio::time::{Duration, Instant, sleep};
+        for signal in [libc::SIGTERM, libc::SIGKILL] {
+            if unsafe { libc::kill(-pid, signal) } != 0 {
+                return;
+            }
+            let deadline = Instant::now() + Duration::from_millis(250);
+            while Instant::now() < deadline {
+                if unsafe { libc::kill(-pid, 0) } != 0 {
+                    return;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = group;
+}
+
+pub(super) async fn kill_spawned_group(child: &mut Child) {
+    let group = child.id();
+    let _ = child.kill().await;
+    kill_process_group_id(group).await;
 }
 
 pub(super) fn validate_worker_completion(agent: &Agent, event: &Value) -> Result<(), HostError> {
