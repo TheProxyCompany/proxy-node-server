@@ -9,6 +9,83 @@ use tokio::process::Command;
 
 use super::{InstallProgress, TunnelManager};
 
+const MIN_CLOUDFLARED_VERSION: (u32, u32, u32) = (2026, 12, 0);
+
+fn parse_cloudflared_version(output: &str) -> Option<(u32, u32, u32)> {
+    for token in output.split_whitespace() {
+        let trimmed = token
+            .trim_start_matches('v')
+            .trim_end_matches(|c: char| !c.is_ascii_digit());
+        let mut parts = trimmed.split('.');
+        let (Some(major), Some(minor), Some(patch)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if parts.next().is_some() {
+            continue;
+        }
+        let patch = patch.split(['-', '+']).next().unwrap_or(patch);
+        if let (Ok(major), Ok(minor), Ok(patch)) = (
+            major.parse::<u32>(),
+            minor.parse::<u32>(),
+            patch.parse::<u32>(),
+        ) {
+            return Some((major, minor, patch));
+        }
+    }
+    None
+}
+
+async fn cloudflared_meets_min_version(path: &Path) -> bool {
+    let output = match tokio::time::timeout(
+        Duration::from_secs(5),
+        Command::new(path).arg("--version").output(),
+    )
+    .await
+    {
+        Ok(Ok(output)) if output.status.success() => output,
+        Ok(Ok(output)) => {
+            tracing::warn!(
+                path = %path.display(),
+                status = ?output.status.code(),
+                "cloudflared --version exited with non-zero status"
+            );
+            return false;
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(
+                path = %path.display(),
+                %err,
+                "failed to run cloudflared --version"
+            );
+            return false;
+        }
+        Err(_) => {
+            tracing::warn!(
+                path = %path.display(),
+                "cloudflared --version timed out after 5s"
+            );
+            return false;
+        }
+    };
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    match parse_cloudflared_version(&combined) {
+        Some(version) => version >= MIN_CLOUDFLARED_VERSION,
+        None => {
+            tracing::warn!(
+                path = %path.display(),
+                output = %combined.trim(),
+                "could not parse cloudflared version output"
+            );
+            false
+        }
+    }
+}
+
 pub fn managed_cloudflared_path() -> Result<PathBuf, String> {
     if cfg!(target_os = "macos") {
         let home = std::env::var_os("HOME")
@@ -61,7 +138,14 @@ impl TunnelManager {
     pub async fn which_cloudflared(&self) -> Result<String, String> {
         let managed = managed_cloudflared_path()?;
         if managed.exists() {
-            return Ok(managed.to_string_lossy().to_string());
+            if cloudflared_meets_min_version(&managed).await {
+                return Ok(managed.to_string_lossy().to_string());
+            }
+            tracing::warn!(
+                path = %managed.display(),
+                min_version = ?MIN_CLOUDFLARED_VERSION,
+                "managed cloudflared is below minimum version; upgrading"
+            );
         }
 
         if let Ok(output) = Command::new("which").arg("cloudflared").output().await
@@ -69,7 +153,14 @@ impl TunnelManager {
         {
             let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
             if !path.is_empty() {
-                return Ok(path);
+                if cloudflared_meets_min_version(Path::new(&path)).await {
+                    return Ok(path);
+                }
+                tracing::warn!(
+                    path = %path,
+                    min_version = ?MIN_CLOUDFLARED_VERSION,
+                    "PATH cloudflared is below minimum version; installing managed binary"
+                );
             }
         }
 
@@ -146,49 +237,65 @@ impl TunnelManager {
 
         let dest_path = dest.to_path_buf();
         tokio::task::spawn_blocking(move || -> Result<(), String> {
-            if is_tgz {
-                let decoder = flate2::read::GzDecoder::new(std::io::Cursor::new(bytes));
-                let mut archive = tar::Archive::new(decoder);
-                let mut found = false;
-                for entry in archive
-                    .entries()
-                    .map_err(|err| format!("Failed to read tarball: {}", err))?
-                {
-                    let mut entry = entry.map_err(|err| format!("Tarball entry error: {}", err))?;
-                    let entry_path = entry
-                        .path()
-                        .map_err(|err| format!("Tarball entry path error: {}", err))?
-                        .to_path_buf();
-                    let file_name = entry_path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("");
-                    if file_name == "cloudflared" {
-                        entry
-                            .unpack(&dest_path)
-                            .map_err(|err| format!("Failed to extract cloudflared: {}", err))?;
-                        found = true;
-                        break;
+            let parent = dest_path
+                .parent()
+                .ok_or_else(|| "Managed cloudflared path has no parent".to_string())?;
+            let tmp_path = parent.join(format!(".cloudflared.tmp-{}", std::process::id()));
+            let _ = std::fs::remove_file(&tmp_path);
+
+            let install_result = (|| -> Result<(), String> {
+                if is_tgz {
+                    let decoder = flate2::read::GzDecoder::new(std::io::Cursor::new(bytes));
+                    let mut archive = tar::Archive::new(decoder);
+                    let mut found = false;
+                    for entry in archive
+                        .entries()
+                        .map_err(|err| format!("Failed to read tarball: {}", err))?
+                    {
+                        let mut entry =
+                            entry.map_err(|err| format!("Tarball entry error: {}", err))?;
+                        let entry_path = entry
+                            .path()
+                            .map_err(|err| format!("Tarball entry path error: {}", err))?
+                            .to_path_buf();
+                        let file_name = entry_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("");
+                        if file_name == "cloudflared" {
+                            entry
+                                .unpack(&tmp_path)
+                                .map_err(|err| format!("Failed to extract cloudflared: {}", err))?;
+                            found = true;
+                            break;
+                        }
                     }
+                    if !found {
+                        return Err("Tarball did not contain a cloudflared binary".into());
+                    }
+                } else {
+                    std::fs::write(&tmp_path, &bytes)
+                        .map_err(|err| format!("Failed to write cloudflared: {}", err))?;
                 }
-                if !found {
-                    return Err("Tarball did not contain a cloudflared binary".into());
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mut perms = std::fs::metadata(&tmp_path)
+                        .map_err(|err| format!("stat after extract failed: {}", err))?
+                        .permissions();
+                    perms.set_mode(0o755);
+                    std::fs::set_permissions(&tmp_path, perms)
+                        .map_err(|err| format!("chmod cloudflared failed: {}", err))?;
                 }
-            } else {
-                std::fs::write(&dest_path, &bytes)
-                    .map_err(|err| format!("Failed to write cloudflared: {}", err))?;
+                std::fs::rename(&tmp_path, &dest_path)
+                    .map_err(|err| format!("Failed to atomically replace cloudflared: {}", err))?;
+                Ok(())
+            })();
+
+            if install_result.is_err() {
+                let _ = std::fs::remove_file(&tmp_path);
             }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mut perms = std::fs::metadata(&dest_path)
-                    .map_err(|err| format!("stat after extract failed: {}", err))?
-                    .permissions();
-                perms.set_mode(0o755);
-                std::fs::set_permissions(&dest_path, perms)
-                    .map_err(|err| format!("chmod cloudflared failed: {}", err))?;
-            }
-            Ok(())
+            install_result
         })
         .await
         .map_err(|err| format!("cloudflared extraction task panicked: {}", err))??;
