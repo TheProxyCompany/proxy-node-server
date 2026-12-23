@@ -4,7 +4,7 @@ use std::sync::{LazyLock, Mutex};
 use super::REPLICATED_TABLES;
 use crate::row_op::{Mutation, ProxyDbOp, Scalar};
 
-const EVENT_ONLY_WRITABLE_TABLES: &[&str] = &["app_config", "loadout_integrations"];
+const EVENT_ONLY_WRITABLE_TABLES: &[&str] = &["app_config"];
 const DELETE_ONLY_REMOTE_TABLES: &[&str] = &[
     "model_catalog",
     "compute_providers",

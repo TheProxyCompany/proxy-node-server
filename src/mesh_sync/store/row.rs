@@ -291,6 +291,8 @@ fn write_conversation(
     if !crate::mesh_sync::conversation_image::project(conn, op, order_key)? {
         return Ok(RowWrite::Unchanged);
     }
+    let id = op.row_pk();
+    crate::mesh_sync::conversation_image::preserve_local_bearer(conn, &id, &mut op.mutation)?;
     let write =
         |row: &ProxyDbOp| crate::sqlite::rows::project_row(conn, row, remote_writable_tables());
     if (single_child(conn, &signed)? || single_child(conn, op)?)

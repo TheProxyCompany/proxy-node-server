@@ -283,6 +283,11 @@ pub fn ensure_oplog_db_schema(conn: &Connection) -> Result<(), SqliteError> {
         CREATE INDEX IF NOT EXISTS {s}.idx_trellis_projection_schedule
             ON trellis_projection_failures(last_failed_at, table_name, row_pk);
 
+        CREATE TABLE IF NOT EXISTS {s}.move_creations (
+            move_id TEXT PRIMARY KEY,
+            payload BLOB NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS {s}.move_callback_fires (
             move_id          TEXT PRIMARY KEY,
             resolution_op_id BLOB NOT NULL,

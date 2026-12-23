@@ -36,6 +36,9 @@ pub fn device_local_columns(table: &str) -> &'static [&'static str] {
 }
 
 pub fn strip_device_local_columns(table: &str, columns: &mut Vec<Column>) {
+    if table == "conversations" {
+        super::conversation_image::local_bearer(columns, None);
+    }
     let local = device_local_columns(table);
     if !local.is_empty() {
         columns.retain(|col| !local.contains(&col.name.as_str()));
@@ -48,6 +51,14 @@ pub fn upsert_covered_by_newest(
     key: &[(&str, &str)],
     live: &[Column],
 ) -> Result<bool, SqliteError> {
+    let mut sanitized;
+    let live = if table == "conversations" {
+        sanitized = live.to_vec();
+        strip_device_local_columns(table, &mut sanitized);
+        sanitized.as_slice()
+    } else {
+        live
+    };
     match newest_mutation(conn, table, key)? {
         Some(Mutation::Upsert { columns: logged }) => Ok(material_image_matches(
             &logged,
@@ -125,6 +136,16 @@ pub fn emit(
         ) {
             continue;
         }
+        let mut sanitized;
+        let record = if record.table == "conversations" {
+            sanitized = record.clone();
+            if let Mutation::Upsert { columns } = &mut sanitized.mutation {
+                strip_device_local_columns(&record.table, columns);
+            }
+            &sanitized
+        } else {
+            record
+        };
         let payload = record
             .encode_bytes()
             .map_err(|e| SqliteError::Other(format!("encode proxydb op: {e}")))?;
