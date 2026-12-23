@@ -36,6 +36,10 @@ impl InferenceHttpState {
     }
 }
 
+/// Upper bound on `/inference/v1/*` request bodies (64 MiB) so oversized
+/// payloads cannot exhaust daemon memory.
+pub const MAX_INFERENCE_BODY_BYTES: usize = 64 * 1024 * 1024;
+
 pub fn router(state: Arc<InferenceHttpState>) -> Router {
     let extra = state.backend.extra_routes(Arc::clone(&state));
     Router::new()
@@ -63,7 +67,9 @@ pub fn router(state: Arc<InferenceHttpState>) -> Router {
             "/v1/models/{model_id}/status",
             get(models::get_model_status),
         )
-        .layer(axum::extract::DefaultBodyLimit::disable())
+        .layer(axum::extract::DefaultBodyLimit::max(
+            MAX_INFERENCE_BODY_BYTES,
+        ))
         .with_state(state)
         .merge(extra)
 }
