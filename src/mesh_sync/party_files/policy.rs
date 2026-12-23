@@ -85,7 +85,7 @@ impl PartyAuthorPolicy {
         let row: Option<(bool, bool)> = db
             .sqlite_conn()
             .query_row(
-                "SELECT is_local != 0, trusted != 0
+                "SELECT is_local != 0, trusted = 1
                  FROM devices WHERE device_id = ?1",
                 rusqlite::params![author],
                 |row| Ok((row.get(0)?, row.get(1)?)),
