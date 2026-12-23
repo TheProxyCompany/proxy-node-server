@@ -27,14 +27,17 @@ use thiserror::Error;
 use crate::identity::encode_hex;
 
 pub mod ask_proof;
+pub mod cimd;
 #[cfg(feature = "pull-http")]
 pub mod net;
+pub mod oidc;
 mod server;
 mod store;
 
 #[cfg(test)]
 mod tests;
 
+pub use oidc::{Jwk, JwkSet, OpenIdConfiguration, UserInfo, jwk, jwks, openid_configuration, userinfo};
 pub use server::{
     AuthorizeRequest, Issued, Progress, Refusal, Registered, Registration, RegistrationRefusal,
     ResourceMetadata, Server, ServerMetadata, TokenRefusal, TokenRequest, insufficient_scope,
@@ -70,10 +73,26 @@ pub const FAMILIES: [&str; 8] = [
     "inference",
     "moves",
 ];
+/// Standard OpenID Connect scopes supported alongside [`FAMILIES`].
+pub const OIDC_SCOPES: [&str; 3] = ["openid", "profile", "email"];
+/// Every non-purpose scope this authorization server advertises.
+pub const ALL_SCOPES: [&str; 11] = [
+    "threads",
+    "life-map-read",
+    "life-map-write",
+    "computer",
+    "mail",
+    "messages",
+    "inference",
+    "moves",
+    "openid",
+    "profile",
+    "email",
+];
 /// What an ask gets when it names no scope.
 pub const DEFAULT_SCOPE: &str = "threads";
 
-/// What a family opens, in plain words, for the ask the person sees.
+/// What a family or OIDC scope opens, in plain words, for the ask the person sees.
 pub fn family_words(family: &str) -> &'static str {
     match family {
         "threads" => "open threads with your agents and read and post in them",
@@ -84,23 +103,33 @@ pub fn family_words(family: &str) -> &'static str {
         "messages" => "read and send your messages",
         "inference" => "run your models",
         "moves" => "see and resolve your Moves",
+        "openid" => "sign you in using your Proxy identity",
+        "profile" => "read your Proxy name and handle",
+        "email" => "read your proxy.ing email address",
         _ => "",
     }
 }
 
-/// Normalize a requested scope into [`FAMILIES`] order followed by any purpose
-/// scopes (`party:<id>;...`). Unknown scope tokens are rejected.
+/// Normalize a requested scope into [`FAMILIES`] order, followed by
+/// [`OIDC_SCOPES`] order, followed by any purpose scopes (`party:<id>;...`).
+/// Requesting only OIDC scopes (for example `openid` or `openid profile email`)
+/// does not silently grant [`DEFAULT_SCOPE`]. Unknown scope tokens are rejected.
 pub fn normalize_scope(requested: Option<&str>) -> Result<String, String> {
     let requested = requested.map(str::trim).unwrap_or("");
     if requested.is_empty() {
         return Ok(DEFAULT_SCOPE.to_string());
     }
     let mut families: Vec<&str> = Vec::new();
+    let mut oidc: Vec<&str> = Vec::new();
     let mut purposes: Vec<&str> = Vec::new();
     for word in requested.split_whitespace() {
         if FAMILIES.contains(&word) {
             if !families.contains(&word) {
                 families.push(word);
+            }
+        } else if OIDC_SCOPES.contains(&word) {
+            if !oidc.contains(&word) {
+                oidc.push(word);
             }
         } else if word.contains(':') && !word.starts_with(':') {
             if !purposes.contains(&word) {
@@ -109,20 +138,23 @@ pub fn normalize_scope(requested: Option<&str>) -> Result<String, String> {
         } else {
             return Err(format!(
                 "{word} is not a scope this address has; the scopes are {}",
-                FAMILIES.join(", ")
+                ALL_SCOPES.join(", ")
             ));
         }
     }
     families.sort_by_key(|family| FAMILIES.iter().position(|known| known == family));
+    oidc.sort_by_key(|scope| OIDC_SCOPES.iter().position(|known| known == scope));
     Ok(families
         .into_iter()
+        .chain(oidc)
         .chain(purposes)
         .collect::<Vec<_>>()
         .join(" "))
 }
 
-/// The families a stored scope names. A token with no scope opens
-/// [`DEFAULT_SCOPE`] and nothing more.
+/// The path families a stored scope names. A token with no scope opens
+/// [`DEFAULT_SCOPE`] and nothing more. A token whose scope only names OIDC
+/// scopes (such as `openid`) opens no path families.
 pub fn scope_families(scope: Option<&str>) -> Vec<&'static str> {
     let scope = scope.map(str::trim).filter(|scope| !scope.is_empty());
     let words: Vec<&str> = match scope {
@@ -136,17 +168,39 @@ pub fn scope_families(scope: Option<&str>) -> Vec<&'static str> {
         .collect()
 }
 
+/// The OpenID Connect scopes a stored scope names (`openid`, `profile`, `email`).
+pub fn scope_oidc(scope: Option<&str>) -> Vec<&'static str> {
+    let Some(scope) = scope.map(str::trim).filter(|scope| !scope.is_empty()) else {
+        return Vec::new();
+    };
+    let words: Vec<&str> = scope.split_whitespace().collect();
+    OIDC_SCOPES
+        .iter()
+        .copied()
+        .filter(|known| words.contains(known))
+        .collect()
+}
+
+/// Whether a stored scope grants the `openid` scope.
+pub fn scope_has_openid(scope: Option<&str>) -> bool {
+    scope_oidc(scope).contains(&"openid")
+}
+
 /// Whether a stored scope opens `family`.
 pub fn scope_opens(scope: Option<&str>, family: &str) -> bool {
     scope_families(scope).contains(&family)
 }
 
-/// Whether a scope names a purpose (`party:<id>;...`) and no family.
+/// Whether a scope names a purpose (`party:<id>;...`) and no family or OIDC scope.
 pub fn scope_is_purpose_only(scope: &str) -> bool {
     let mut words = scope.split_whitespace().peekable();
     words.peek().is_some()
-        && words
-            .all(|word| !FAMILIES.contains(&word) && word.contains(':') && !word.starts_with(':'))
+        && words.all(|word| {
+            !FAMILIES.contains(&word)
+                && !OIDC_SCOPES.contains(&word)
+                && word.contains(':')
+                && !word.starts_with(':')
+        })
 }
 
 /// When a token issued at `now` for `scope` runs out.
@@ -239,6 +293,8 @@ pub struct Ask {
     pub redirect_uri: String,
     pub scope: Option<String>,
     pub state: Option<String>,
+    #[serde(default)]
+    pub nonce: Option<String>,
     pub code_challenge: String,
     pub asked_at: u64,
     pub code: Option<String>,
