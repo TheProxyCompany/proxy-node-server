@@ -41,6 +41,20 @@ impl DirectImport {
         }
     }
 
+    pub fn loadout_bytes(data_root: &Path, relative: PathBuf, bytes: &[u8], mode: u32) -> Self {
+        let root_canon = data_root
+            .canonicalize()
+            .unwrap_or_else(|_| data_root.to_path_buf());
+        let mut hash = DefaultHasher::new();
+        bytes.hash(&mut hash);
+        #[cfg(unix)]
+        ((mode & 0o644).max(0o600)).hash(&mut hash);
+        Self {
+            key: root_canon.join(relative),
+            hash: Some(hash.finish()),
+        }
+    }
+
     pub fn commit(self) {
         if let Some(hash) = self.hash {
             record_hash(self.key, hash);
@@ -140,7 +154,7 @@ pub struct DataRootWatcher {
     shutdown: Arc<Notify>,
     done: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     handle: tokio::task::JoinHandle<()>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[allow(dead_code)]
     ready: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
 }
@@ -158,11 +172,11 @@ impl DataRootWatcher {
         let shutdown = Arc::new(Notify::new());
         let loop_shutdown = Arc::clone(&shutdown);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         let ready_tx = None;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         let ready_tx = Some(ready_tx);
         let handle = runtime.spawn(async move {
             run(
@@ -180,12 +194,12 @@ impl DataRootWatcher {
             shutdown,
             done: Mutex::new(Some(done_rx)),
             handle,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             ready: Mutex::new(Some(ready_rx)),
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn wait_until_ready(&self) {
         let ready = self
             .ready
@@ -244,7 +258,7 @@ pub(crate) async fn run(
     let mut watch_dirs = Vec::with_capacity(dirs.len());
     for dir in &dirs {
         match fs::create_dir_all(dir) {
-            Ok(()) => watch_dirs.push(dir.clone()),
+            Ok(()) => watch_dirs.push(dir.canonicalize().unwrap_or_else(|_| dir.clone())),
             Err(error) => {
                 tracing::warn!(
                     dir = %dir.display(),
@@ -330,12 +344,13 @@ pub(crate) async fn run(
             _ = shutdown.notified() => break,
             maybe_event = rx.recv() => {
                 let Some(event) = maybe_event else { break };
-                if ignorable(&event.kind) {
+                if matches!(event.kind, EventKind::Access(_)) {
                     continue;
                 }
                 let now = Instant::now();
                 for path in &event.paths {
-                    if let Some(target) = classify(&data_root, path) {
+                    if let Some(target) = classify(&data_root, path)
+                        && (!matches!(event.kind, EventKind::Modify(ModifyKind::Metadata(_))) || matches!(target, SyncTarget::Agents | SyncTarget::AgentIdentity { .. } | SyncTarget::Loadout(_))) {
                         debouncer.note(target, now);
                     }
                 }

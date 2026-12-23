@@ -31,7 +31,16 @@ pub fn parse_content_ref(reference: &str) -> Option<(String, String)> {
 }
 
 pub fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+    read_regular_file_in_range(path, 1, max_bytes)
+}
+
+pub(crate) fn read_regular_file_in_range(
+    path: &Path,
+    min_bytes: usize,
+    max_bytes: usize,
+) -> io::Result<Vec<u8>> {
     let max = max_bytes.min(MAX_CONTENT_BLOB_BYTES) as u64;
+    let allowed = min_bytes as u64..=max;
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -41,15 +50,15 @@ pub fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> io::Result<Ve
     }
     let file = options.open(path)?;
     let meta = file.metadata()?;
-    if !meta.is_file() || !(1..=max).contains(&meta.len()) {
+    if !meta.is_file() || !allowed.contains(&meta.len()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "expected a nonempty regular file within the size limit",
+            "expected a regular file within the size limits",
         ));
     }
     let mut bytes = Vec::with_capacity(meta.len() as usize);
     file.take(max + 1).read_to_end(&mut bytes)?;
-    if !(1..=max).contains(&(bytes.len() as u64)) {
+    if !allowed.contains(&(bytes.len() as u64)) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "content size outside limit",

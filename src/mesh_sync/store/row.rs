@@ -268,11 +268,18 @@ pub(super) fn write_row_if_newer(
         remote_writable_tables(),
     )?;
     if applied == RowWrite::Changed
-        && op.table == "party_files"
-        && let Some((party_id, path)) = op.row_pk().split_once('\u{1f}')
+        && matches!(op.table.as_str(), "party_files" | "agent_files")
+        && let Some((owner_id, path)) = op.row_pk().split_once('\u{1f}')
     {
         let is_delete = matches!(&op.mutation, Mutation::Delete);
-        host.on_party_file_written_in_txn(conn, party_id, path, is_delete)?;
+        if op.table == "party_files" {
+            host.on_party_file_written_in_txn(conn, owner_id, path, is_delete)?;
+        } else {
+            host.on_agent_file_written_in_txn(conn, owner_id, path, is_delete)?;
+        }
+    }
+    if applied == RowWrite::Changed && op.table == "agents" {
+        host.on_agent_row_written_in_txn(conn, &op.row_pk())?;
     }
     Ok(applied)
 }

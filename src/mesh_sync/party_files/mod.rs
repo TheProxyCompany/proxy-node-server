@@ -76,21 +76,21 @@ mod policy;
 pub use materialize::materialize;
 pub use materialize::{
     clear_path_tombstone_in_txn, clear_tombstone_in_txn, local_unix_nanos,
-    stamp_path_tombstone_in_txn, stamp_tombstone_if_empty_in_txn, stamp_tombstone_in_txn,
-    try_materialize,
+    metadata_latest_unix_nanos, stamp_path_tombstone_in_txn, stamp_tombstone_if_empty_in_txn,
+    stamp_tombstone_in_txn, try_materialize,
 };
 pub use targeting::{
     ALWAYS_ON, ConversationOwner, FireTarget, RunOwner, WATERFALL, always_on_falls_to_this_mac,
     conversation_owner, conversation_owner_from_metadata, conversation_run_owner,
     definition_device_spec, device_label, fire_target, fire_target_for_device, fired_by_hand,
-    is_always_on, is_peer_linked, is_waterfall, local_device_hex, local_fire_skip_reason,
-    party_owner, remote_owner_for_conversation, resolve_device, resolve_waterfall_device,
-    run_owner_for_stamp, should_fire_locally,
+    is_always_on, is_local_device_id, is_peer_linked, is_waterfall, local_device_hex,
+    local_fire_skip_reason, party_owner, remote_owner_for_conversation, resolve_device,
+    resolve_waterfall_device, run_owner_for_stamp, should_fire_locally,
 };
 
 use rusqlite::OptionalExtension;
 
-pub(in crate::mesh_sync) use policy::AuthorVerdict;
+pub use policy::AuthorVerdict;
 pub use policy::PartyAuthorPolicy;
 
 /// The newest logged op covering one `party_files` row, as
