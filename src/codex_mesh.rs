@@ -310,7 +310,8 @@ use auth::TOKEN_REFRESH_SKEW_SECS;
 pub use auth::{
     CodexCredentialsStoreMode, CodexOAuthToken, CodexRefreshCoordinator, has_live_codex_oauth,
     parse_codex_auth_json, read_codex_credentials_store_mode,
-    read_codex_oauth_token_with_keychain_reader, read_local_codex_oauth_token, resolve_codex_home,
+    read_codex_oauth_token_with_keychain_reader, read_local_codex_oauth_token,
+    refresh_local_codex_oauth_token, resolve_codex_home, shared_codex_refresh_coordinator,
 };
 
 pub async fn forward_codex_responses_upstream<F>(
