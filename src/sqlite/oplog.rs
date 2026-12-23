@@ -460,6 +460,151 @@ pub fn newest_op_in_store(
     .map_err(|e| GCError::Other(format!("oplog newest_op_in_store: {e}")))
 }
 
+/// Read up to `limit` applied ops for one app document (`store_id = "app.<namespace>"`,
+/// `table_name = doc_id`) strictly after `after`, ordered by `(hlc, device_id, op_id)`.
+/// Rides `idx_oplog_app_doc` for fast per-doc catch-up reads.
+pub fn doc_since(
+    conn: &rusqlite::Connection,
+    store_id: &str,
+    doc_id: &str,
+    after: Option<OrderKey>,
+    limit: usize,
+) -> Result<Vec<(OrderKey, SignedOp, Vec<u8>)>, GCError> {
+    let (after_hlc, after_device, after_op_id) = match after {
+        Some(key) => (
+            key.hlc.0 as i64,
+            key.device.as_bytes().to_vec(),
+            key.op_id.as_bytes().to_vec(),
+        ),
+        None => (-1i64, Vec::new(), Vec::new()),
+    };
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT hlc, device_id, op_id, envelope
+             FROM oplog_db.oplog
+             WHERE store_id = ?1
+               AND table_name = ?2
+               AND store_id >= 'app.' AND store_id < 'app/'
+               AND applied = 1
+               AND (hlc, device_id, op_id) > (?3, ?4, ?5)
+             ORDER BY hlc ASC, device_id ASC, op_id ASC
+             LIMIT ?6",
+        )
+        .map_err(|e| GCError::Other(format!("oplog doc_since prepare: {e}")))?;
+    let rows = stmt
+        .query_map(
+            params![
+                store_id,
+                doc_id,
+                after_hlc,
+                after_device,
+                after_op_id,
+                limit as i64,
+            ],
+            |row| {
+                let key = order_key_from_row(row)?;
+                let envelope: Vec<u8> = row.get(3)?;
+                Ok((key, envelope))
+            },
+        )
+        .map_err(|e| GCError::Other(format!("oplog doc_since query: {e}")))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (key, envelope) = row.map_err(|e| GCError::Other(format!("oplog doc_since row: {e}")))?;
+        let op = SignedOp::from_bytes(&envelope)
+            .map_err(|e| GCError::Other(format!("oplog doc_since decode: {e}")))?;
+        out.push((key, op, envelope));
+    }
+    Ok(out)
+}
+
+/// Latest applied order key for one app document (`store_id`, `doc_id`).
+pub fn doc_head(
+    conn: &rusqlite::Connection,
+    store_id: &str,
+    doc_id: &str,
+) -> Result<Option<OrderKey>, GCError> {
+    conn.prepare_cached(
+        "SELECT hlc, device_id, op_id
+         FROM oplog_db.oplog
+         WHERE store_id = ?1
+           AND table_name = ?2
+           AND store_id >= 'app.' AND store_id < 'app/'
+           AND applied = 1
+         ORDER BY hlc DESC, device_id DESC, op_id DESC
+         LIMIT 1",
+    )
+    .and_then(|mut stmt| {
+        stmt.query_row(params![store_id, doc_id], order_key_from_row)
+            .optional()
+    })
+    .map_err(|e| GCError::Other(format!("oplog doc_head: {e}")))
+}
+
+/// Record or advance the pinned checkpoint op for `(store_id, doc_id)`.
+/// Keeps whichever checkpoint has the higher `(hlc, device_id, op_id)` order key.
+pub fn record_app_checkpoint(
+    conn: &rusqlite::Connection,
+    store_id: &str,
+    doc_id: &str,
+    op: &SignedOp,
+) -> Result<(), GCError> {
+    conn.prepare_cached(
+        "INSERT INTO oplog_db.app_oplog_checkpoints
+            (store_id, doc_id, op_id, hlc, device_id, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, CAST(strftime('%s', 'now') AS INTEGER))
+         ON CONFLICT(store_id, doc_id) DO UPDATE SET
+            op_id = excluded.op_id,
+            hlc = excluded.hlc,
+            device_id = excluded.device_id,
+            updated_at = excluded.updated_at
+         WHERE (excluded.hlc, excluded.device_id, excluded.op_id)
+             > (app_oplog_checkpoints.hlc, app_oplog_checkpoints.device_id, app_oplog_checkpoints.op_id)",
+    )
+    .and_then(|mut stmt| {
+        stmt.execute(params![
+            store_id,
+            doc_id,
+            op.id.as_bytes().as_slice(),
+            op.body.hlc.0 as i64,
+            op.body.device.as_bytes().as_slice(),
+        ])
+    })
+    .map_err(|e| GCError::Other(format!("oplog record_app_checkpoint: {e}")))?;
+    Ok(())
+}
+
+/// Return the latest pinned checkpoint op for `(store_id, doc_id)`, if any.
+pub fn latest_app_checkpoint(
+    conn: &rusqlite::Connection,
+    store_id: &str,
+    doc_id: &str,
+) -> Result<Option<(OrderKey, SignedOp, Vec<u8>)>, GCError> {
+    let row: Option<(OrderKey, Vec<u8>)> = conn
+        .prepare_cached(
+            "SELECT c.hlc, c.device_id, c.op_id, o.envelope
+             FROM oplog_db.app_oplog_checkpoints AS c
+             JOIN oplog_db.oplog AS o ON o.op_id = c.op_id
+             WHERE c.store_id = ?1 AND c.doc_id = ?2
+             LIMIT 1",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_row(params![store_id, doc_id], |row| {
+                let key = order_key_from_row(row)?;
+                let envelope: Vec<u8> = row.get(3)?;
+                Ok((key, envelope))
+            })
+            .optional()
+        })
+        .map_err(|e| GCError::Other(format!("oplog latest_app_checkpoint: {e}")))?;
+    let Some((key, envelope)) = row else {
+        return Ok(None);
+    };
+    let op = SignedOp::from_bytes(&envelope)
+        .map_err(|e| GCError::Other(format!("oplog latest_app_checkpoint decode: {e}")))?;
+    Ok(Some((key, op, envelope)))
+}
+
 /// Batched [`newest_op_in_store`] (exclude-nothing form): the newest applied
 /// op's payload for every `row_pk` in the set, keyed by `row_pk`. Rows with no
 /// applied op are absent from the map. One window-function query per chunk of

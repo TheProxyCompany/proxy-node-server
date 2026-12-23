@@ -137,7 +137,7 @@ pub struct ServerMetadata {
     pub code_challenge_methods_supported: [&'static str; 1],
     pub token_endpoint_auth_methods_supported: [&'static str; 1],
     pub revocation_endpoint_auth_methods_supported: [&'static str; 1],
-    pub scopes_supported: [&'static str; 8],
+    pub scopes_supported: [&'static str; FAMILIES.len()],
 }
 
 /// RFC 9728 protected resource metadata.
@@ -146,7 +146,7 @@ pub struct ResourceMetadata {
     pub resource: String,
     pub authorization_servers: [String; 1],
     pub bearer_methods_supported: [&'static str; 1],
-    pub scopes_supported: [&'static str; 8],
+    pub scopes_supported: [&'static str; FAMILIES.len()],
 }
 
 pub fn server_metadata(issuer: &str) -> ServerMetadata {
