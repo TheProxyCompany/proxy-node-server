@@ -35,31 +35,45 @@
 <script>
 (function () {
   var agent = { id: document.body.dataset.agentId, name: document.body.dataset.agentName };
-  // This page is the client's redirect: the address sends the person back
-  // here with the code once they have let it in.
   var page = location.origin + location.pathname;
   var keys = {
     bearer: "proxy.web.bearer",
     device: "proxy.web.device",
     client: "proxy.web.client:" + location.pathname,
     pkce: "proxy.web.pkce",
-    thread: "proxy.web.thread:" + location.pathname
+    thread: "proxy.web.direct-thread:" + location.pathname
   };
   var bearer = null;
-  // The Mac that minted the bearer, the only one that admits it. The router
-  // names it on the token answer, and every client API call is pinned to it
-  // with x-proxy-target-device, so on an address with more than one Mac a
-  // call never reaches another Mac and its 401. Absent when the page is
-  // reached without the router.
+  // Route the bearer back to the Mac that minted it.
   var device = null;
   var thread = null;
   var polling = null;
+  var epoch = 0, opening, inflight;
+  var afterEdit, rows, deferred, deliveryError, statusNote;
+  var offlineNote = "Your Proxy is offline. Open Proxy on that Mac; this page keeps trying.";
+
+  function resetChat() {
+    epoch++;
+    clearTimeout(polling);
+    opening = inflight = null;
+    afterEdit = null;
+    deliveryError = statusNote = "";
+    rows = new Map();
+    deferred = new Map();
+    $("messages").replaceChildren();
+    $("draft").value = "";
+    $("send").disabled = false;
+  }
 
   function $(id) { return document.getElementById(id); }
   function read(area, key) { try { return area.getItem(key); } catch (e) { return null; } }
   function write(area, key, value) { try { area.setItem(key, value); } catch (e) {} }
   function remove(area, key) { try { area.removeItem(key); } catch (e) {} }
   function note(id, text) { $(id).textContent = text || ""; }
+  function chatStatus(text) {
+    statusNote = text;
+    note("chat-note", deliveryError || statusNote);
+  }
   function show(section) {
     $("signin").hidden = section !== "signin";
     $("chat").hidden = section !== "chat";
@@ -70,8 +84,6 @@
       return body;
     });
   }
-
-  // --- Sign in with your Proxy: the address's own OAuth flow, in this browser ---
 
   function base64url(bytes) {
     var text = "";
@@ -175,8 +187,7 @@
     remove(localStorage, keys.device);
     remove(sessionStorage, keys.thread);
     thread = null;
-    if (polling) clearTimeout(polling);
-    $("messages").textContent = "";
+    resetChat();
     note("signin-note", "");
     $("signin-button").disabled = false;
     show("signin");
@@ -194,8 +205,6 @@
     }
   }
 
-  // --- The chat: the client API at this address, with the bearer ---
-
   function pinned(headers) {
     if (device) headers["x-proxy-target-device"] = device;
     return headers;
@@ -205,17 +214,22 @@
   // Retry reads once on refusal or an offline Mac. A failed write may
   // already have been accepted, so sending it again could run a turn twice.
   function api(path, init, retried) {
+    var at = epoch;
     init = init || {};
     var method = (init.method || "GET").toUpperCase();
     var readOnly = method === "GET" || method === "HEAD";
     init.headers = pinned(Object.assign({ authorization: "Bearer " + bearer, accept: "application/json" }, init.headers || {}));
     return fetch("/client/v1" + path, init).then(function (response) {
+      if (epoch !== at) throw new Error("signed out");
       var refused = response.status === 401 || response.status === 403;
       var offline = response.status === 502 || response.status === 503;
       if (readOnly && (refused || offline) && !retried) {
-        note("chat-note", "Reconnecting…");
-        return later(1500).then(function () { return api(path, init, true); }).then(function (data) {
-          note("chat-note", "");
+        chatStatus("Reconnecting…");
+        return later(1500).then(function () {
+          if (epoch !== at) throw new Error("signed out");
+          return api(path, init, true);
+        }).then(function (data) {
+          if (epoch === at) chatStatus("");
           return data;
         });
       }
@@ -226,7 +240,7 @@
       }
       if (offline) {
         if (!readOnly) throw new Error("The request may have gone through. Check the conversation before sending again.");
-        note("chat-note", "Your Proxy is offline. Open Proxy on that Mac; this page keeps trying.");
+        chatStatus(offlineNote);
         throw new Error("your Proxy is offline");
       }
       return response.json().then(function (body) {
@@ -237,85 +251,177 @@
   }
 
   function openChat() {
+    resetChat();
     bearer = read(localStorage, keys.bearer);
     device = read(localStorage, keys.device);
     thread = read(sessionStorage, keys.thread);
     show("chat");
-    note("chat-note", "");
+    chatStatus("");
     $("draft").focus();
     if (thread) poll();
   }
 
-  // Each visit is a direct thread with the agent, opened on the first
-  // message, that the app shows.
   function ensureThread() {
     if (thread) return Promise.resolve(thread);
-    return api("/threads", {
+    if (opening) return opening;
+    var at = epoch;
+    opening = api("/threads", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ title: agent.name + " on the web", participant: { agent_id: agent.id }, worksite: "none" })
+      body: JSON.stringify({ kind: "direct", title: agent.name + " on the web", participant: { agent_id: agent.id }, worksite: "none" })
     }).then(function (opened) {
+      if (at !== epoch || !bearer) throw new Error("signed out");
       thread = opened.id;
       write(sessionStorage, keys.thread, thread);
       return thread;
-    });
+    }).finally(function () { if (at === epoch) opening = null; });
+    return opening;
   }
 
   function send(text) {
+    if ($("send").disabled) return;
+    var at = epoch;
+    deliveryError = "";
+    chatStatus(statusNote);
     $("send").disabled = true;
     ensureThread().then(function (id) {
+      if (epoch !== at) return;
       return api("/threads/" + id + "/messages", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ content: text })
       });
     }).then(function () {
+      if (epoch !== at) return;
       $("draft").value = "";
-      poll();
     }).catch(function (error) {
-      if (error.message !== "signed out") note("chat-note", "Could not confirm delivery: " + error.message);
+      if (at !== epoch) return;
+      deliveryError = "Could not confirm delivery: " + error.message;
+      chatStatus(statusNote);
     }).then(function () {
+      if (at !== epoch) return;
       $("send").disabled = false;
+      if (thread) poll();
     });
   }
 
-  function refresh() {
-    return api("/threads/" + thread + "/messages?limit=200").then(function (page) {
-      render(Array.isArray(page.items) ? page.items : []);
-    });
+  // Keep a position even for hidden items: an edit can make one visible.
+  function renderItem(item, edited) {
+    var row = rows.get(item.id);
+    if (row && (row.sequenceNumber !== item.sequence_number || row.sequenceId !== item.sequence_item_id)) {
+      row.remove();
+      rows.delete(item.id);
+      row = null;
+    }
+    if (!row) {
+      var list = $("messages"), previous = list.lastChild;
+      if (edited && (!previous || advanced(item.sequence_number, item.sequence_item_id, previous.sequenceNumber, previous.sequenceId))) return;
+      while (previous && advanced(previous.sequenceNumber, previous.sequenceId, item.sequence_number, item.sequence_item_id)) {
+        previous = previous.previousSibling;
+      }
+      row = document.createTextNode("");
+      list.insertBefore(row, previous ? previous.nextSibling : list.firstChild);
+    }
+    var said = (item.item_type === "message" || item.item_type === undefined) &&
+      (item.role === "user" || item.role === "assistant") &&
+      typeof item.content === "string" && item.content.trim();
+    if (said) {
+      if (row.nodeType !== 1) {
+        var entry = document.createElement("li");
+        entry.append(document.createElement("span"), document.createElement("p"));
+        entry.firstChild.className = "who";
+        row.replaceWith(entry);
+        row = entry;
+      }
+      row.className = item.role;
+      row.firstChild.textContent = item.role === "user" ? "You" : (item.author_display_name || agent.name);
+      row.lastChild.textContent = said;
+    } else if (row.nodeType === 1) {
+      var placeholder = document.createTextNode("");
+      row.replaceWith(placeholder);
+      row = placeholder;
+    }
+    row.sequenceNumber = item.sequence_number;
+    row.sequenceId = item.sequence_item_id;
+    rows.set(item.id, row);
   }
 
-  // Quick while the agent is working, slow once the thread is idle.
-  function poll() {
-    if (polling) clearTimeout(polling);
-    if (!thread || !bearer) return;
-    Promise.all([refresh(), api("/threads/" + thread + "/queue-idle")]).then(function (both) {
-      var idle = both[1].idle === true;
-      note("chat-note", idle ? "" : agent.name + " is thinking…");
-      polling = setTimeout(poll, idle ? 6000 : 1500);
-    }).catch(function (error) {
-      if (error.message !== "signed out") polling = setTimeout(poll, 6000);
-    });
+  function advanced(next, nextId, after, id) {
+    return Number.isSafeInteger(next) && (next > after || (next === after && !!nextId && (!id || nextId > id)));
   }
 
-  function render(items) {
+  async function refresh(at) {
+    var path = "/threads/" + thread + "/messages?";
     var list = $("messages");
-    list.textContent = "";
-    items.forEach(function (item) {
-      var said = (item.item_type === "message" || item.item_type === undefined) && typeof item.content === "string" && item.content.trim();
-      if (!said || (item.role !== "user" && item.role !== "assistant")) return;
-      var entry = document.createElement("li");
-      entry.className = item.role;
-      var who = document.createElement("span");
-      who.className = "who";
-      who.textContent = item.role === "user" ? "You" : (item.author_display_name || agent.name);
-      var text = document.createElement("p");
-      text.textContent = item.content.trim();
-      entry.appendChild(who);
-      entry.appendChild(text);
-      list.appendChild(entry);
-    });
-    if (items.length) window.scrollTo(0, document.body.scrollHeight);
+    for (var pages = 0; pages < 100; pages++) {
+      var tail = list.lastChild;
+      var after = tail ? tail.sequenceNumber : 0, id = tail && tail.sequenceId;
+      var query = new URLSearchParams({ limit: 200, after: after });
+      if (id) query.set("after_id", id);
+      if (afterEdit !== null) query.set("after_edit", afterEdit);
+      var page = await api(path + query);
+      if (at !== epoch) return;
+      var edits = page.edits, moreEdits = false;
+      if (edits) {
+        for (var removed of edits.deleted || []) {
+          var row = rows.get(removed);
+          if (row) row.remove();
+          rows.delete(removed);
+          deferred.delete(removed);
+        }
+        for (var edit of edits.items) {
+          if (rows.has(edit.id)) renderItem(edit, true);
+          else deferred.set(edit.id, edit);
+        }
+        moreEdits = edits.has_more && edits.cursor > afterEdit;
+        afterEdit = edits.cursor;
+      } else afterEdit = Number.isSafeInteger(page.edit_cursor) ? page.edit_cursor : 0;
+      // Finish the edit drain before unseen rows can become rewind anchors.
+      if (moreEdits) continue;
+      if (tail && (!list.lastChild || list.lastChild.sequenceId !== id || list.lastChild.sequenceNumber !== after)) continue;
+      if (page.latest_cursor < after) { rows.clear(); deferred.clear(); list.replaceChildren(); afterEdit = null; continue; }
+      for (var late of deferred.values()) renderItem(late, true);
+      deferred.clear();
+      for (var item of page.items) renderItem(item, false);
+      if (page.items.length) window.scrollTo(0, document.body.scrollHeight);
+      if (!page.has_more || !page.items.length) return;
+      var moved = list.lastChild;
+      if (!advanced(page.next_cursor, page.next_cursor_id, after, id) || !moved || !advanced(moved.sequenceNumber, moved.sequenceId, after, id)) return;
+    }
+  }
+
+  // A send during a read needs another pass before the timer starts.
+  async function poll() {
+    clearTimeout(polling);
+    if (!thread || !bearer) return;
+    if (inflight) { inflight.dirty = true; return inflight.promise; }
+    var at = epoch, state = { dirty: false };
+    inflight = state;
+    state.promise = (async function () {
+      var delay = 6000;
+      try {
+        do {
+          state.dirty = false;
+          await refresh(at);
+          if (at !== epoch) return;
+          chatStatus("");
+          if (state.dirty) continue;
+          var queue = await api("/threads/" + thread + "/queue-idle");
+          if (at !== epoch) return;
+          delay = queue.idle ? 6000 : 1500;
+          chatStatus(queue.idle ? "" : agent.name + " is thinking…");
+        } while (state.dirty);
+      } catch (error) {
+        if (at === epoch && error instanceof TypeError) chatStatus(offlineNote);
+        delay = state.dirty ? 0 : 6000;
+      } finally {
+        if (inflight === state) {
+          inflight = null;
+          polling = setTimeout(poll, delay);
+        }
+      }
+    })();
+    return state.promise;
   }
 
   $("signin-button").addEventListener("click", signIn);
