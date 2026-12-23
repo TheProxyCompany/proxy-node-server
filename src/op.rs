@@ -136,6 +136,20 @@ pub struct SignedOp {
 }
 
 impl SignedOp {
+    pub(crate) fn max_encoded_size(store: &str, payload: &[u8]) -> Result<usize, OpError> {
+        Ok(postcard::experimental::serialized_size(&EnvelopeRepr {
+            body: BodyRepr {
+                v: ENVELOPE_VERSION,
+                hlc: Hlc(u64::MAX),
+                device: [0; 32],
+                store,
+                payload,
+            },
+            sig: &[0; 64],
+            id: &[0; 32],
+        })?)
+    }
+
     /// Stamp `body.device` with `identity`'s device id, canonically encode the
     /// body, sign it under [`SIGNING_CONTEXT`] (normalized to low-S), and
     /// content-address the body.

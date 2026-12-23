@@ -29,6 +29,7 @@ impl<H: RowSyncHost> NodeRowStore<H> {
             return Ok(false);
         }
         let decoded = ProxyDbOp::decode(&op.body.payload)?;
+        super::sharing::admit(&self.db, op, &decoded)?;
         if !super::row::admits(&self.db, &decoded)? {
             return Ok(false);
         }
@@ -46,6 +47,7 @@ impl<H: RowSyncHost> NodeRowStore<H> {
             SLOW_REMOTE_STAGE_BUDGET,
             || {
                 let conn = self.db.sqlite_conn();
+                super::sharing::admit(&self.db, op, &decoded)?;
                 if remote_op_is_complete(conn, &op.id)? {
                     return Ok(false);
                 }

@@ -218,7 +218,11 @@ fn reconcile_row_page(
     }
 
     let (table, key_cols) = REPLICATED_TABLES[cursor.table_index];
-    let keys = table_key_page(conn, table, key_cols, &cursor.after, CHUNK_ROWS)?;
+    let keys = if super::store::sharing::protected(table) {
+        Vec::new()
+    } else {
+        table_key_page(conn, table, key_cols, &cursor.after, CHUNK_ROWS)?
+    };
     if keys.is_empty() {
         let mut next = cursor.clone();
         next.table_index += 1;

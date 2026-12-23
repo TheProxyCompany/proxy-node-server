@@ -5,7 +5,7 @@ use rand_core::{OsRng, RngCore};
 
 use crate::mcp_protocol::{MCP_PROTOCOL_VERSION, ToolCaller, ToolGrant};
 use crate::net::gate::{AddressCaller, TunnelPrincipal};
-use crate::oauth::ask_proof::PartyScope;
+use crate::oauth::{ask_proof::party_scope_of, life_map::LifeMapScope};
 
 use super::super::{
     HARNESS_TOOL_POLICY_HEADER, HARNESS_TOOL_POLICY_SEAT, HARNESS_TOOL_POLICY_WRITER,
@@ -105,7 +105,12 @@ fn tunnel_grant(principal: Option<&TunnelPrincipal>) -> ToolGrant {
     match principal {
         None | Some(TunnelPrincipal::Account) => ToolGrant::Full,
         Some(TunnelPrincipal::OAuth { scope }) => match scope.as_deref() {
-            Some(scope) if PartyScope::parse(scope).is_some() => ToolGrant::Nothing,
+            scope
+                if party_scope_of(scope).is_some()
+                    || !matches!(LifeMapScope::read(scope), Ok(None)) =>
+            {
+                ToolGrant::Nothing
+            }
             _ => ToolGrant::Seat,
         },
     }

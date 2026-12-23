@@ -60,6 +60,11 @@ impl<H: RowSyncHost> Store for NodeRowStore<H> {
     }
 
     fn apply(&mut self, ctx: OpContext<'_>, op: ProxyDbOp) -> Result<(), SqliteError> {
+        if super::sharing::protected(&op.table) {
+            return Err(SqliteError::InvalidArgument(
+                "Sharing decisions require the signed envelope".into(),
+            ));
+        }
         if !admits(&self.db, &op)? {
             return Ok(());
         }

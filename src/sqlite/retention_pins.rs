@@ -215,6 +215,14 @@ pub(crate) fn is_candidate_pinned(
     row_pk: &str,
 ) -> Result<bool, GCError> {
     let tables = &pins.tables;
+    if store == "proxydb"
+        && matches!(
+            table,
+            "lifemap_channels" | "life_map_audience" | "lifemap_heads"
+        )
+    {
+        return Ok(true);
+    }
     if pins.has_edges
         && conn
             .prepare_cached(
@@ -297,6 +305,13 @@ pub(crate) fn is_candidate_pinned(
 /// SQLite never materializes a full-table `LIST SUBQUERY` bloom filter.
 pub(crate) fn chunk_pin_clauses(tables: &PinTables, alias: &str, on_oplog: bool) -> String {
     let mut clauses = Vec::new();
+    if on_oplog {
+        clauses.push(format!(
+            "NOT ({alias}.store_id = 'proxydb' AND {alias}.table_name IN ('lifemap_channels','life_map_audience','lifemap_heads'))"
+        ));
+    } else {
+        clauses.push(format!("NOT EXISTS (SELECT 1 FROM oplog_db.oplog AS grant_op WHERE grant_op.op_id = {alias}.op_id AND grant_op.store_id = 'proxydb' AND grant_op.table_name IN ('lifemap_channels','life_map_audience','lifemap_heads'))"));
+    }
     if on_oplog {
         clauses.push(format!("{alias}.applied = 1"));
     } else {
