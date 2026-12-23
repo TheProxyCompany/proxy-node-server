@@ -74,7 +74,7 @@ impl InferenceError {
             status,
             error_type,
             code,
-            message: message.unwrap_or(body),
+            message: message.unwrap_or_else(|| summarize_fallback_error_body(&body)),
         }
     }
 
@@ -377,5 +377,186 @@ pub fn no_api_key_or_credits_detail(missing: &str, has_credits_identity: bool) -
             "this Mac has no {missing} key, and no proxy.ing address is authorized on this Mac. \
              Add the key in Proxy's Keys section on this Mac, or claim or authorize your proxy.ing address to use Proxy Credits"
         )
+    }
+}
+
+/// Summarize a non-JSON provider/gateway error body so raw multi-kilobyte HTML
+/// pages (such as Cloudflare WAF 403 or reverse-proxy 502/503 responses) never
+/// flood structured logs or UI error messages.
+fn summarize_fallback_error_body(body: &str) -> String {
+    let trimmed = body.trim();
+    if looks_like_html(trimmed) {
+        let title = extract_html_tag_text(trimmed, "title");
+        let heading = extract_html_tag_text(trimmed, "h1");
+        let summary = match (title, heading) {
+            (Some(title), Some(heading))
+                if !title
+                    .to_ascii_lowercase()
+                    .contains(&heading.to_ascii_lowercase()) =>
+            {
+                format!("HTML error page: {title} ({heading})")
+            }
+            (Some(title), _) => format!("HTML error page: {title}"),
+            (None, Some(heading)) => format!("HTML error page: {heading}"),
+            (None, None) => "HTML error response".to_string(),
+        };
+        return truncate_error_text(&summary, PROVIDER_ERROR_DETAIL_MAX_CHARS);
+    }
+
+    if !body.contains(['\n', '\r']) && body.chars().count() <= PROVIDER_ERROR_DETAIL_MAX_CHARS {
+        return body.to_string();
+    }
+
+    let collapsed = collapse_whitespace(trimmed);
+    truncate_error_text(&collapsed, PROVIDER_ERROR_DETAIL_MAX_CHARS)
+}
+
+fn looks_like_html(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("<!doctype html")
+        || lower.starts_with("<html")
+        || (lower.starts_with('<') && (lower.contains("</html>") || lower.contains("<title")))
+}
+
+fn extract_html_tag_text(html: &str, tag: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let open_prefix = format!("<{tag}");
+    let mut search_from = 0usize;
+    let open_end = loop {
+        let rel = lower.get(search_from..)?.find(&open_prefix)?;
+        let tag_start = search_from + rel;
+        let after_name = tag_start + open_prefix.len();
+        let next_byte = lower.as_bytes().get(after_name).copied();
+        if matches!(next_byte, Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/')) {
+            let gt_rel = lower.get(after_name..)?.find('>')?;
+            break after_name + gt_rel + 1;
+        }
+        search_from = after_name;
+    };
+    let close_tag = format!("</{tag}");
+    let close_rel = lower.get(open_end..)?.find(&close_tag)?;
+    let inner = &html[open_end..open_end + close_rel];
+    let stripped = strip_html_tags(inner);
+    let collapsed = collapse_whitespace(&stripped);
+    (!collapsed.is_empty()).then_some(collapsed)
+}
+
+fn strip_html_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                out.push(' ');
+            }
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn collapse_whitespace(input: &str) -> String {
+    input.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn truncate_error_text(input: &str, max_chars: usize) -> String {
+    let mut chars = input.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}...")
+    } else {
+        prefix
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn api_error_from_body_summarizes_cloudflare_html_block_page() {
+        let html = r#"<!DOCTYPE html>
+<!--[if lt IE 7]> <html class="no-js ie6 oldie" lang="en-US"> <![endif]-->
+<html class="no-js" lang="en-US">
+<head>
+<title>Attention Required! | Cloudflare</title>
+<style>body{margin:0;padding:0}</style>
+</head>
+<body>
+  <h1 data-translate="block_headline">Sorry, you have been blocked</h1>
+  <h2>You are unable to access theproxycompany.com</h2>
+</body>
+</html>"#;
+
+        let err = InferenceError::api_error_from_body(403, html.to_string());
+        match err {
+            InferenceError::ApiError {
+                status,
+                error_type,
+                code,
+                message,
+            } => {
+                assert_eq!(status, 403);
+                assert_eq!(error_type, None);
+                assert_eq!(code, None);
+                assert_eq!(
+                    message,
+                    "HTML error page: Attention Required! | Cloudflare (Sorry, you have been blocked)"
+                );
+                assert!(!message.contains('\n'));
+                assert!(!message.contains("<!DOCTYPE"));
+            }
+            other => panic!("expected ApiError, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn api_error_from_body_summarizes_title_only_and_bare_html_pages() {
+        let nginx = "<html><head><title>502 Bad Gateway</title></head><body><center><h1>502 Bad Gateway</h1></center></body></html>";
+        let err = InferenceError::api_error_from_body(502, nginx.to_string());
+        assert_eq!(
+            err.to_string(),
+            "API error: 502 - HTML error page: 502 Bad Gateway"
+        );
+
+        let bare = "<html><body>upstream blocked</body></html>";
+        let err = InferenceError::api_error_from_body(503, bare.to_string());
+        assert_eq!(err.to_string(), "API error: 503 - HTML error response");
+    }
+
+    #[test]
+    fn api_error_from_body_preserves_short_plain_text_and_bounds_long_multiline_text() {
+        let short = InferenceError::api_error_from_body(402, "Insufficient credits".to_string());
+        assert_eq!(short.to_string(), "API error: 402 - Insufficient credits");
+
+        let long_body = format!("line one\n{}\nline three", "x".repeat(800));
+        let bounded = InferenceError::api_error_from_body(500, long_body);
+        let msg = bounded.to_string();
+        assert!(!msg.contains('\n'));
+        assert!(msg.ends_with("..."));
+        assert!(msg.len() < 650);
+    }
+
+    #[test]
+    fn api_error_from_body_preserves_structured_json_errors() {
+        let json = r#"{"error":{"type":"rate_limit_error","code":"too_many_requests","message":"Slow down"}}"#;
+        let err = InferenceError::api_error_from_body(429, json.to_string());
+        match err {
+            InferenceError::ApiError {
+                status,
+                error_type,
+                code,
+                message,
+            } => {
+                assert_eq!(status, 429);
+                assert_eq!(error_type.as_deref(), Some("rate_limit_error"));
+                assert_eq!(code.as_deref(), Some("too_many_requests"));
+                assert_eq!(message, "Slow down");
+            }
+            other => panic!("expected ApiError, got {other:?}"),
+        }
     }
 }
