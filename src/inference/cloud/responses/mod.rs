@@ -331,6 +331,7 @@ pub fn build_request(request: &InferenceRequest) -> Value {
         body.insert("input".into(), Value::Array(input_items(&request.messages)));
     }
     body.insert("stream".to_string(), Value::Bool(true));
+    body.insert("store".to_string(), Value::Bool(false));
     if let Some(instructions) = request.system.as_ref() {
         body.insert("instructions".to_string(), json!(instructions));
     }
