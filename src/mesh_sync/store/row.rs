@@ -43,6 +43,24 @@ pub fn thread_conversation_id(op: &ProxyDbOp) -> Option<String> {
     }
 }
 
+pub(super) fn thread_conversation_ids(conn: &rusqlite::Connection, op: &ProxyDbOp) -> Vec<String> {
+    if op.table == "items" {
+        let mut ids = Vec::new();
+        if let Ok(mut stmt) =
+            conn.prepare_cached("SELECT DISTINCT conversation_id FROM sequences WHERE item_id = ?1")
+            && let Ok(rows) = stmt.query_map(params![op.row_pk()], |row| row.get::<_, String>(0))
+        {
+            for id in rows.flatten() {
+                if !id.is_empty() {
+                    ids.push(id);
+                }
+            }
+        }
+        return ids;
+    }
+    thread_conversation_id(op).into_iter().collect()
+}
+
 impl<H: RowSyncHost> Store for NodeRowStore<H> {
     type Op = ProxyDbOp;
     type Error = SqliteError;
@@ -96,7 +114,7 @@ impl<H: RowSyncHost> Store for NodeRowStore<H> {
                 self.db.release_conversation_close(prepared);
             }
             self.db.after_row_committed(&op);
-            if let Some(conversation_id) = thread_conversation_id(&op) {
+            for conversation_id in thread_conversation_ids(self.db.sqlite_conn(), &op) {
                 self.db.notify_thread_updated(&conversation_id);
             }
         }
