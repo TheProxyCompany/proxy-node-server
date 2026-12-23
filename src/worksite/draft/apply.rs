@@ -97,6 +97,7 @@ pub fn apply(
     paths: Option<&[String]>,
     force: bool,
 ) -> Result<ApplyOutcome, String> {
+    super::super::access::check_root(root, "folder")?;
     if !root.is_dir() {
         return Err(format!(
             "the place this draft started from is no longer there: {}",
@@ -211,7 +212,10 @@ fn settle_base(site: &Path, change: &DraftChange) {
 }
 
 fn drop_deletions(site: &Path, delivered: &[String]) {
-    let remaining: Vec<String> = deleted_paths(site)
+    let Ok(paths) = deleted_paths(site) else {
+        return;
+    };
+    let remaining: Vec<String> = paths
         .into_iter()
         .filter(|path| !delivered.contains(path))
         .collect();

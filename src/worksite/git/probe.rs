@@ -87,7 +87,9 @@ fn porcelain_count(dir: &Path, submodules: &[String], root: bool) -> Option<i64>
         if root && name == ".worktree-env" {
             continue;
         }
-        if submodules.iter().any(|sub| sub == name) && dir.join(name).join(".git").exists() {
+        if submodules.iter().any(|sub| sub == name)
+            && dir.join(name).join(".git").try_exists().ok()?
+        {
             if entry[0] != b' ' {
                 count += 1;
             }
@@ -161,8 +163,13 @@ fn ahead_count(dir: &Path, branch: &str) -> Option<i64> {
 pub fn refresh_upstreams(path: &Path) {
     for sub in submodule_paths(path) {
         let sub_dir = path.join(&sub);
-        if !sub_dir.join(".git").exists() {
-            continue;
+        match sub_dir.join(".git").try_exists() {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(error) => {
+                tracing::debug!(sub = %sub_dir.display(), %error, "upstream refresh: cannot inspect submodule");
+                continue;
+            }
         }
         let branch = submodule_branch(path, &sub);
         let holds_work = git(
@@ -258,6 +265,9 @@ impl SiteHealth {
 }
 
 pub fn probe_kind(root_kind: &str, project_root: &str, path: &Path) -> SiteHealth {
+    if super::super::access::inspect_existing_root(Path::new(project_root), root_kind).is_err() {
+        return SiteHealth::default();
+    }
     if root_kind == "git" {
         return probe(path);
     }
@@ -265,7 +275,7 @@ pub fn probe_kind(root_kind: &str, project_root: &str, path: &Path) -> SiteHealt
     let mut source = None;
     if root_kind == "folder" {
         let registered = Path::new(project_root);
-        if !registered.is_dir() {
+        if !matches!(registered.try_exists(), Ok(true)) {
             return health;
         }
         source = Some(registered);
@@ -281,7 +291,9 @@ pub fn probe_kind(root_kind: &str, project_root: &str, path: &Path) -> SiteHealt
 
 pub fn probe(path: &Path) -> SiteHealth {
     let mut health = SiteHealth::default();
-    if !path.join(".git").exists() {
+    if super::super::access::check_root(path, "git").is_err()
+        || !matches!(path.join(".git").try_exists(), Ok(true))
+    {
         return health;
     }
     health.probe_ok = true;
@@ -308,8 +320,13 @@ pub fn probe(path: &Path) -> SiteHealth {
     let mut pending: Vec<_> = submodules.into_iter().map(|sub| (sub, true)).collect();
     while let Some((sub, direct)) = pending.pop() {
         let sub_dir = path.join(&sub);
-        if !sub_dir.join(".git").exists() {
-            continue;
+        match sub_dir.join(".git").try_exists() {
+            Ok(false) => continue,
+            Err(_) => {
+                health.probe_ok = false;
+                continue;
+            }
+            Ok(true) => (),
         }
         let Some(children) = read_submodules(&sub_dir) else {
             health.probe_ok = false;
