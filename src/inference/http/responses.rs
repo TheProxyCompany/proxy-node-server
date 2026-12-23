@@ -196,7 +196,7 @@ pub(super) async fn handle_response_request(
 
     state
         .backend
-        .record_seat_wire_composition(seat_req.participant(), &inference_request);
+        .record_seat_wire_composition(seat_req.wire_participant(), &inference_request);
 
     let tool_registry = inference_request
         .native_responses
