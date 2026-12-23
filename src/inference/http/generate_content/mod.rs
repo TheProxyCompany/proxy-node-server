@@ -156,7 +156,8 @@ pub(super) async fn handle_model_action(
 
     let (wants_sse, query_key) = parse_gemini_query(uri.query(), &headers);
     let seat_token = extract_seat_token(&headers, query_key.as_deref());
-    let seat_req = crate::inference::http::SeatRequest::from_token(seat_token);
+    let seat_req =
+        crate::inference::http::SeatRequest::from_headers_with_token(&headers, seat_token);
 
     let normalized_model = normalize_model_path_segment(raw_model);
     if normalized_model.is_empty() {
@@ -184,7 +185,7 @@ pub(super) async fn handle_model_action(
 
     state
         .backend
-        .record_seat_wire_composition(seat_req.participant(), &inference_request);
+        .record_seat_wire_composition(seat_req.wire_participant(), &inference_request);
 
     let response_model_name = normalized_model
         .strip_prefix(crate::inference::proxy_credits::MODEL_PREFIX)

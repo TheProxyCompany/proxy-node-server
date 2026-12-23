@@ -334,16 +334,9 @@ pub(crate) async fn handle_completion_request(
     };
 
     if let Some(first) = inference_requests.first() {
-        let affinity_participant = headers
-            .get("x-session-affinity")
-            .and_then(|value| value.to_str().ok())
-            .map(str::trim)
-            .filter(|agent_id| !agent_id.is_empty())
-            .map(|agent_id| format!("proxy.direct.{agent_id}:{agent_id}"));
-        let seat_participant = seat_req.participant().or(affinity_participant.as_deref());
         state
             .backend
-            .record_seat_wire_composition(seat_participant, first);
+            .record_seat_wire_composition(seat_req.wire_participant(), first);
     }
 
     if request.stream.unwrap_or(false) {

@@ -35,7 +35,7 @@ pub(crate) async fn handle_message_request(
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .map(str::to_string);
-    let seat_req = super::SeatRequest::from_token(seat_token);
+    let seat_req = super::SeatRequest::from_headers_with_token(&headers, seat_token);
     let Some(name) = body["model"].as_str() else {
         return invalid("model is required");
     };
@@ -52,7 +52,7 @@ pub(crate) async fn handle_message_request(
     };
     state
         .backend
-        .record_seat_wire_composition(seat_req.participant(), &request);
+        .record_seat_wire_composition(seat_req.wire_participant(), &request);
     if body["stream"].as_bool().unwrap_or(false) {
         let model = name.to_string();
         let backend = Arc::clone(&state.backend);
