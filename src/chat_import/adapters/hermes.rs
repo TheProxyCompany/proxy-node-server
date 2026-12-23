@@ -5,23 +5,17 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 #[cfg(feature = "sqlite")]
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags};
 
-use super::{
-    HERMES_MESH_SPEC, HERMES_PROVIDERS, mesh_load_conversations, mesh_resolve_source,
-    mesh_scan_manifests,
+use super::{HERMES_MESH_SPEC, HERMES_PROVIDERS, mesh_load_conversations, mesh_resolve_source};
+#[cfg(feature = "sqlite")]
+use super::{has_sqlite_table, sql_date, sqlite_opt_col, sqlite_table_columns};
+use crate::chat_import::{
+    ChatImportAdapter, ChatImportAdapterDescriptor, ChatImportSourceKind, HERMES_ADAPTER_ID,
+    ImportedConversation, user_home_dir,
 };
 #[cfg(feature = "sqlite")]
-use super::{has_sqlite_table, sqlite_opt_col, sqlite_table_columns};
-use crate::chat_import::{
-    ChatImportAdapter, ChatImportAdapterDescriptor, ChatImportSourceKind, ConversationManifest,
-    HERMES_ADAPTER_ID, ImportedConversation, user_home_dir,
-};
-#[cfg(feature = "sqlite")]
-use crate::chat_import::{
-    ImportedTurn, file_mtime_secs, normalize_role, parse_timestamp_str, stable_hash_hex,
-    truncate_chars,
-};
+use crate::chat_import::{ImportedTurn, stable_hash_hex, util::file_mtime};
 
 pub struct HermesAdapter;
 
@@ -70,21 +64,6 @@ impl ChatImportAdapter for HermesAdapter {
 
     fn parse_conversations(&self, path: &Path) -> Result<Vec<ImportedConversation>, String> {
         parse_hermes_path(path, None)
-    }
-
-    fn scan_manifests(
-        &self,
-        custom_path: Option<&Path>,
-        data_root: Option<&Path>,
-    ) -> Result<Vec<ConversationManifest>, String> {
-        mesh_scan_manifests(
-            custom_path,
-            self.default_local_path(data_root),
-            data_root,
-            HERMES_PROVIDERS,
-            &HERMES_MESH_SPEC,
-            scan_hermes_path,
-        )
     }
 
     fn load_conversations(
@@ -147,11 +126,6 @@ fn sniff_sqlite_file(path: &Path) -> u8 {
 }
 
 #[cfg(not(feature = "sqlite"))]
-fn scan_hermes_path(_path: &Path) -> Result<Vec<ConversationManifest>, String> {
-    Err("sqlite feature is not enabled in proxy-node-server".to_string())
-}
-
-#[cfg(not(feature = "sqlite"))]
 fn parse_hermes_path(
     _path: &Path,
     _selected: Option<&HashSet<String>>,
@@ -171,10 +145,11 @@ fn open_ro(path: &Path) -> Result<Connection, String> {
 #[cfg(feature = "sqlite")]
 fn sniff_sqlite_file(path: &Path) -> u8 {
     let Ok(conn) = open_ro(path) else { return 0 };
-    if has_sqlite_table(&conn, "sessions") && has_sqlite_table(&conn, "messages") {
+    let table = |name| has_sqlite_table(&conn, path, name);
+    if matches!(table("sessions"), Ok(true)) && matches!(table("messages"), Ok(true)) {
         return 97;
     }
-    if has_sqlite_table(&conn, "facts") && !has_sqlite_table(&conn, "conversations") {
+    if matches!(table("facts"), Ok(true)) && matches!(table("conversations"), Ok(false)) {
         let is_mem = path
             .file_name()
             .and_then(|s| s.to_str())
@@ -182,120 +157,6 @@ fn sniff_sqlite_file(path: &Path) -> u8 {
         return if is_mem { 96 } else { 88 };
     }
     0
-}
-
-#[cfg(feature = "sqlite")]
-fn scan_hermes_path(path: &Path) -> Result<Vec<ConversationManifest>, String> {
-    let dbs = if path.is_dir() {
-        collect_hermes_dbs(path)
-    } else {
-        vec![path.to_path_buf()]
-    };
-    let (mut seen, mut out) = (HashSet::new(), Vec::new());
-    for db in dbs {
-        let fallback_ts = file_mtime_secs(&db);
-        let conn = open_ro(&db)?;
-        if has_sqlite_table(&conn, "sessions") && has_sqlite_table(&conn, "messages") {
-            for m in scan_sessions_manifests(&conn, fallback_ts)? {
-                if seen.insert(m.source_id.clone()) {
-                    out.push(m);
-                }
-            }
-        }
-        if has_sqlite_table(&conn, "facts") {
-            for c in parse_facts_table(&conn, &db, fallback_ts)? {
-                if seen.insert(c.source_id.clone()) {
-                    out.push(c.summary());
-                }
-            }
-        }
-    }
-    Ok(out)
-}
-
-#[cfg(feature = "sqlite")]
-fn scan_sessions_manifests(
-    conn: &Connection,
-    fallback_ts: u64,
-) -> Result<Vec<ConversationManifest>, String> {
-    let cols = sqlite_table_columns(conn, "sessions");
-    let sum: i64 = if cols.iter().any(|c| c == "message_count") {
-        conn.query_row(
-            "SELECT COALESCE(SUM(COALESCE(message_count, 0)), 0) FROM sessions",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(0)
-    } else {
-        0
-    };
-    if sum == 0 {
-        return Ok(parse_sessions_table(conn, fallback_ts, None)?
-            .iter()
-            .map(ImportedConversation::summary)
-            .collect());
-    }
-    let sql = format!(
-        "SELECT CAST(id AS TEXT), {}, {}, {}, {}, COALESCE(message_count, 0)
-         FROM sessions WHERE COALESCE(message_count, 0) > 0 ORDER BY rowid ASC",
-        sqlite_opt_col(&cols, &["title"], ""),
-        sqlite_opt_col(&cols, &["display_name"], ""),
-        sqlite_opt_col(&cols, &["started_at", "created_at"], ""),
-        sqlite_opt_col(&cols, &["last_activity_at", "ended_at", "updated_at"], ""),
-    );
-    let (mut stmt, mut out) = (
-        conn.prepare(&sql)
-            .map_err(|e| format!("sessions sql: {e}"))?,
-        Vec::new(),
-    );
-    let rows = stmt
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<String>>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, Option<String>>(4)?,
-                r.get::<_, i64>(5)?,
-            ))
-        })
-        .map_err(|e| format!("sessions rows: {e}"))?;
-    for (sid, raw_title, disp, s_raw, u_raw, count_raw) in rows.flatten() {
-        let msg_count = usize::try_from(count_raw.max(0)).unwrap_or(0);
-        if msg_count == 0 {
-            continue;
-        }
-        let created_at = s_raw
-            .as_deref()
-            .and_then(parse_timestamp_str)
-            .unwrap_or(fallback_ts);
-        let updated_at = u_raw
-            .as_deref()
-            .and_then(parse_timestamp_str)
-            .unwrap_or(created_at)
-            .max(created_at);
-        let title = disp
-            .as_deref()
-            .or(raw_title.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|t| truncate_chars(t, 120))
-            .unwrap_or_else(|| format!("Hermes Session ({sid})"));
-        out.push(ConversationManifest {
-            source_id: format!("hermes:session:{sid}"),
-            adapter_id: HERMES_ADAPTER_ID.to_string(),
-            preview: title.clone(),
-            title,
-            scope: "owner".to_string(),
-            message_count: msg_count,
-            user_message_count: msg_count / 2,
-            assistant_message_count: msg_count.saturating_sub(msg_count / 2),
-            created_at,
-            updated_at,
-            participants: vec!["user".to_string(), "Hermes".to_string()],
-        });
-    }
-    Ok(out)
 }
 
 #[cfg(feature = "sqlite")]
@@ -312,17 +173,22 @@ fn parse_hermes_path(
     let want_facts =
         selected.is_none_or(|ids| ids.iter().any(|id| id.starts_with("hermes:facts:")));
     for db in dbs {
-        let fallback_ts = file_mtime_secs(&db);
         let conn = open_ro(&db)?;
-        if has_sqlite_table(&conn, "sessions") && has_sqlite_table(&conn, "messages") {
-            for conv in parse_sessions_table(&conn, fallback_ts, selected)? {
+        let table = |name| has_sqlite_table(&conn, &db, name);
+        let sessions = table("sessions")? && table("messages")?;
+        let facts = table("facts")?;
+        if !sessions && !facts && !path.is_dir() {
+            return Err(format!("no Hermes sessions or facts in {}", db.display()));
+        }
+        if sessions {
+            for conv in parse_sessions_table(&conn, file_mtime(&db), selected)? {
                 if seen.insert(conv.source_id.clone()) {
                     out.push(conv);
                 }
             }
         }
-        if want_facts && has_sqlite_table(&conn, "facts") {
-            for conv in parse_facts_table(&conn, &db, fallback_ts)? {
+        if want_facts && facts {
+            for conv in parse_facts_table(&conn, &db)? {
                 if seen.insert(conv.source_id.clone()) {
                     out.push(conv);
                 }
@@ -337,28 +203,38 @@ type SessionRow = (
     String,
     Option<String>,
     Option<String>,
-    Option<String>,
-    Option<String>,
+    Option<std::time::Duration>,
+    Option<std::time::Duration>,
 );
 
 #[cfg(feature = "sqlite")]
 fn parse_sessions_table(
     conn: &Connection,
-    fallback_ts: u64,
+    fallback_ts: std::time::Duration,
     selected: Option<&HashSet<String>>,
 ) -> Result<Vec<ImportedConversation>, String> {
     let cols = sqlite_table_columns(conn, "sessions");
+    let col = |name| sqlite_opt_col(&cols, &[name], "");
     let sql = format!(
-        "SELECT CAST(id AS TEXT), {}, {}, {}, {} FROM sessions ORDER BY rowid ASC",
-        sqlite_opt_col(&cols, &["title"], ""),
-        sqlite_opt_col(&cols, &["display_name"], ""),
-        sqlite_opt_col(&cols, &["started_at", "created_at"], ""),
-        sqlite_opt_col(&cols, &["ended_at", "updated_at"], ""),
+        "SELECT CAST(id AS TEXT), CAST({} AS TEXT), CAST({} AS TEXT), {}, {}, {}, {}, {} FROM sessions ORDER BY rowid ASC",
+        col("title"),
+        col("display_name"),
+        col("started_at"),
+        col("created_at"),
+        col("last_activity_at"),
+        col("ended_at"),
+        col("updated_at"),
     );
     let mut stmt = conn.prepare(&sql).map_err(|e| format!("sessions: {e}"))?;
     let sessions: Vec<SessionRow> = stmt
         .query_map([], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                sql_date(r, 3)?.or(sql_date(r, 4)?),
+                sql_date(r, 5)?.max(sql_date(r, 6)?).max(sql_date(r, 7)?),
+            ))
         })
         .map_err(|e| format!("sessions rows: {e}"))?
         .filter_map(Result::ok)
@@ -366,49 +242,23 @@ fn parse_sessions_table(
 
     let msg_cols = sqlite_table_columns(conn, "messages");
     let msg_sql = format!(
-        "SELECT CAST(COALESCE(role, 'user') AS TEXT), CAST(COALESCE(content, '') AS TEXT), {}
+        "SELECT CAST(COALESCE(role, 'user') AS TEXT), CAST(COALESCE(content, '') AS TEXT), {}, {}, {}
          FROM messages WHERE session_id = ?1 ORDER BY rowid ASC",
-        sqlite_opt_col(&msg_cols, &["timestamp", "created_at"], ""),
+        sqlite_opt_col(&msg_cols, &["created_at"], ""),
+        sqlite_opt_col(&msg_cols, &["timestamp"], ""),
+        sqlite_opt_col(&msg_cols, &["updated_at"], ""),
     );
     let mut msg_stmt = conn
         .prepare(&msg_sql)
         .map_err(|e| format!("messages: {e}"))?;
     let mut out = Vec::new();
-    for (sid, raw_title, disp, s_raw, e_raw) in sessions {
+    for (sid, raw_title, disp, created, updated) in sessions {
         let source_id = format!("hermes:session:{sid}");
         if selected.is_some_and(|ids| !ids.contains(&source_id)) {
             continue;
         }
-        let created_at = s_raw
-            .as_deref()
-            .and_then(parse_timestamp_str)
-            .unwrap_or(fallback_ts);
-        let updated_at = e_raw
-            .as_deref()
-            .and_then(parse_timestamp_str)
-            .unwrap_or(created_at);
-        let turns: Vec<ImportedTurn> = msg_stmt
-            .query_map(params![&sid], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                ))
-            })
-            .map_err(|e| format!("messages {sid}: {e}"))?
-            .flatten()
-            .filter_map(|(role_raw, content, ts_str)| {
-                let role = normalize_role(&role_raw);
-                (role != "system" && !content.trim().is_empty()).then(|| ImportedTurn {
-                    role,
-                    content: content.trim().to_string(),
-                    timestamp: ts_str
-                        .as_deref()
-                        .and_then(parse_timestamp_str)
-                        .unwrap_or(created_at),
-                })
-            })
-            .collect();
+        let (dates, turns) =
+            super::query_source_turns(&mut msg_stmt, &sid)?.resolve(created, updated, fallback_ts);
         if turns.is_empty() {
             continue;
         }
@@ -416,14 +266,13 @@ fn parse_sessions_table(
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .or(raw_title.as_deref());
-        out.push(ImportedConversation::from_turns(
+        out.push(ImportedConversation::from_dated_turns(
             source_id,
             HERMES_ADAPTER_ID,
             chosen,
             "Hermes Session",
             "owner".to_string(),
-            created_at,
-            updated_at,
+            dates,
             vec!["user".to_string(), "Hermes".to_string()],
             turns,
         ));
@@ -432,11 +281,7 @@ fn parse_sessions_table(
 }
 
 #[cfg(feature = "sqlite")]
-fn parse_facts_table(
-    conn: &Connection,
-    path: &Path,
-    fallback_ts: u64,
-) -> Result<Vec<ImportedConversation>, String> {
+fn parse_facts_table(conn: &Connection, path: &Path) -> Result<Vec<ImportedConversation>, String> {
     let cols = sqlite_table_columns(conn, "facts");
     let cat = if cols.iter().any(|c| c == "category") {
         "CAST(COALESCE(category, 'general') AS TEXT)"
@@ -448,29 +293,24 @@ fn parse_facts_table(
         sqlite_opt_col(&cols, &["created_at"], ""),
     );
     let mut stmt = conn.prepare(&sql).map_err(|e| format!("facts: {e}"))?;
-    let (mut turns, mut min_ts, mut max_ts) = (Vec::new(), None, fallback_ts);
+    let mut turns = Vec::new();
+    let mut timestamps = super::TurnTimestamps::default();
     let rows = stmt
         .query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
+                sql_date(r, 2)?,
             ))
         })
         .map_err(|e| format!("facts rows: {e}"))?;
-    for (content, cat, ts_raw) in rows.flatten() {
+    for (content, cat, date) in rows.flatten() {
         let trimmed = content.trim();
         if !trimmed.is_empty() {
-            let ts = ts_raw
-                .as_deref()
-                .and_then(parse_timestamp_str)
-                .unwrap_or(fallback_ts);
-            min_ts.get_or_insert(ts);
-            max_ts = max_ts.max(ts);
             turns.push(ImportedTurn {
                 role: "assistant".to_string(),
                 content: format!("[{cat}] {trimmed}"),
-                timestamp: ts,
+                timestamp: timestamps.inherit(date),
             });
         }
     }
@@ -478,19 +318,19 @@ fn parse_facts_table(
         return Ok(Vec::new());
     }
     let db_key = stable_hash_hex(&turns[0].content);
+    let dates = timestamps.dates(&mut turns, path, None);
     let label = path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("memory_store.db");
     let title = format!("Imported Facts ({label})");
-    Ok(vec![ImportedConversation::from_turns(
+    Ok(vec![ImportedConversation::from_dated_turns(
         format!("hermes:facts:{db_key}"),
         HERMES_ADAPTER_ID,
         Some(&title),
         "Imported Facts",
         "owner".to_string(),
-        min_ts.unwrap_or(fallback_ts),
-        max_ts,
+        dates,
         vec!["Fact Store".to_string()],
         turns,
     )])

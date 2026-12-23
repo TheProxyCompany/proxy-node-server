@@ -3,6 +3,9 @@
 //! state ([`ImportJobTracker`]).
 
 pub mod adapters;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod fixtures;
 pub mod jobs;
 pub mod util;
 
@@ -103,6 +106,8 @@ pub struct ImportedTurn {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConversationManifest {
     pub source_id: String,
+    #[serde(default)]
+    pub synthetic_source_id: bool,
     pub adapter_id: String,
     pub title: String,
     pub scope: String,
@@ -111,14 +116,35 @@ pub struct ConversationManifest {
     pub assistant_message_count: usize,
     pub created_at: u64,
     pub updated_at: u64,
+    #[serde(default)]
+    pub updated_at_subsec_nanos: u32,
     pub preview: String,
     pub participants: Vec<String>,
+}
+
+pub type SourceTurnDates = Option<[(u64, u32); 2]>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportSnapshot {
+    pub fingerprint: String,
+    pub creation_nanos: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turn_dates: Vec<SourceTurnDates>,
+    pub unique_title_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub same_title_prefix_turns: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unique_prefix_turns: Option<usize>,
 }
 
 /// Full normalized conversation ready for agent memory ingestion.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportedConversation {
     pub source_id: String,
+    #[serde(default)]
+    pub synthetic_source_id: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import_snapshot: Option<ImportSnapshot>,
     pub adapter_id: String,
     pub title: String,
     pub scope: String,
@@ -127,64 +153,19 @@ pub struct ImportedConversation {
     pub assistant_message_count: usize,
     pub created_at: u64,
     pub updated_at: u64,
+    #[serde(default)]
+    pub updated_at_subsec_nanos: u32,
     pub preview: String,
     pub participants: Vec<String>,
     pub turns: Vec<ImportedTurn>,
 }
 
 impl ImportedConversation {
-    /// Construct an [`ImportedConversation`] from turns, deriving message counts,
-    /// preview text, fallback title, and bounded timestamps automatically.
-    #[allow(clippy::too_many_arguments)]
-    pub fn from_turns(
-        source_id: String,
-        adapter_id: &str,
-        raw_title: Option<&str>,
-        default_title: &str,
-        scope: String,
-        created_at: u64,
-        updated_at: u64,
-        participants: Vec<String>,
-        turns: Vec<ImportedTurn>,
-    ) -> Self {
-        let message_count = turns.len();
-        let user_message_count = turns.iter().filter(|t| t.role == "user").count();
-        let assistant_message_count = turns.iter().filter(|t| t.role == "assistant").count();
-        let min_ts = turns
-            .iter()
-            .map(|t| t.timestamp)
-            .min()
-            .unwrap_or(created_at);
-        let max_ts = turns
-            .iter()
-            .map(|t| t.timestamp)
-            .max()
-            .unwrap_or(updated_at);
-        let resolved_created = if created_at == 0 { min_ts } else { created_at };
-        let resolved_updated = updated_at.max(max_ts).max(resolved_created);
-        let title = fallback_title(raw_title, &turns, default_title);
-        let preview = preview_from_turns(&turns);
-
-        Self {
-            source_id,
-            adapter_id: adapter_id.to_string(),
-            title,
-            scope,
-            message_count,
-            user_message_count,
-            assistant_message_count,
-            created_at: resolved_created,
-            updated_at: resolved_updated,
-            preview,
-            participants,
-            turns,
-        }
-    }
-
     /// Project a lightweight [`ConversationManifest`] without copying `turns`.
     pub fn summary(&self) -> ConversationManifest {
         ConversationManifest {
             source_id: self.source_id.clone(),
+            synthetic_source_id: self.synthetic_source_id,
             adapter_id: self.adapter_id.clone(),
             title: self.title.clone(),
             scope: self.scope.clone(),
@@ -193,6 +174,7 @@ impl ImportedConversation {
             assistant_message_count: self.assistant_message_count,
             created_at: self.created_at,
             updated_at: self.updated_at,
+            updated_at_subsec_nanos: self.updated_at_subsec_nanos,
             preview: self.preview.clone(),
             participants: self.participants.clone(),
         }
@@ -258,15 +240,14 @@ pub trait ChatImportAdapter: Send + Sync {
     /// Parse all conversations found at `path`.
     fn parse_conversations(&self, path: &Path) -> Result<Vec<ImportedConversation>, String>;
 
-    /// Scan lightweight conversation manifests without retaining turn bodies.
+    /// Return the manifests for the conversations this adapter would import.
     fn scan_manifests(
         &self,
         custom_path: Option<&Path>,
         data_root: Option<&Path>,
     ) -> Result<Vec<ConversationManifest>, String> {
-        let target = resolve_adapter_target(self, custom_path, data_root)?;
         Ok(self
-            .parse_conversations(&target)?
+            .load_conversations(custom_path, data_root, None)?
             .iter()
             .map(ImportedConversation::summary)
             .collect())
@@ -456,6 +437,7 @@ impl ChatImportRegistry {
         conversations.sort_by(|a, b| {
             b.updated_at
                 .cmp(&a.updated_at)
+                .then_with(|| b.updated_at_subsec_nanos.cmp(&a.updated_at_subsec_nanos))
                 .then_with(|| a.source_id.cmp(&b.source_id))
         });
         let conversation_count = conversations.len();
@@ -488,6 +470,7 @@ impl ChatImportRegistry {
         convs.sort_by(|a, b| {
             b.updated_at
                 .cmp(&a.updated_at)
+                .then_with(|| b.updated_at_subsec_nanos.cmp(&a.updated_at_subsec_nanos))
                 .then_with(|| a.source_id.cmp(&b.source_id))
         });
         Ok(convs)
