@@ -268,16 +268,18 @@ impl AgentHost {
         input_id: Option<&str>,
     ) -> Result<(), HostError> {
         let agent = self.agent(id)?;
-        agent.check_active()?;
-        let mut pipe = agent.stdin.lock().await;
-        let pipe = pipe.as_mut().ok_or(HostError::Stopped)?;
+        let expected_generation = agent.generation.load(Ordering::SeqCst);
+        let expected_pid = agent.pid.load(Ordering::SeqCst);
+        if expected_pid == 0 {
+            return Err(HostError::Stopped);
+        }
         let mut command = json!({"type":"abort"});
         if let Some(input_id) = input_id {
             command["input_id"] = input_id.into();
         }
-        pipe.write_all(format!("{command}\n").as_bytes()).await?;
-        pipe.flush().await?;
-        Ok(())
+        agent
+            .write_to_running(&command, expected_generation, expected_pid)
+            .await
     }
 
     pub async fn stop(&self, id: &str) -> Result<(), HostError> {
@@ -314,16 +316,51 @@ impl AgentHost {
         process: &mut ProcessState,
         mode: ShutdownMode,
     ) -> Result<(), HostError> {
-        let running = process.stop.is_some() && agent.pid.load(Ordering::SeqCst) != 0;
+        let had_unreaped = agent.unreaped.lock().await.is_some();
+        let running = (process.stop.is_some() || process.finished.is_some() || had_unreaped)
+            && agent.pid.load(Ordering::SeqCst) != 0;
         agent.generation.fetch_add(1, Ordering::SeqCst);
         if let Some(stop) = process.stop.take() {
             let _ = stop.send(Some(mode));
         }
-        if let Some(finished) = process.finished.take() {
-            let _ = finished.await;
+        let waited_for_supervise = process.wait_for_supervisor().await;
+        let mut unreaped = agent.unreaped.lock().await;
+        if let Some(child) = unreaped.as_mut() {
+            let reaped = if waited_for_supervise && !had_unreaped {
+                child.try_wait().and_then(|status| {
+                    status.ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "runtime child did not exit after kill",
+                        )
+                    })
+                })
+            } else {
+                super::supervise::reap_child_bounded(child, Duration::from_secs(2)).await
+            };
+            match reaped {
+                Ok(status) => {
+                    *unreaped = None;
+                    agent.pid.store(0, Ordering::SeqCst);
+                    let _ = publish(
+                        agent,
+                        json!({"type":"host_process_exit","code":status.code(),"stopping":true}),
+                    );
+                }
+                Err(_) => {
+                    return Err(HostError::Rejected(
+                        "runtime child did not exit after kill; process remains fenced".into(),
+                    ));
+                }
+            }
         }
-        agent.pid.store(0, Ordering::SeqCst);
-        *agent.stdin.lock().await = None;
+        drop(unreaped);
+        if agent.pid.load(Ordering::SeqCst) != 0 {
+            return Err(HostError::Rejected(
+                "runtime stopped without confirming process exit; process remains fenced".into(),
+            ));
+        }
+        super::supervise::clear_stdin_bounded(agent).await;
         *agent.readiness.lock().unwrap() = None;
         let log_cleanup_confirmed = {
             let log = agent.log.lock().unwrap();
@@ -371,11 +408,21 @@ impl AgentHost {
                 ShutdownMode::PreserveShell
             };
             let mut process = agent.process.lock().await;
+            agent.generation.fetch_add(1, Ordering::SeqCst);
             if let Some(stop) = process.stop.take() {
                 let _ = stop.send(Some(mode));
             }
-            if let Some(finished) = process.finished.take() {
-                let _ = finished.await;
+            process.wait_for_supervisor().await;
+            let mut unreaped = agent.unreaped.lock().await;
+            let Some(child) = unreaped.as_mut() else {
+                return;
+            };
+            if super::supervise::reap_child_bounded(child, Duration::from_secs(2))
+                .await
+                .is_ok()
+            {
+                *unreaped = None;
+                agent.pid.store(0, Ordering::SeqCst);
             }
         }))
         .await;

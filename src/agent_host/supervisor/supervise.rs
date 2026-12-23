@@ -3,6 +3,44 @@ use super::*;
 use std::time::Duration;
 use tokio::io::AsyncBufReadExt;
 
+pub(super) async fn reap_child_bounded(
+    child: &mut Child,
+    budget: Duration,
+) -> std::io::Result<std::process::ExitStatus> {
+    let deadline = tokio::time::Instant::now() + budget;
+    let _ = child.start_kill();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "runtime child did not exit after kill",
+            ));
+        }
+        let _ = child.start_kill();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn finish_pipe_reader(handle: tokio::task::JoinHandle<()>) {
+    let mut handle = handle;
+    if tokio::time::timeout(Duration::from_secs(1), &mut handle)
+        .await
+        .is_err()
+    {
+        handle.abort();
+        let _ = handle.await;
+    }
+}
+
+pub(super) async fn clear_stdin_bounded(agent: &Agent) {
+    if let Ok(mut stdin) = tokio::time::timeout(Duration::from_secs(1), agent.stdin.lock()).await {
+        *stdin = None;
+    }
+}
+
 pub(super) async fn supervise(
     agent: Arc<Agent>,
     mut child: Child,
@@ -11,6 +49,7 @@ pub(super) async fn supervise(
     finished: oneshot::Sender<()>,
 ) {
     let mut failures = 0u32;
+    let mut unreaped_child: Option<Child> = None;
     loop {
         *agent.stdin.lock().await = child.stdin.take();
         let stdout = child.stdout.take().unwrap();
@@ -57,24 +96,43 @@ pub(super) async fn supervise(
                     Ok::<_, std::io::Error>(())
                 }).await;
                 let shutdown_timeout = Duration::from_secs(if cancel { 90 } else { 5 });
-                match tokio::time::timeout(shutdown_timeout, child.wait()).await {
+                let waited = match tokio::time::timeout(shutdown_timeout, child.wait()).await {
                     Ok(status) => status,
-                    Err(_) => { let _ = child.kill().await; child.wait().await }
+                    Err(_) => {
+                        // Kill before touching `agent.stdin` so a blocked stdin writer cannot
+                        // prevent killing the child.
+                        let _ = child.start_kill();
+                        if let Ok(mut stdin) = agent.stdin.try_lock() {
+                            *stdin = None;
+                        }
+                        reap_child_bounded(&mut child, Duration::from_secs(2)).await
+                    }
+                };
+                if waited.is_err() {
+                    output.abort();
+                    errors.abort();
                 }
+                waited
             }
         };
-        let _ = output.await;
-        let _ = errors.await;
+        finish_pipe_reader(output).await;
+        finish_pipe_reader(errors).await;
+        if status.is_err() {
+            clear_stdin_bounded(&agent).await;
+            unreaped_child = Some(child);
+            break;
+        }
+        let saw_shutdown_ack = agent.shutdown_confirmed.load(Ordering::SeqCst);
         if stop
             .borrow()
-            .is_some_and(|mode| !mode.confirmed(agent.shutdown_confirmed.load(Ordering::SeqCst)))
+            .is_some_and(|mode| !mode.confirmed(saw_shutdown_ack))
         {
             let _ = publish(
                 &agent,
                 json!({"type":"host_error","error":"runtime stopped without confirming shell cleanup; work outcome is unknown"}),
             );
         }
-        *agent.stdin.lock().await = None;
+        clear_stdin_bounded(&agent).await;
         agent.pid.store(0, Ordering::SeqCst);
         let _ = publish(
             &agent,
@@ -103,7 +161,12 @@ pub(super) async fn supervise(
             Ok(next) => {
                 child = next;
                 if agent.generation.load(Ordering::SeqCst) != generation {
-                    let _ = child.kill().await;
+                    if reap_child_bounded(&mut child, Duration::from_secs(2))
+                        .await
+                        .is_err()
+                    {
+                        unreaped_child = Some(child);
+                    }
                     break;
                 }
                 agent.mark_starting(child.id().unwrap_or(0));
@@ -117,13 +180,18 @@ pub(super) async fn supervise(
             }
         }
     }
-    if agent.generation.load(Ordering::SeqCst) == generation {
+    if let Some(child) = unreaped_child {
+        *agent.unreaped.lock().await = Some(child);
+    } else if agent.generation.load(Ordering::SeqCst) == generation {
         agent.pid.store(0, Ordering::SeqCst);
     }
     let _ = finished.send(());
-    let mut process = agent.process.lock().await;
     if agent.generation.load(Ordering::SeqCst) == generation {
-        process.stop = None;
+        let mut process = agent.process.lock().await;
+        if agent.generation.load(Ordering::SeqCst) == generation {
+            process.stop = None;
+            process.finished = None;
+        }
     }
 }
 
