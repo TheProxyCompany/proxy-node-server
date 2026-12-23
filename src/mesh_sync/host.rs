@@ -18,6 +18,12 @@ pub struct ProxyBillingIdentity {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct WalCheckpointSnapshot {
+    /// Number of successful maintenance cycles completed by both workers.
+    pub completed_runs: u64,
+    /// Minimum number of background TRUNCATE attempts started across both schemas.
+    pub truncate_started: u64,
+    /// Minimum number returning a checkpoint result (including busy) across both schemas.
+    pub truncate_runs: u64,
     pub unfolded_frames: Option<i64>,
     pub max_sample_age: Option<Duration>,
     pub missing_samples: u8,
@@ -26,6 +32,13 @@ pub struct WalCheckpointSnapshot {
 }
 
 impl WalCheckpointSnapshot {
+    pub fn unavailable() -> Self {
+        Self {
+            missing_samples: 2,
+            ..Self::default()
+        }
+    }
+
     pub fn telemetry_is_current(self) -> bool {
         self.missing_samples == 0 && self.stale_samples == 0 && self.consecutive_errors == 0
     }

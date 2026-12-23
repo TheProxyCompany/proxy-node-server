@@ -65,6 +65,9 @@ use crate::sqlite::SqliteError;
 /// The schema name every family statement is prefixed with.
 pub const OPLOG_DB_SCHEMA: &str = "oplog_db";
 
+/// Maximum retained WAL size after a writer restarts the log.
+pub const WAL_JOURNAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
+
 /// The oplog database file that lives beside a proxy.db file. The production
 /// root gets `oplog.db`; any other main file name (temp-file tests share one
 /// directory) gets a name derived from its own, so two databases never collide
@@ -124,6 +127,9 @@ pub fn attach_oplog_db(conn: &Connection, path: &Path) -> rusqlite::Result<()> {
         &format!("ATTACH DATABASE ?1 AS {OPLOG_DB_SCHEMA}"),
         [target.as_ref()],
     )?;
+    if conn.is_readonly(OPLOG_DB_SCHEMA)? {
+        return Ok(());
+    }
     let is_fresh_empty = conn
         .query_row(&format!("PRAGMA {OPLOG_DB_SCHEMA}.page_count"), [], |row| {
             row.get::<_, i64>(0)
@@ -135,6 +141,11 @@ pub fn attach_oplog_db(conn: &Connection, path: &Path) -> rusqlite::Result<()> {
             "PRAGMA {OPLOG_DB_SCHEMA}.auto_vacuum = INCREMENTAL;"
         ))?;
     }
+    conn.pragma_update(
+        Some(OPLOG_DB_SCHEMA),
+        "journal_size_limit",
+        WAL_JOURNAL_SIZE_LIMIT_BYTES,
+    )?;
     if target.as_ref() != ":memory:" {
         conn.execute_batch(&format!(
             "PRAGMA {OPLOG_DB_SCHEMA}.journal_mode = WAL;
