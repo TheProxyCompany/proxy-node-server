@@ -535,6 +535,21 @@ impl<S: Store, C: Consent> Server<S, C> {
         }
         Ok(Some(token))
     }
+
+    /// Returns `true` only when `bearer` matches an existing token row whose
+    /// `revoked_at` was explicitly set by the user. Unknown tokens or storage
+    /// misses return `false` so transient/boot 401s are distinguishable from
+    /// explicit revocation.
+    pub fn is_revoked_token(&self, bearer: &str) -> Result<bool, OAuthError> {
+        let bearer = bearer.trim();
+        if bearer.is_empty() {
+            return Ok(false);
+        }
+        Ok(self
+            .store
+            .token_by_hash(&hash_token(bearer))?
+            .is_some_and(|token| token.revoked_at.is_some()))
+    }
 }
 
 fn code_is_fresh(ask: &Ask, now: u64) -> bool {

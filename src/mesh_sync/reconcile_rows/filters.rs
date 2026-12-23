@@ -82,6 +82,9 @@ pub(super) fn skip_derived_row(
         return Ok(false);
     }
     if let Some(bytes) = head {
+        if bytes.is_empty() {
+            return Ok(false);
+        }
         let previous = crate::mesh_sync::ProxyDbOp::decode(bytes)?;
         let crate::mesh_sync::Mutation::Upsert { columns } = previous.mutation else {
             return Ok(false);
@@ -111,6 +114,7 @@ pub(super) fn skip_derived_row(
             ).optional()?;
             match parent {
                 None => true,
+                Some(bytes) if bytes.is_empty() => false,
                 Some(bytes) => matches!(crate::mesh_sync::ProxyDbOp::decode(&bytes)?.mutation,
                     crate::mesh_sync::Mutation::Upsert { columns } if col_text(&columns, "source") == Some("cdn")),
             }
