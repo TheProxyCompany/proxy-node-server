@@ -281,7 +281,8 @@ pub fn paid_api_format(qualified_name: &str) -> ApiFormat {
     if lower.starts_with("google/") || lower.starts_with("gemini/") {
         return ApiFormat::GenerateContent;
     }
-    if lower.starts_with("openai/") {
+    if lower.starts_with("openai/") || (lower.starts_with("gpt-") && !lower.starts_with("gpt-oss"))
+    {
         return ApiFormat::Responses;
     }
     ApiFormat::ChatCompletions
