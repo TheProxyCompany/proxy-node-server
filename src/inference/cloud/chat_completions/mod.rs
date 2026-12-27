@@ -149,6 +149,28 @@ pub fn targets_gemini(request: &InferenceRequest) -> bool {
             })
 }
 
+pub fn is_xai_model(model: &str) -> bool {
+    let model = model.trim().to_ascii_lowercase();
+    let model = model
+        .strip_prefix("proxy-credits:")
+        .unwrap_or(&model)
+        .trim();
+    model.starts_with("xai/") || model.starts_with("x-ai/") || model.starts_with("grok-")
+}
+
+pub fn targets_xai(request: &InferenceRequest) -> bool {
+    let model = &request.model;
+    model.auth_provider.as_deref().is_some_and(|provider| {
+        provider.eq_ignore_ascii_case("xai") || provider.eq_ignore_ascii_case("x-ai")
+    }) || is_xai_model(&model.name)
+        || model.proxy_credits_model.as_ref().is_some_and(|paid| {
+            is_xai_model(&paid.api_model_id) || is_xai_model(&paid.stripe_model_id)
+        })
+        || model.endpoint.as_deref().is_some_and(|endpoint| {
+            reqwest::Url::parse(endpoint).is_ok_and(|url| url.host_str() == Some("api.x.ai"))
+        })
+}
+
 pub fn valid_thought_signature(value: &Value) -> Option<&str> {
     value
         .as_str()

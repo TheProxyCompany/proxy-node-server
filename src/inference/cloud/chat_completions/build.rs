@@ -162,6 +162,7 @@ pub(crate) fn build_request_with_reasoning(
     carry_cache_marks: bool,
 ) -> OpenAIRequest {
     let _ = is_gemini_model;
+    let xai = !is_openrouter_route && super::targets_xai(request);
     let mut messages: Vec<OpenAIMessage> = Vec::new();
     let allow_video = targets_gemini(request);
     let openrouter_video = is_openrouter_route && allow_video;
@@ -172,7 +173,7 @@ pub(crate) fn build_request_with_reasoning(
     // Kimi-class chat models require every `tool` message to carry a resolvable name.
     let mut tool_name_by_id: HashMap<&str, String> = HashMap::new();
     for msg in &request.messages {
-        if msg.role != Role::Assistant {
+        if xai || msg.role != Role::Assistant {
             continue;
         }
         for block in &msg.content {
@@ -219,20 +220,22 @@ pub(crate) fn build_request_with_reasoning(
             .collect::<Vec<_>>();
         if !tool_results.is_empty() {
             for (tool_use_id, content, cache_control) in tool_results {
-                let resolved_name = tool_name_by_id
-                    .get(tool_use_id.as_str())
-                    .cloned()
-                    .or_else(|| {
-                        tool_use_id
-                            .split_once(':')
-                            .map(|(prefix, _)| prefix.trim())
-                            .filter(|prefix| !prefix.is_empty())
-                            .map(str::to_string)
-                    })
-                    .unwrap_or_else(|| "unnamed_tool".to_string());
+                let resolved_name = (!xai).then(|| {
+                    tool_name_by_id
+                        .get(tool_use_id.as_str())
+                        .cloned()
+                        .or_else(|| {
+                            tool_use_id
+                                .split_once(':')
+                                .map(|(prefix, _)| prefix.trim())
+                                .filter(|prefix| !prefix.is_empty())
+                                .map(str::to_string)
+                        })
+                        .unwrap_or_else(|| "unnamed_tool".to_string())
+                });
                 messages.push(OpenAIMessage {
                     role: "tool".into(),
-                    name: Some(resolved_name),
+                    name: resolved_name,
                     content: Some(OpenAIContent::Text(content.clone())),
                     tool_call_id: Some(tool_use_id.clone()),
                     cache_control: cache_control.clone().filter(|_| carry_cache_marks),
@@ -385,7 +388,11 @@ pub(crate) fn build_request_with_reasoning(
 
         messages.push(OpenAIMessage {
             role: role.into(),
-            name: msg.name.clone(),
+            name: msg
+                .name
+                .as_ref()
+                .filter(|_| !xai || msg.role == Role::User)
+                .cloned(),
             reasoning_content,
             reasoning_details,
             extra_content,
