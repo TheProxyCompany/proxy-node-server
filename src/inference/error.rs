@@ -74,7 +74,7 @@ impl InferenceError {
             status,
             error_type,
             code,
-            message: message.unwrap_or(body),
+            message: message.unwrap_or_else(|| summarize_fallback_error_body(&body)),
         }
     }
 
@@ -377,5 +377,97 @@ pub fn no_api_key_or_credits_detail(missing: &str, has_credits_identity: bool) -
             "this Mac has no {missing} key, and no proxy.ing address is authorized on this Mac. \
              Add the key in Proxy's Keys section on this Mac, or claim or authorize your proxy.ing address to use Proxy Credits"
         )
+    }
+}
+
+/// Summarize a non-JSON provider/gateway error body so raw multi-kilobyte HTML
+/// pages (such as Cloudflare WAF 403 or reverse-proxy 502/503 responses) never
+/// flood structured logs or UI error messages.
+fn summarize_fallback_error_body(body: &str) -> String {
+    let trimmed = body.trim();
+    if looks_like_html(trimmed) {
+        let title = extract_html_tag_text(trimmed, "title");
+        let heading = extract_html_tag_text(trimmed, "h1");
+        let summary = match (title, heading) {
+            (Some(title), Some(heading))
+                if !title
+                    .to_ascii_lowercase()
+                    .contains(&heading.to_ascii_lowercase()) =>
+            {
+                format!("HTML error page: {title} ({heading})")
+            }
+            (Some(title), _) => format!("HTML error page: {title}"),
+            (None, Some(heading)) => format!("HTML error page: {heading}"),
+            (None, None) => "HTML error response".to_string(),
+        };
+        return truncate_error_text(&summary, PROVIDER_ERROR_DETAIL_MAX_CHARS);
+    }
+
+    if !body.contains(['\n', '\r']) && body.chars().count() <= PROVIDER_ERROR_DETAIL_MAX_CHARS {
+        return body.to_string();
+    }
+
+    let collapsed = collapse_whitespace(trimmed);
+    truncate_error_text(&collapsed, PROVIDER_ERROR_DETAIL_MAX_CHARS)
+}
+
+fn looks_like_html(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("<!doctype html")
+        || lower.starts_with("<html")
+        || (lower.starts_with('<') && (lower.contains("</html>") || lower.contains("<title")))
+}
+
+fn extract_html_tag_text(html: &str, tag: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let open_prefix = format!("<{tag}");
+    let mut search_from = 0usize;
+    let open_end = loop {
+        let rel = lower.get(search_from..)?.find(&open_prefix)?;
+        let tag_start = search_from + rel;
+        let after_name = tag_start + open_prefix.len();
+        let next_byte = lower.as_bytes().get(after_name).copied();
+        if matches!(next_byte, Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/')) {
+            let gt_rel = lower.get(after_name..)?.find('>')?;
+            break after_name + gt_rel + 1;
+        }
+        search_from = after_name;
+    };
+    let close_tag = format!("</{tag}");
+    let close_rel = lower.get(open_end..)?.find(&close_tag)?;
+    let inner = &html[open_end..open_end + close_rel];
+    let stripped = strip_html_tags(inner);
+    let collapsed = collapse_whitespace(&stripped);
+    (!collapsed.is_empty()).then_some(collapsed)
+}
+
+fn strip_html_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                out.push(' ');
+            }
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn collapse_whitespace(input: &str) -> String {
+    input.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn truncate_error_text(input: &str, max_chars: usize) -> String {
+    let mut chars = input.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}...")
+    } else {
+        prefix
     }
 }
