@@ -36,9 +36,7 @@ pub async fn stream(
 ) -> Result<InferenceStream, InferenceError> {
     let api_key = resolve_api_key(credentials, credential_provider)?;
     let credential_provider_label = credential_provider.unwrap_or("openai-compatible");
-    let is_openrouter_route = credential_provider
-        .map(|provider| is_openrouter_route(base_url, provider))
-        .unwrap_or(false);
+    let is_openrouter_route = is_openrouter_route(base_url, credential_provider_label);
     let body = merged_request_body(&request, is_openrouter_route)?;
     let api_url = openai_compatible::api_url(base_url, "chat/completions");
     tracing::debug!(
