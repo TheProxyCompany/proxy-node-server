@@ -275,7 +275,7 @@ fn parse_provider_error_body(body: &str) -> (Option<String>, Option<String>, Opt
     // `code` is the HTTP status, in `error.message`.
     let named = error.and_then(machine_slug).or_else(|| {
         error
-            .filter(|err| err.get("code").is_none_or(Value::is_number))
+            .filter(|err| err.get("code").is_some_and(Value::is_number))
             .and_then(|err| err.get("message"))
             .and_then(|value| match value.as_str()? {
                 code @ ("unknown device"

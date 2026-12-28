@@ -169,7 +169,10 @@ pub(super) async fn send_signed_response(
                 401,
                 String::from_utf8_lossy(&bytes).into_owned(),
             );
-            if error.api_error_type() != Some("proxy_billing_error")
+            let billing_error = error.api_error_type() == Some("proxy_billing_error")
+                || (signed_path.starts_with("/v1beta/")
+                    && error.api_error_type() == Some("UNAUTHENTICATED"));
+            if !billing_error
                 || !matches!(
                     error.api_error_code(),
                     Some(
