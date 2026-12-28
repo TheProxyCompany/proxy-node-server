@@ -11,7 +11,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, RwLock, watch};
 use tokio::task::JoinHandle;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -78,6 +78,7 @@ pub fn restart_delay(attempt: u32) -> Option<Duration> {
 
 pub struct TunnelManager {
     state: RwLock<TunnelState>,
+    connected_epoch: watch::Sender<u64>,
     install_state: RwLock<Option<InstallProgress>>,
     active_metrics_port: RwLock<Option<i32>>,
     lifecycle: Mutex<()>,
@@ -125,10 +126,12 @@ impl TunnelManager {
         runtime_dir: Result<PathBuf, String>,
         owns_runtime_dir: bool,
     ) -> Self {
+        let (connected_epoch, _) = watch::channel(0u64);
         Self {
             runtime_dir,
             owns_runtime_dir,
             state: RwLock::new(TunnelState::Stopped),
+            connected_epoch,
             install_state: RwLock::new(None),
             active_metrics_port: RwLock::new(None),
             lifecycle: Mutex::new(()),
@@ -139,6 +142,12 @@ impl TunnelManager {
             restart_attempts: AtomicU32::new(0),
             config_source,
         }
+    }
+
+    /// Subscribe to a monotonic counter incremented on every transition into
+    /// `TunnelState::Connected` (initial connect and every reconnect).
+    pub fn subscribe_connected(&self) -> watch::Receiver<u64> {
+        self.connected_epoch.subscribe()
     }
 
     pub async fn start(self: &Arc<Self>) -> Result<(), String> {
@@ -356,6 +365,8 @@ impl TunnelManager {
 
     async fn set_state(&self, state: TunnelState) -> bool {
         let mut guard = self.state.write().await;
+        let became_connected =
+            !matches!(*guard, TunnelState::Connected) && matches!(state, TunnelState::Connected);
         let changed = !matches!(
             (&*guard, &state),
             (TunnelState::Connected, TunnelState::Connected)
@@ -363,6 +374,11 @@ impl TunnelManager {
                 | (TunnelState::Starting, TunnelState::Starting)
         );
         *guard = state;
+        drop(guard);
+        if became_connected {
+            self.connected_epoch
+                .send_modify(|epoch| *epoch = epoch.saturating_add(1));
+        }
         changed
     }
 
