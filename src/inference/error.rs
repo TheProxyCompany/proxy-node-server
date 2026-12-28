@@ -277,7 +277,13 @@ fn parse_provider_error_body(body: &str) -> (Option<String>, Option<String>, Opt
         error
             .filter(|err| err.get("code").is_some_and(Value::is_number))
             .and_then(|err| err.get("message"))
-            .and_then(machine_slug)
+            .and_then(|value| match value.as_str()? {
+                code @ ("unknown device"
+                | "invalid device signature"
+                | "device request timestamp out of range"
+                | "missing device auth headers") => Some(code.into()),
+                _ => machine_slug(value),
+            })
     });
     let code = error
         .and_then(|err| err.get("code"))
