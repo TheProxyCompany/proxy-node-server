@@ -28,7 +28,7 @@ pub fn merged_request_body_with_reasoning(
     request: &InferenceRequest,
     is_openrouter_route: bool,
     allow_openrouter_reasoning: bool,
-    carry_cache_marks: bool,
+    is_paid_route: bool,
 ) -> Result<Value, InferenceError> {
     crate::inference::reject_native_responses_items(&request.messages, "Chat Completions")
         .map_err(InferenceError::InvalidRequest)?;
@@ -66,7 +66,7 @@ pub fn merged_request_body_with_reasoning(
         request,
         is_openrouter_route,
         allow_openrouter_reasoning,
-        carry_cache_marks,
+        is_paid_route,
     );
     let mut body = serde_json::to_value(typed)
         .map_err(|e| InferenceError::StreamParse(format!("serialize request body: {e}")))?;
@@ -74,7 +74,7 @@ pub fn merged_request_body_with_reasoning(
         (request.model.request_config.as_ref(), body.as_object_mut())
     {
         for (key, value) in config {
-            if is_catalog_metadata_key(key) {
+            if key == "messages" || is_catalog_metadata_key(key) {
                 continue;
             }
             if is_openrouter_route && key == "thinking" {
@@ -159,16 +159,17 @@ pub(crate) fn build_request_with_reasoning(
     request: &InferenceRequest,
     is_openrouter_route: bool,
     allow_openrouter_reasoning: bool,
-    carry_cache_marks: bool,
+    is_paid_route: bool,
 ) -> OpenAIRequest {
     let _ = is_gemini_model;
-    let xai = !is_openrouter_route && super::targets_xai(request);
+    // Proxy Credits chooses between xAI and OpenRouter at the gateway.
+    let xai = !is_paid_route && !is_openrouter_route && super::targets_xai(request);
     let mut messages: Vec<OpenAIMessage> = Vec::new();
     let allow_video = targets_gemini(request);
     let openrouter_video = is_openrouter_route && allow_video;
     // The caller's prompt-cache marks mean something only to Anthropic models.
     let carry_cache_marks =
-        carry_cache_marks && anthropic_reasoning::is_anthropic_model_id(&request.model);
+        is_paid_route && anthropic_reasoning::is_anthropic_model_id(&request.model);
 
     // Kimi-class chat models require every `tool` message to carry a resolvable name.
     let mut tool_name_by_id: HashMap<&str, String> = HashMap::new();
