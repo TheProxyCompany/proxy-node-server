@@ -1,15 +1,17 @@
 //! Anthropic Claude web and desktop export (`conversations.json`, `projects.json`, / `.zip`) adapter.
 
+use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use super::read_zip_entries;
 use crate::chat_import::{
     CLAUDE_EXPORT_ADAPTER_ID, ChatImportAdapter, ChatImportAdapterDescriptor, ChatImportSourceKind,
     ImportedConversation, ImportedTurn, extract_value_text, file_mtime_secs, normalize_role,
-    parse_timestamp_secs, read_sniff_head, stable_hash_hex,
+    parse_timestamp_secs, read_sniff_head,
 };
 
 pub struct ClaudeExportAdapter;
@@ -33,70 +35,55 @@ impl ChatImportAdapter for ClaudeExportAdapter {
 
     fn sniff(&self, path: &Path, head: &[u8]) -> u8 {
         if path.is_dir() {
-            let conv = path.join("conversations.json");
-            if conv.is_file() {
-                let score = self.sniff(&conv, &read_sniff_head(&conv).unwrap_or_default());
-                if score > 0 {
-                    return score;
-                }
-            }
-            let projects = path.join("projects.json");
-            if projects.is_file() {
-                return self.sniff(&projects, &read_sniff_head(&projects).unwrap_or_default());
-            }
-            return 0;
+            return export_files(path)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|file| {
+                    read_sniff_head(file)
+                        .ok()
+                        .map(|head| Self::sniff_json(&file.to_string_lossy(), &head))
+                })
+                .max()
+                .unwrap_or(0);
         }
         if head.starts_with(b"PK\x03\x04") {
             let Ok(bytes) = fs::read(path) else {
                 return 0;
             };
-            if let Ok(entries) = read_zip_entries(&bytes, is_conv_name)
-                && entries
-                    .iter()
-                    .any(|(_, p)| looks_like_claude_conversations(p))
-            {
-                return 96;
-            }
-            if let Ok(entries) = read_zip_entries(&bytes, is_projects_name)
-                && entries.iter().any(|(_, p)| looks_like_claude_projects(p))
-            {
-                return 94;
-            }
-            return 0;
+            let Ok(entries) = read_zip_entries(&bytes, is_export_name) else {
+                return 0;
+            };
+            return entries
+                .iter()
+                .map(|(name, bytes)| Self::sniff_json(name, bytes))
+                .max()
+                .unwrap_or(0);
         }
-        if looks_like_claude_conversations(head) {
-            return 95;
-        }
-        if looks_like_claude_projects(head) {
-            return 94;
-        }
-        0
+        Self::sniff_json(&path.to_string_lossy(), head)
     }
 
     fn parse_conversations(&self, path: &Path) -> Result<Vec<ImportedConversation>, String> {
         let fallback_ts = file_mtime_secs(path);
+        let mut occurrences = HashMap::new();
         if path.is_dir() {
-            let conv = path.join("conversations.json");
-            let projects = path.join("projects.json");
-            let mut out = Vec::new();
-            let mut found_any = false;
-            if conv.is_file() {
-                let raw =
-                    fs::read(&conv).map_err(|e| format!("reading {}: {e}", conv.display()))?;
-                out.extend(parse_anthropic_json(&raw, fallback_ts)?);
-                found_any = true;
-            }
-            if projects.is_file() {
-                let raw = fs::read(&projects)
-                    .map_err(|e| format!("reading {}: {e}", projects.display()))?;
-                out.extend(parse_anthropic_projects_json(&raw, fallback_ts)?);
-                found_any = true;
-            }
-            if !found_any {
+            let files =
+                export_files(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+            if files.is_empty() {
                 return Err(format!(
-                    "reading {}: no conversations.json or projects.json found",
+                    "reading {}: no conversations or projects found",
                     path.display()
                 ));
+            }
+            let mut out = Vec::new();
+            for file in files {
+                let raw =
+                    fs::read(&file).map_err(|e| format!("reading {}: {e}", file.display()))?;
+                out.extend(parse_part(
+                    &file.to_string_lossy(),
+                    &raw,
+                    fallback_ts,
+                    &mut occurrences,
+                )?);
             }
             return Ok(out);
         }
@@ -104,31 +91,69 @@ impl ChatImportAdapter for ClaudeExportAdapter {
         let raw = fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
         if raw.starts_with(b"PK\x03\x04") {
             let mut out = Vec::new();
-            for (_, payload) in read_zip_entries(&raw, is_conv_name)? {
-                out.extend(parse_anthropic_json(&payload, fallback_ts)?);
-            }
-            if let Ok(project_entries) = read_zip_entries(&raw, is_projects_name) {
-                for (_, payload) in project_entries {
-                    out.extend(parse_anthropic_projects_json(&payload, fallback_ts)?);
-                }
+            for (name, payload) in read_zip_entries(&raw, is_export_name)? {
+                out.extend(parse_part(&name, &payload, fallback_ts, &mut occurrences)?);
             }
             return Ok(out);
         }
 
-        let mut out = parse_anthropic_json(&raw, fallback_ts)?;
-        if out.is_empty() && looks_like_claude_projects(&raw) {
-            out = parse_anthropic_projects_json(&raw, fallback_ts)?;
-        }
-        Ok(out)
+        parse_part(&path.to_string_lossy(), &raw, fallback_ts, &mut occurrences)
     }
 }
 
-fn is_conv_name(name: &str) -> bool {
-    name == "conversations.json" || name.ends_with("/conversations.json")
+impl ClaudeExportAdapter {
+    fn sniff_json(name: &str, head: &[u8]) -> u8 {
+        if looks_like_claude_conversations(head) {
+            95
+        } else if looks_like_claude_projects(head)
+            || (is_projects_name(name) && {
+                let text = String::from_utf8_lossy(head);
+                text.contains("\"name\"") || text.contains("\"title\"")
+            })
+        {
+            94
+        } else {
+            0
+        }
+    }
+}
+
+fn export_files(path: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        if is_export_name(&entry.file_name().to_string_lossy()) && entry.file_type()?.is_file() {
+            files.push(entry.path());
+        }
+    }
+    files.sort_unstable();
+    Ok(files)
+}
+
+fn parse_part(
+    name: &str,
+    raw: &[u8],
+    timestamp: u64,
+    occurrences: &mut HashMap<String, usize>,
+) -> Result<Vec<ImportedConversation>, String> {
+    if is_projects_name(name) {
+        return parse_anthropic_projects_json(raw, timestamp, occurrences);
+    }
+    let chats = parse_anthropic_json(raw, timestamp, occurrences)?;
+    if chats.is_empty() && looks_like_claude_projects(raw) {
+        return parse_anthropic_projects_json(raw, timestamp, occurrences);
+    }
+    Ok(chats)
+}
+
+fn is_export_name(name: &str) -> bool {
+    let file = name.rsplit('/').next().unwrap_or_default();
+    (file.starts_with("conversations") && file.ends_with(".json")) || is_projects_name(file)
 }
 
 fn is_projects_name(name: &str) -> bool {
-    name == "projects.json" || name.ends_with("/projects.json")
+    let file = name.rsplit('/').next().unwrap_or_default();
+    file.starts_with("projects") && file.ends_with(".json")
 }
 
 fn looks_like_claude_conversations(bytes: &[u8]) -> bool {
@@ -145,43 +170,88 @@ fn looks_like_claude_projects(bytes: &[u8]) -> bool {
                 || text.contains("\"uuid\"")))
 }
 
+fn first_non_empty_str<'a>(obj: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|key| {
+        obj.get(*key)?
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    })
+}
+
+fn export_items<'a>(root: &'a Value, key: &str) -> &'a [Value] {
+    match root {
+        Value::Array(items) => items,
+        Value::Object(map) => map
+            .get(key)
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_else(|| std::slice::from_ref(root)),
+        _ => &[],
+    }
+}
+
+fn source_id(
+    prefix: &str,
+    obj: &Value,
+    created: Option<u64>,
+    updated: Option<u64>,
+    raw_name: Option<&str>,
+    turns: &[ImportedTurn],
+    occurrences: &mut HashMap<String, usize>,
+) -> String {
+    if let Some(id) = first_non_empty_str(obj, &["uuid", "id"]) {
+        return format!("{prefix}:{id}");
+    }
+    // File modification time belongs to the export, not the record.
+    let mut hash = Sha256::new();
+    hash.update(created.unwrap_or_default().to_be_bytes());
+    hash.update(updated.or(created).unwrap_or_default().to_be_bytes());
+    for field in std::iter::once(raw_name.unwrap_or_default()).chain(
+        turns
+            .iter()
+            .flat_map(|turn| [turn.role.as_str(), turn.content.as_str()]),
+    ) {
+        hash.update((field.len() as u64).to_be_bytes());
+        hash.update(field.as_bytes());
+    }
+    let digest = format!("{:x}", hash.finalize());
+    let mut id = format!("{prefix}:{}", &digest[..24]);
+    let count = occurrences.entry(id.clone()).or_default();
+    *count += 1;
+    if *count > 1 {
+        id.push_str(&format!(":{count}"));
+    }
+    id
+}
+
 fn parse_anthropic_json(
     bytes: &[u8],
     fallback_ts: u64,
+    occurrences: &mut HashMap<String, usize>,
 ) -> Result<Vec<ImportedConversation>, String> {
     let root: Value =
         serde_json::from_slice(bytes).map_err(|e| format!("parsing Claude export JSON: {e}"))?;
-    let items: Vec<&Value> = match &root {
-        Value::Array(arr) => arr.iter().collect(),
-        Value::Object(map) => map
-            .get("conversations")
-            .and_then(Value::as_array)
-            .map(|a| a.iter().collect())
-            .unwrap_or_else(|| vec![&root]),
-        _ => Vec::new(),
-    };
-
     let mut out = Vec::new();
-    for conv in items {
+    for conv in export_items(&root, "conversations") {
         let Some(msgs) = conv.get("chat_messages").and_then(Value::as_array) else {
             continue;
         };
-        let created_at = parse_timestamp_secs(conv.get("created_at")).unwrap_or(fallback_ts);
-        let updated_at = parse_timestamp_secs(conv.get("updated_at")).unwrap_or(created_at);
+        let created = parse_timestamp_secs(conv.get("created_at"));
+        let updated = parse_timestamp_secs(conv.get("updated_at"));
+        let created_at = created.unwrap_or(fallback_ts);
+        let updated_at = updated.unwrap_or(created_at);
         let turns: Vec<ImportedTurn> = msgs
             .iter()
             .filter_map(|m| {
-                let role = normalize_role(
-                    m.get("sender")
-                        .or_else(|| m.get("role"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("human"),
-                );
+                let role =
+                    normalize_role(first_non_empty_str(m, &["sender", "role"]).unwrap_or("human"));
                 if role == "system" {
                     return None;
                 }
                 let content = extract_claude_msg_text(m);
-                let ts = parse_timestamp_secs(m.get("created_at").or_else(|| m.get("updated_at")))
+                let ts = parse_timestamp_secs(m.get("created_at"))
+                    .or_else(|| parse_timestamp_secs(m.get("updated_at")))
                     .unwrap_or(created_at);
                 (!content.trim().is_empty()).then_some(ImportedTurn {
                     role,
@@ -193,23 +263,16 @@ fn parse_anthropic_json(
         if turns.is_empty() {
             continue;
         }
-        let raw_id = conv
-            .get("uuid")
-            .or_else(|| conv.get("id"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let source_id = match raw_id {
-            Some(id) => format!("claude_export:{id}"),
-            None => format!(
-                "claude_export:{}",
-                stable_hash_hex(&format!("{created_at}:{}", turns[0].content))
-            ),
-        };
-        let raw_name = conv
-            .get("name")
-            .or_else(|| conv.get("title"))
-            .and_then(Value::as_str);
+        let raw_name = first_non_empty_str(conv, &["name", "title"]);
+        let source_id = source_id(
+            "claude_export",
+            conv,
+            created,
+            updated,
+            raw_name,
+            &turns,
+            occurrences,
+        );
         out.push(ImportedConversation::from_turns(
             source_id,
             CLAUDE_EXPORT_ADAPTER_ID,
@@ -228,43 +291,19 @@ fn parse_anthropic_json(
 fn parse_anthropic_projects_json(
     bytes: &[u8],
     fallback_ts: u64,
+    occurrences: &mut HashMap<String, usize>,
 ) -> Result<Vec<ImportedConversation>, String> {
     let root: Value = serde_json::from_slice(bytes)
         .map_err(|e| format!("parsing Claude projects export JSON: {e}"))?;
-    let items: Vec<&Value> = match &root {
-        Value::Array(arr) => arr.iter().collect(),
-        Value::Object(map) => map
-            .get("projects")
-            .and_then(Value::as_array)
-            .map(|a| a.iter().collect())
-            .unwrap_or_else(|| vec![&root]),
-        _ => Vec::new(),
-    };
-
     let mut out = Vec::new();
-    for project in items {
-        let Some(obj) = project.as_object() else {
-            continue;
-        };
-        let raw_name = obj
-            .get("name")
-            .or_else(|| obj.get("title"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let description = obj
-            .get("description")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let prompt_template = obj
-            .get("prompt_template")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-
-        let created_at = parse_timestamp_secs(obj.get("created_at")).unwrap_or(fallback_ts);
-        let updated_at = parse_timestamp_secs(obj.get("updated_at")).unwrap_or(created_at);
+    for obj in export_items(&root, "projects") {
+        let raw_name = first_non_empty_str(obj, &["name", "title"]);
+        let description = first_non_empty_str(obj, &["description"]);
+        let prompt_template = first_non_empty_str(obj, &["prompt_template"]);
+        let created = parse_timestamp_secs(obj.get("created_at"));
+        let updated = parse_timestamp_secs(obj.get("updated_at"));
+        let created_at = created.unwrap_or(fallback_ts);
+        let updated_at = updated.unwrap_or(created_at);
 
         let mut turns = Vec::new();
         let mut overview_sections = Vec::new();
@@ -277,7 +316,7 @@ fn parse_anthropic_projects_json(
         if let Some(prompt) = prompt_template {
             overview_sections.push(format!("Custom Instructions:\n{prompt}"));
         }
-        if description.is_some() || prompt_template.is_some() {
+        if !overview_sections.is_empty() {
             turns.push(ImportedTurn {
                 role: "user".to_string(),
                 content: overview_sections.join("\n\n"),
@@ -285,35 +324,27 @@ fn parse_anthropic_projects_json(
             });
         }
 
-        let doc_entries = obj
-            .get("docs")
-            .or_else(|| obj.get("files"))
-            .and_then(Value::as_array);
+        let doc_entries = ["docs", "files"]
+            .iter()
+            .find_map(|key| obj.get(*key)?.as_array().filter(|docs| !docs.is_empty()));
         if let Some(docs) = doc_entries {
             for doc in docs {
-                let doc_name = doc
-                    .get("filename")
-                    .or_else(|| doc.get("title"))
-                    .or_else(|| doc.get("name"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let doc_body = doc
-                    .get("content")
-                    .or_else(|| doc.get("text"))
-                    .map(extract_value_text)
-                    .unwrap_or_default();
-                let doc_body = doc_body.trim();
-                if doc_body.is_empty() {
+                let doc_name = first_non_empty_str(doc, &["filename", "title", "name"]);
+                let Some(doc_body) = ["content", "text"]
+                    .iter()
+                    .filter_map(|key| doc.get(*key).map(extract_value_text))
+                    .find(|text| !text.trim().is_empty())
+                else {
                     continue;
-                }
+                };
+                let doc_body = doc_body.trim();
                 let content = match doc_name {
                     Some(name) => format!("Project Document: {name}\n\n{doc_body}"),
                     None => doc_body.to_string(),
                 };
-                let doc_ts =
-                    parse_timestamp_secs(doc.get("updated_at").or_else(|| doc.get("created_at")))
-                        .unwrap_or(updated_at);
+                let doc_ts = parse_timestamp_secs(doc.get("updated_at"))
+                    .or_else(|| parse_timestamp_secs(doc.get("created_at")))
+                    .unwrap_or(updated_at);
                 turns.push(ImportedTurn {
                     role: "user".to_string(),
                     content,
@@ -326,23 +357,15 @@ fn parse_anthropic_projects_json(
             continue;
         }
 
-        let raw_id = obj
-            .get("uuid")
-            .or_else(|| obj.get("id"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let source_id = match raw_id {
-            Some(id) => format!("claude_export:project:{id}"),
-            None => format!(
-                "claude_export:project:{}",
-                stable_hash_hex(&format!(
-                    "{created_at}:{}:{}",
-                    raw_name.unwrap_or_default(),
-                    turns[0].content
-                ))
-            ),
-        };
+        let source_id = source_id(
+            "claude_export:project",
+            obj,
+            created,
+            updated,
+            raw_name,
+            &turns,
+            occurrences,
+        );
         let title = raw_name.map(|n| format!("Project: {n}"));
         out.push(ImportedConversation::from_turns(
             source_id,
@@ -375,12 +398,7 @@ pub(crate) fn extract_claude_msg_text(msg: &Value) -> String {
             return joined.join("\n");
         }
     }
-    if let Some(s) = msg
-        .get("text")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(s) = first_non_empty_str(msg, &["text"]) {
         return s.to_string();
     }
     msg.get("content")
