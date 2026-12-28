@@ -9,14 +9,77 @@ use super::{Mutation, NodeRowStore, ProxyDbOp, RowSyncHost, Scalar, SqliteError,
 use crate::mesh_sync::reconcile_rows::{remote_op_allowed, remote_writable_tables};
 use crate::sqlite::rows::RowWrite;
 
-pub(super) fn admits(host: &impl RowSyncHost, op: &ProxyDbOp) -> Result<bool, SqliteError> {
+pub(super) fn admits(
+    host: &impl RowSyncHost,
+    op: &ProxyDbOp,
+    signer: &crate::DeviceId,
+) -> Result<bool, SqliteError> {
     let conn = host.sqlite_conn();
     Ok(
         remote_op_allowed(op, |name| host.is_replicated_app_config_key(name))
             && crate::sqlite::rows::matches_local_schema(conn, op, op.table != "conversations")?
+            && agent_device_id_allowed(conn, op, signer)?
             && !incoming_cdn_suppressed(conn, op)?
             && !only_device_local_changes(op),
     )
+}
+
+/// Enforce signer self-binding on `agents.device_id`: peers may only introduce
+/// their own signing `device_id`, and cannot overwrite, clear, or delete an
+/// existing binding owned by another device (metadata edits preserving it still
+/// converge across paired Macs).
+pub(super) fn agent_device_id_allowed(
+    conn: &rusqlite::Connection,
+    op: &ProxyDbOp,
+    signer: &crate::DeviceId,
+) -> Result<bool, SqliteError> {
+    if op.table != "agents" {
+        return Ok(true);
+    }
+    let signer_hex = signer.to_hex();
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT device_id FROM agents WHERE id = ?1",
+            params![op.row_pk()],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map_err(|error| SqliteError::Other(format!("agents device_id lookup: {error}")))?
+        .flatten()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let foreign_owner = existing
+        .as_deref()
+        .filter(|bound| !bound.eq_ignore_ascii_case(&signer_hex));
+
+    let incoming = match &op.mutation {
+        Mutation::Delete => return Ok(foreign_owner.is_none()),
+        Mutation::Upsert { columns } => {
+            let Some(column) = columns
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case("device_id"))
+            else {
+                return Ok(true);
+            };
+            match &column.value {
+                Scalar::Null => None,
+                Scalar::Text(v) => Some(v.trim()).filter(|v| !v.is_empty()),
+                _ => return Ok(false),
+            }
+        }
+    };
+    let allowed = match foreign_owner {
+        Some(owner) => incoming.is_some_and(|val| val.eq_ignore_ascii_case(owner)),
+        None => incoming.is_none_or(|val| val.eq_ignore_ascii_case(&signer_hex)),
+    };
+    if !allowed {
+        tracing::warn!(
+            signer = %signer_hex.chars().take(8).collect::<String>(),
+            agent_id = %op.row_pk(),
+            "Refusing remote agents op violating device_id signer self-binding"
+        );
+    }
+    Ok(allowed)
 }
 
 fn only_device_local_changes(op: &ProxyDbOp) -> bool {
@@ -60,7 +123,7 @@ impl<H: RowSyncHost> Store for NodeRowStore<H> {
     }
 
     fn apply(&mut self, ctx: OpContext<'_>, op: ProxyDbOp) -> Result<(), SqliteError> {
-        if !admits(&self.db, &op)? {
+        if !admits(&self.db, &op, &ctx.order_key.device)? {
             return Ok(());
         }
         let prepared_close =
@@ -236,6 +299,7 @@ pub(super) fn write_row_if_newer(
     order_key: OrderKey,
 ) -> Result<RowWrite, SqliteError> {
     if !remote_op_allowed(op, |name| host.is_replicated_app_config_key(name))
+        || !agent_device_id_allowed(conn, op, &order_key.device)?
         || only_device_local_changes(op)
     {
         return Ok(RowWrite::Refused);
