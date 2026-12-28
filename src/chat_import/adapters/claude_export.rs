@@ -1,6 +1,6 @@
 //! Anthropic Claude web and desktop export (`conversations.json`, `projects.json`, / `.zip`) adapter.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -64,7 +64,7 @@ impl ChatImportAdapter for ClaudeExportAdapter {
 
     fn parse_conversations(&self, path: &Path) -> Result<Vec<ImportedConversation>, String> {
         let fallback_ts = file_mtime_secs(path);
-        let mut occurrences = HashMap::new();
+        let mut out = Vec::new();
         if path.is_dir() {
             let files =
                 export_files(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
@@ -74,30 +74,22 @@ impl ChatImportAdapter for ClaudeExportAdapter {
                     path.display()
                 ));
             }
-            let mut out = Vec::new();
             for file in files {
                 let raw =
                     fs::read(&file).map_err(|e| format!("reading {}: {e}", file.display()))?;
-                out.extend(parse_part(
-                    &file.to_string_lossy(),
-                    &raw,
-                    fallback_ts,
-                    &mut occurrences,
-                )?);
+                out.extend(parse_part(&file.to_string_lossy(), &raw, fallback_ts)?);
             }
-            return Ok(out);
-        }
-
-        let raw = fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
-        if raw.starts_with(b"PK\x03\x04") {
-            let mut out = Vec::new();
-            for (name, payload) in read_zip_entries(&raw, is_export_name)? {
-                out.extend(parse_part(&name, &payload, fallback_ts, &mut occurrences)?);
+        } else {
+            let raw = fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+            if raw.starts_with(b"PK\x03\x04") {
+                for (name, payload) in read_zip_entries(&raw, is_export_name)? {
+                    out.extend(parse_part(&name, &payload, fallback_ts)?);
+                }
+            } else {
+                out = parse_part(&path.to_string_lossy(), &raw, fallback_ts)?;
             }
-            return Ok(out);
         }
-
-        parse_part(&path.to_string_lossy(), &raw, fallback_ts, &mut occurrences)
+        Ok(disambiguate_source_ids(out))
     }
 }
 
@@ -134,14 +126,13 @@ fn parse_part(
     name: &str,
     raw: &[u8],
     timestamp: u64,
-    occurrences: &mut HashMap<String, usize>,
-) -> Result<Vec<ImportedConversation>, String> {
+) -> Result<Vec<(ImportedConversation, String)>, String> {
     if is_projects_name(name) {
-        return parse_anthropic_projects_json(raw, timestamp, occurrences);
+        return parse_anthropic_projects_json(raw, timestamp);
     }
-    let chats = parse_anthropic_json(raw, timestamp, occurrences)?;
+    let chats = parse_anthropic_json(raw, timestamp)?;
     if chats.is_empty() && looks_like_claude_projects(raw) {
-        return parse_anthropic_projects_json(raw, timestamp, occurrences);
+        return parse_anthropic_projects_json(raw, timestamp);
     }
     Ok(chats)
 }
@@ -198,11 +189,7 @@ fn source_id(
     updated: Option<u64>,
     raw_name: Option<&str>,
     turns: &[ImportedTurn],
-    occurrences: &mut HashMap<String, usize>,
-) -> String {
-    if let Some(id) = first_non_empty_str(obj, &["uuid", "id"]) {
-        return format!("{prefix}:{id}");
-    }
+) -> (String, String) {
     // File modification time belongs to the export, not the record.
     let mut hash = Sha256::new();
     hash.update(created.unwrap_or_default().to_be_bytes());
@@ -216,20 +203,42 @@ fn source_id(
         hash.update(field.as_bytes());
     }
     let digest = format!("{:x}", hash.finalize());
-    let mut id = format!("{prefix}:{}", &digest[..24]);
-    let count = occurrences.entry(id.clone()).or_default();
-    *count += 1;
-    if *count > 1 {
-        id.push_str(&format!(":{count}"));
+    let id = first_non_empty_str(obj, &["uuid", "id"]).unwrap_or(&digest[..24]);
+    (format!("{prefix}:{id}"), digest)
+}
+
+fn disambiguate_source_ids(
+    records: Vec<(ImportedConversation, String)>,
+) -> Vec<ImportedConversation> {
+    let mut used = HashSet::new();
+    let mut duplicates = HashSet::new();
+    for (record, _) in &records {
+        if !used.insert(record.source_id.clone()) {
+            duplicates.insert(record.source_id.clone());
+        }
     }
-    id
+    let mut occurrences = HashMap::<String, usize>::new();
+    records
+        .into_iter()
+        .map(|(mut record, digest)| {
+            if duplicates.contains(&record.source_id) {
+                let base = format!("{}:{}", record.source_id, &digest[..12]);
+                let count = occurrences.entry(base.clone()).or_default();
+                record.source_id = base.clone();
+                while !used.insert(record.source_id.clone()) {
+                    *count += 1;
+                    record.source_id = format!("{base}:{}", *count + 1);
+                }
+            }
+            record
+        })
+        .collect()
 }
 
 fn parse_anthropic_json(
     bytes: &[u8],
     fallback_ts: u64,
-    occurrences: &mut HashMap<String, usize>,
-) -> Result<Vec<ImportedConversation>, String> {
+) -> Result<Vec<(ImportedConversation, String)>, String> {
     let root: Value =
         serde_json::from_slice(bytes).map_err(|e| format!("parsing Claude export JSON: {e}"))?;
     let mut out = Vec::new();
@@ -264,25 +273,21 @@ fn parse_anthropic_json(
             continue;
         }
         let raw_name = first_non_empty_str(conv, &["name", "title"]);
-        let source_id = source_id(
-            "claude_export",
-            conv,
-            created,
-            updated,
-            raw_name,
-            &turns,
-            occurrences,
-        );
-        out.push(ImportedConversation::from_turns(
-            source_id,
-            CLAUDE_EXPORT_ADAPTER_ID,
-            raw_name,
-            "Claude Conversation",
-            "owner".to_string(),
-            created_at,
-            updated_at,
-            vec!["user".to_string(), "Claude".to_string()],
-            turns,
+        let (source_id, digest) =
+            source_id("claude_export", conv, created, updated, raw_name, &turns);
+        out.push((
+            ImportedConversation::from_turns(
+                source_id,
+                CLAUDE_EXPORT_ADAPTER_ID,
+                raw_name,
+                "Claude Conversation",
+                "owner".to_string(),
+                created_at,
+                updated_at,
+                vec!["user".to_string(), "Claude".to_string()],
+                turns,
+            ),
+            digest,
         ));
     }
     Ok(out)
@@ -291,8 +296,7 @@ fn parse_anthropic_json(
 fn parse_anthropic_projects_json(
     bytes: &[u8],
     fallback_ts: u64,
-    occurrences: &mut HashMap<String, usize>,
-) -> Result<Vec<ImportedConversation>, String> {
+) -> Result<Vec<(ImportedConversation, String)>, String> {
     let root: Value = serde_json::from_slice(bytes)
         .map_err(|e| format!("parsing Claude projects export JSON: {e}"))?;
     let mut out = Vec::new();
@@ -324,59 +328,64 @@ fn parse_anthropic_projects_json(
             });
         }
 
-        let doc_entries = ["docs", "files"]
-            .iter()
-            .find_map(|key| obj.get(*key)?.as_array().filter(|docs| !docs.is_empty()));
-        if let Some(docs) = doc_entries {
-            for doc in docs {
-                let doc_name = first_non_empty_str(doc, &["filename", "title", "name"]);
-                let Some(doc_body) = ["content", "text"]
-                    .iter()
-                    .filter_map(|key| doc.get(*key).map(extract_value_text))
-                    .find(|text| !text.trim().is_empty())
-                else {
-                    continue;
-                };
-                let doc_body = doc_body.trim();
-                let content = match doc_name {
-                    Some(name) => format!("Project Document: {name}\n\n{doc_body}"),
-                    None => doc_body.to_string(),
-                };
-                let doc_ts = parse_timestamp_secs(doc.get("updated_at"))
-                    .or_else(|| parse_timestamp_secs(doc.get("created_at")))
-                    .unwrap_or(updated_at);
-                turns.push(ImportedTurn {
-                    role: "user".to_string(),
-                    content,
-                    timestamp: doc_ts,
-                });
+        let mut seen = HashSet::new();
+        for doc in ["docs", "files"]
+            .into_iter()
+            .filter_map(|key| obj.get(key)?.as_array())
+            .flatten()
+        {
+            let doc_name = first_non_empty_str(doc, &["filename", "title", "name"]);
+            let Some(doc_body) = ["content", "text"]
+                .iter()
+                .filter_map(|key| doc.get(*key).map(extract_value_text))
+                .find(|text| !text.trim().is_empty())
+            else {
+                continue;
+            };
+            let doc_body = doc_body.trim();
+            if !seen.insert((doc_name, doc_body.to_owned())) {
+                continue;
             }
+            let content = match doc_name {
+                Some(name) => format!("Project Document: {name}\n\n{doc_body}"),
+                None => doc_body.to_string(),
+            };
+            let doc_ts = parse_timestamp_secs(doc.get("updated_at"))
+                .or_else(|| parse_timestamp_secs(doc.get("created_at")))
+                .unwrap_or(updated_at);
+            turns.push(ImportedTurn {
+                role: "user".to_string(),
+                content,
+                timestamp: doc_ts,
+            });
         }
 
         if turns.is_empty() {
             continue;
         }
 
-        let source_id = source_id(
+        let (source_id, digest) = source_id(
             "claude_export:project",
             obj,
             created,
             updated,
             raw_name,
             &turns,
-            occurrences,
         );
         let title = raw_name.map(|n| format!("Project: {n}"));
-        out.push(ImportedConversation::from_turns(
-            source_id,
-            CLAUDE_EXPORT_ADAPTER_ID,
-            title.as_deref(),
-            "Claude Project",
-            "owner".to_string(),
-            created_at,
-            updated_at,
-            vec!["user".to_string(), "Claude".to_string()],
-            turns,
+        out.push((
+            ImportedConversation::from_turns(
+                source_id,
+                CLAUDE_EXPORT_ADAPTER_ID,
+                title.as_deref(),
+                "Claude Project",
+                "owner".to_string(),
+                created_at,
+                updated_at,
+                vec!["user".to_string(), "Claude".to_string()],
+                turns,
+            ),
+            digest,
         ));
     }
     Ok(out)
