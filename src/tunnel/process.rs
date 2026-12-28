@@ -22,7 +22,7 @@ pub(super) fn instance_dir() -> Result<PathBuf, String> {
 }
 
 pub(super) fn ensure_private_dir(dir: &Path) -> io::Result<()> {
-    if dir.file_name().is_none() {
+    if !dir.is_absolute() || dir.file_name().is_none() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let mut path = PathBuf::new();

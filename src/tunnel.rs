@@ -150,12 +150,14 @@ impl TunnelManager {
         self: &Arc<Self>,
         only_if_generation: Option<u64>,
     ) -> Result<(), String> {
+        let generation =
+            only_if_generation.unwrap_or_else(|| self.generation.load(Ordering::Acquire));
+        let config = self.load_config().await;
         let _lifecycle = self.lifecycle.lock().await;
-        if only_if_generation.is_some_and(|generation| !self.is_current_generation(generation)) {
+        if !self.is_current_generation(generation) {
             return Ok(());
         }
-        let config = self.load_config().await?;
-        let config = match config {
+        let config = match config? {
             Some(config) => config,
             None => {
                 let message = "Tunnel is not configured yet".to_string();
@@ -178,11 +180,11 @@ impl TunnelManager {
         }
 
         let mut start_task = self.start_task.lock().await;
-        {
-            let state = self.state.read().await;
-            if matches!(*state, TunnelState::Starting | TunnelState::Connected) {
-                return Ok(());
-            }
+        if matches!(
+            *self.state.read().await,
+            TunnelState::Starting | TunnelState::Connected
+        ) {
+            return Ok(());
         }
         let dir = match self.runtime_dir.as_ref() {
             Ok(dir) => dir.clone(),
