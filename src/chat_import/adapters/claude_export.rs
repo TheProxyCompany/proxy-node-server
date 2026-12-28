@@ -127,14 +127,19 @@ fn parse_part(
     raw: &[u8],
     timestamp: u64,
 ) -> Result<Vec<(ImportedConversation, String)>, String> {
-    if is_projects_name(name) {
-        return parse_anthropic_projects_json(raw, timestamp);
+    let root: Value =
+        serde_json::from_slice(raw).map_err(|e| format!("parsing Claude export JSON: {e}"))?;
+    let conversations = export_items(&root, "conversations");
+    if conversations
+        .iter()
+        .any(|item| item["chat_messages"].is_array())
+    {
+        Ok(parse_conversations(conversations, timestamp))
+    } else if is_projects_name(name) || looks_like_claude_projects(raw) {
+        Ok(parse_projects(export_items(&root, "projects"), timestamp))
+    } else {
+        Ok(Vec::new())
     }
-    let chats = parse_anthropic_json(raw, timestamp)?;
-    if chats.is_empty() && looks_like_claude_projects(raw) {
-        return parse_anthropic_projects_json(raw, timestamp);
-    }
-    Ok(chats)
 }
 
 fn is_export_name(name: &str) -> bool {
@@ -235,14 +240,9 @@ fn disambiguate_source_ids(
         .collect()
 }
 
-fn parse_anthropic_json(
-    bytes: &[u8],
-    fallback_ts: u64,
-) -> Result<Vec<(ImportedConversation, String)>, String> {
-    let root: Value =
-        serde_json::from_slice(bytes).map_err(|e| format!("parsing Claude export JSON: {e}"))?;
+fn parse_conversations(items: &[Value], fallback_ts: u64) -> Vec<(ImportedConversation, String)> {
     let mut out = Vec::new();
-    for conv in export_items(&root, "conversations") {
+    for conv in items {
         let Some(msgs) = conv.get("chat_messages").and_then(Value::as_array) else {
             continue;
         };
@@ -290,17 +290,12 @@ fn parse_anthropic_json(
             digest,
         ));
     }
-    Ok(out)
+    out
 }
 
-fn parse_anthropic_projects_json(
-    bytes: &[u8],
-    fallback_ts: u64,
-) -> Result<Vec<(ImportedConversation, String)>, String> {
-    let root: Value = serde_json::from_slice(bytes)
-        .map_err(|e| format!("parsing Claude projects export JSON: {e}"))?;
+fn parse_projects(items: &[Value], fallback_ts: u64) -> Vec<(ImportedConversation, String)> {
     let mut out = Vec::new();
-    for obj in export_items(&root, "projects") {
+    for obj in items {
         let raw_name = first_non_empty_str(obj, &["name", "title"]);
         let description = first_non_empty_str(obj, &["description"]);
         let prompt_template = first_non_empty_str(obj, &["prompt_template"]);
@@ -388,7 +383,7 @@ fn parse_anthropic_projects_json(
             digest,
         ));
     }
-    Ok(out)
+    out
 }
 
 pub(crate) fn extract_claude_msg_text(msg: &Value) -> String {
