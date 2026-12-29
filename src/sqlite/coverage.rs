@@ -18,18 +18,6 @@
 //! advance coverage here: remote arrival order is not per-origin prefix-safe,
 //! so only the channel-A apply path — which walks one origin ascending — may
 //! advance a remote origin's claim.
-//!
-//! ## Peer acks
-//!
-//! `mesh_peer_acks` records the channel-B cursor each pulling peer last
-//! presented, qualified by the epoch it presented against. That is a real
-//! served-cursor feed, so [`min_peer_ack`] gives retention a floor built from
-//! what peers have durably walked. A trusted peer with no row for the current
-//! epoch counts zero, which collapses the term and leaves the 30-day horizon
-//! binding — bit-identical to pre-v3 behavior on a mixed fleet. The one
-//! exception is a pairing silent past the retention horizon: a dead device
-//! must not pin the floor at zero forever, so it drops out of the term until
-//! it pulls again.
 
 use std::collections::BTreeMap;
 
@@ -369,19 +357,7 @@ pub fn current_stream_epoch(conn: &rusqlite::Connection) -> Result<[u8; 32], GCE
         .map_err(|_| GCError::Other("relay stream epoch is not 32 bytes".into()))
 }
 
-/// The lowest channel-B position every admitted peer has durably presented for
-/// `current_epoch`. A trusted peer with no row, or a row from a rotated-away
-/// epoch, counts zero — so one silent or v2-only peer collapses the term and
-/// leaves compaction on the horizon rule alone.
-///
-/// A peer with no current-epoch row whose `last_seen_at` predates
-/// `dormant_before` is a dead pairing, not a slow one: it is excluded from
-/// the floor entirely rather than pinning retention at zero forever. The
-/// moment it pulls again it re-enters both `last_seen_at` and the ack table.
-///
-/// `None` when no trusted peer exists besides us — or when every trusted
-/// peer is a dormant pairing — mirroring the peer-count guard in
-/// `retention::safe_relay_floor`: the horizon rule alone governs.
+/// Lowest current-epoch acknowledgment among non-dormant pairings, or `None` if none remain.
 pub fn min_peer_ack(
     conn: &rusqlite::Connection,
     local_device: &DeviceId,
@@ -398,29 +374,17 @@ pub fn min_peer_ack_with_ttl(
     dormant_before: Option<&str>,
     ack_cutoff_secs: Option<i64>,
 ) -> Result<Option<u64>, GCError> {
-    let peers = {
-        let mut stmt = conn
-            .prepare(
-                "SELECT device_id, first_seen_at, last_seen_at FROM devices
-                 WHERE trusted = 1 AND device_id != ?1
-                   AND COALESCE(introduced_by, '') != 'local-history'",
-            )
-            .map_err(|e| GCError::Other(format!("peer ack peers prepare: {e}")))?;
-        let rows = stmt
-            .query_map(params![local_device.to_hex()], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })
-            .map_err(|e| GCError::Other(format!("peer ack peers query: {e}")))?;
-        let mut peers = Vec::new();
-        for row in rows {
-            peers.push(row.map_err(|e| GCError::Other(format!("peer ack peers row: {e}")))?);
-        }
-        peers
-    };
+    let peers = super::retention_pins::paired_devices(conn, local_device)?;
+    minimum_ack_for_peers(conn, &peers, current_epoch, dormant_before, ack_cutoff_secs)
+}
+
+pub(super) fn minimum_ack_for_peers(
+    conn: &rusqlite::Connection,
+    peers: &[(String, String, String)],
+    current_epoch: &[u8; 32],
+    dormant_before: Option<&str>,
+    ack_cutoff_secs: Option<i64>,
+) -> Result<Option<u64>, GCError> {
     if peers.is_empty() {
         return Ok(None);
     }
@@ -434,7 +398,7 @@ pub fn min_peer_ack_with_ttl(
         )
         .map_err(|e| GCError::Other(format!("peer ack prepare: {e}")))?;
     let mut floor = u64::MAX;
-    for (peer, first_seen_at, last_seen_at) in &peers {
+    for (peer, first_seen_at, last_seen_at) in peers {
         let Ok(peer) = DeviceId::from_hex(peer) else {
             return Ok(Some(0));
         };

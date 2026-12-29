@@ -28,6 +28,8 @@ pub(crate) mod retention_pins;
 mod retention_ttl_tests;
 pub mod rows;
 
+pub const TRUST_SUSPENDED: i64 = 2;
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SqliteError {
     #[error("{0}")]
