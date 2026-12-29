@@ -30,13 +30,16 @@ use crate::inference::cloud::openai_compatible::resolve_api_key;
 pub async fn stream(
     http: &Client,
     credentials: &Arc<dyn CredentialStore>,
-    request: InferenceRequest,
+    mut request: InferenceRequest,
     base_url: Option<&str>,
     credential_provider: Option<&str>,
 ) -> Result<InferenceStream, InferenceError> {
     let api_key = resolve_api_key(credentials, credential_provider)?;
     let credential_provider_label = credential_provider.unwrap_or("openai-compatible");
     let is_openrouter_route = is_openrouter_route(base_url, credential_provider_label);
+    if request.model.endpoint.as_deref() != base_url {
+        request.model.endpoint = base_url.map(str::to_owned);
+    }
     let body = merged_request_body(&request, is_openrouter_route)?;
     let api_url = openai_compatible::api_url(base_url, "chat/completions");
     tracing::debug!(
@@ -147,7 +150,7 @@ pub fn targets_gemini(request: &InferenceRequest) -> bool {
             })
 }
 
-pub fn is_xai_model(model: &str) -> bool {
+fn is_xai_model(model: &str) -> bool {
     let model = model.trim().to_ascii_lowercase();
     let model = model
         .strip_prefix("proxy-credits:")
@@ -156,7 +159,7 @@ pub fn is_xai_model(model: &str) -> bool {
     model.starts_with("xai/") || model.starts_with("x-ai/") || model.starts_with("grok-")
 }
 
-pub fn targets_xai(request: &InferenceRequest) -> bool {
+fn targets_xai(request: &InferenceRequest) -> bool {
     let model = &request.model;
     model.auth_provider.as_deref().is_some_and(|provider| {
         provider.eq_ignore_ascii_case("xai") || provider.eq_ignore_ascii_case("x-ai")
