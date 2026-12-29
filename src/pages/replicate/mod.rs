@@ -164,7 +164,7 @@ pub fn validate_manifest(row: &ManifestRow, local_username: &str) -> Result<Page
     Ok(record)
 }
 
-fn validate_files(files: &[PublishedFile], bundle_bytes: u64) -> Result<(), String> {
+pub(crate) fn validate_files(files: &[PublishedFile], bundle_bytes: u64) -> Result<(), String> {
     if files.is_empty() {
         return Err("manifest lists no files".to_string());
     }
