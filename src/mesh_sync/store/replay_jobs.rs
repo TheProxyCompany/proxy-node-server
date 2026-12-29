@@ -363,7 +363,7 @@ pub(super) fn replay_projection_in_txn(
                 "queued replay does not match its durable oplog envelope".to_string(),
             ));
         }
-        _ if !super::row::admits(db, signed_decoded)? => {
+        _ if !super::row::admits(db, signed_decoded, &signed.body.device)? => {
             if durable_envelope.is_some() {
                 super::classify::retract_logged_op(conn, &signed.id)?;
             }
