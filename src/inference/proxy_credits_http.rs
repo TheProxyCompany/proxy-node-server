@@ -1,4 +1,9 @@
 use super::*;
+use rand_core::{OsRng, RngCore};
+
+const PROXY_CREDITS_USER_AGENT: &str = "Proxy/1.0 (proxy-credits)";
+const MAX_EDGE_HTML_RETRIES: u8 = 3;
+const EDGE_HTML_BODY_LIMIT: usize = 64 * 1024;
 
 pub async fn request_raw(
     context: &RemoteOrchardContext<impl crate::mesh_sync::host::MeshPoolHost>,
@@ -110,6 +115,7 @@ pub(super) async fn send_signed_response(
     let body = bytes::Bytes::from(body);
     let mut billing = signer.billing_identity().await?;
     let mut refreshed = false;
+    let mut edge_retries: u8 = 0;
     for attempt in 0..8 {
         let username = &billing.username;
         let device_id = &billing.registry_device_id;
@@ -126,6 +132,7 @@ pub(super) async fn send_signed_response(
         );
         let mut builder = http
             .request(method.clone(), parsed_url.clone())
+            .header("user-agent", PROXY_CREDITS_USER_AGENT)
             .header("x-proxy-username", username)
             .header("x-proxy-request-id", request_id)
             .header("x-proxy-device-id", device_id)
@@ -148,7 +155,8 @@ pub(super) async fn send_signed_response(
             builder = builder.body(body.clone());
         }
         let response = builder.send().await?;
-        if response.status().as_u16() == 401 && !refreshed && attempt < 7 {
+        let status = response.status().as_u16();
+        if status == 401 && !refreshed && attempt < 7 {
             const LIMIT: usize = 64 * 1024;
             if response
                 .content_length()
@@ -197,7 +205,7 @@ pub(super) async fn send_signed_response(
             refreshed = true;
             continue;
         }
-        if response.status().as_u16() == 409 && attempt < 7 {
+        if status == 409 && attempt < 7 {
             let text = response.text().await.unwrap_or_default();
             // This exact response is issued before admission or dispatch. Reuse the
             // same request ID, and never retry a network error or an ambiguous paid
@@ -210,6 +218,58 @@ pub(super) async fn send_signed_response(
                 continue;
             }
             return Err(InferenceError::api_error_from_body(409, text));
+        }
+        if is_retryable_edge_status(status)
+            && edge_retries < MAX_EDGE_HTML_RETRIES
+            && attempt < 7
+            && !has_proxy_origin_header(response.headers())
+        {
+            if response.headers().contains_key("cf-mitigated") {
+                let delay_ms = edge_retry_delay_ms(edge_retries);
+                edge_retries += 1;
+                tracing::warn!(
+                    status,
+                    edge_retries,
+                    request_id,
+                    delay_ms,
+                    "Retrying pre-origin Cloudflare mitigated response"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                continue;
+            }
+            if is_html_content_type(response.headers()) {
+                if response
+                    .content_length()
+                    .is_some_and(|len| len > EDGE_HTML_BODY_LIMIT as u64)
+                {
+                    return Ok(response);
+                }
+                let (parts, resp_body) =
+                    axum::http::Response::<reqwest::Body>::from(response).into_parts();
+                let bytes =
+                    axum::body::to_bytes(axum::body::Body::new(resp_body), EDGE_HTML_BODY_LIMIT)
+                        .await
+                        .map_err(|e| {
+                            InferenceError::api_error_from_body(
+                                status,
+                                format!("Could not read the edge error response: {e}"),
+                            )
+                        })?;
+                if has_cloudflare_edge_marker(&String::from_utf8_lossy(&bytes)) {
+                    let delay_ms = edge_retry_delay_ms(edge_retries);
+                    edge_retries += 1;
+                    tracing::warn!(
+                        status,
+                        edge_retries,
+                        request_id,
+                        delay_ms,
+                        "Retrying pre-origin Cloudflare HTML response"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                    continue;
+                }
+                return Ok(axum::http::Response::from_parts(parts, bytes).into());
+            }
         }
         return Ok(response);
     }
@@ -260,4 +320,40 @@ fn retryable_admission_rejection(status: u16, body: &str) -> bool {
                         && error.get("code").and_then(Value::as_str)
                             == Some("billing_operation_in_progress"))
             })
+}
+
+/// Only status codes that Cloudflare emits before dispatching to the origin Worker:
+/// WAF/challenge blocks (403, 429) and pre-origin TCP/TLS/DNS failures (521-523,
+/// 525, 526, 530). Post-dispatch statuses (502, 503, 504, 520, 524) are excluded
+/// so an already-admitted paid request is never retried into a 409 conflict.
+fn is_retryable_edge_status(status: u16) -> bool {
+    matches!(status, 403 | 429 | 521 | 522 | 523 | 525 | 526 | 530)
+}
+
+fn has_proxy_origin_header(headers: &reqwest::header::HeaderMap) -> bool {
+    headers
+        .keys()
+        .any(|name| name.as_str().starts_with("x-proxy-"))
+}
+
+fn is_html_content_type(headers: &reqwest::header::HeaderMap) -> bool {
+    headers
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.to_ascii_lowercase().contains("text/html"))
+}
+
+fn has_cloudflare_edge_marker(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    lower.contains("attention required!")
+        || lower.contains("cloudflare")
+        || lower.contains("cf-error-details")
+        || lower.contains("cf-ray")
+        || lower.contains("__cf_chl_")
+}
+
+fn edge_retry_delay_ms(retry: u8) -> u64 {
+    let base = (250u64 << retry).min(2_000);
+    let jitter = u64::from(OsRng.next_u32()) % (base / 2 + 1);
+    base + jitter
 }
