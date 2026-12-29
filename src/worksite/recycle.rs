@@ -155,51 +155,10 @@ pub fn recycle(path: &Path, base_ref: &str, source: BaseSource) -> Result<Recycl
     }
     git::git(path, &["checkout", "--detach", base_ref])?;
 
-    // Submodules the synced base newly added are uninitialized (leading '-')
-    // and would be skipped by the reconcile below.
-    if let Ok(status) = git::git(path, &["submodule", "status"]) {
-        for line in status.lines() {
-            let Some(rest) = line.strip_prefix('-') else {
-                continue;
-            };
-            let Some(sub) = rest.split_whitespace().nth(1) else {
-                continue;
-            };
-            tracing::info!(path = %path.display(), sub, "initializing new submodule");
-            git::git_quiet(
-                path,
-                &[
-                    "-c",
-                    "submodule.recurse=false",
-                    "submodule",
-                    "update",
-                    "--init",
-                    "--",
-                    sub,
-                ],
-            );
-        }
-    }
-
     // `--force` always runs the checkout, even when a submodule's HEAD
-    // already matches the recorded pointer. That match is exactly the husk a
-    // killed provision leaves behind - HEAD set, tree never written - and a
-    // plain update calls it up to date forever, so the pool recycles the
-    // husk back to ready untouched. The dirty re-check above has already
-    // refused any tree holding local work, so the only thing `--force` can
-    // overwrite here is a working tree that is provably absent or clean.
-    git::git(
-        path,
-        &[
-            "-c",
-            "submodule.recurse=false",
-            "submodule",
-            "update",
-            "--init",
-            "--recursive",
-            "--force",
-        ],
-    )?;
+    // already matches the recorded pointer, and `update_submodules` seeds any
+    // newly added submodules from shared local object alternates.
+    git::update_submodules(path, std::time::Duration::from_secs(600), false, true, None)?;
 
     Ok(RecycleOutcome {
         head_sha: git::head_sha(path),
