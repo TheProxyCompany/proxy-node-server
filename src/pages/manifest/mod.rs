@@ -60,9 +60,24 @@ pub struct ManifestRow {
 }
 
 impl ManifestRow {
-    /// The manifest the row carries.
+    /// The manifest the row carries, validated for slug, version, and file paths.
     pub fn record(&self) -> Result<PageRecord, SqliteError> {
-        Ok(serde_json::from_slice(&self.page_json)?)
+        if self.page_json.len() > MAX_MANIFEST_BYTES {
+            return Err(SqliteError::Other("manifest exceeds size cap".to_string()));
+        }
+        let record: PageRecord = serde_json::from_slice(&self.page_json)?;
+        if !is_valid_slug(&self.slug) || record.slug != self.slug {
+            return Err(SqliteError::Other("manifest slug mismatch".to_string()));
+        }
+        if record.username != self.username {
+            return Err(SqliteError::Other("manifest username mismatch".to_string()));
+        }
+        if version_of(&self.page_json) != self.version {
+            return Err(SqliteError::Other("manifest version mismatch".to_string()));
+        }
+        super::replicate::validate_files(&record.files, self.bundle_bytes)
+            .map_err(SqliteError::Other)?;
+        Ok(record)
     }
 }
 
