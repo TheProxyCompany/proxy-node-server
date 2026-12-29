@@ -4,16 +4,22 @@ pub(super) use crate::sqlite::rows::FkSuspendGuard;
 use crate::{OpContext, OrderKey, Store, StoreId};
 use rusqlite::{OptionalExtension, params};
 
+use super::agent_binding::{AgentDeviceIdPolicy, agent_device_id_policy};
 use super::{Mutation, NodeRowStore, ProxyDbOp, RowSyncHost, Scalar, SqliteError, store_id};
 
 use crate::mesh_sync::reconcile_rows::{remote_op_allowed, remote_writable_tables};
 use crate::sqlite::rows::RowWrite;
 
-pub(super) fn admits(host: &impl RowSyncHost, op: &ProxyDbOp) -> Result<bool, SqliteError> {
+pub(super) fn admits(
+    host: &impl RowSyncHost,
+    op: &ProxyDbOp,
+    signer: &crate::DeviceId,
+) -> Result<bool, SqliteError> {
     let conn = host.sqlite_conn();
     Ok(
         remote_op_allowed(op, |name| host.is_replicated_app_config_key(name))
             && crate::sqlite::rows::matches_local_schema(conn, op, op.table != "conversations")?
+            && agent_device_id_policy(conn, op, signer)? != AgentDeviceIdPolicy::Refuse
             && !incoming_cdn_suppressed(conn, op)?
             && !only_device_local_changes(op),
     )
@@ -60,7 +66,7 @@ impl<H: RowSyncHost> Store for NodeRowStore<H> {
     }
 
     fn apply(&mut self, ctx: OpContext<'_>, op: ProxyDbOp) -> Result<(), SqliteError> {
-        if !admits(&self.db, &op)? {
+        if !admits(&self.db, &op, &ctx.order_key.device)? {
             return Ok(());
         }
         let prepared_close =
@@ -235,7 +241,9 @@ pub(super) fn write_row_if_newer(
     op: &mut ProxyDbOp,
     order_key: OrderKey,
 ) -> Result<RowWrite, SqliteError> {
+    let agent_policy = agent_device_id_policy(conn, op, &order_key.device)?;
     if !remote_op_allowed(op, |name| host.is_replicated_app_config_key(name))
+        || agent_policy == AgentDeviceIdPolicy::Refuse
         || only_device_local_changes(op)
     {
         return Ok(RowWrite::Refused);
@@ -245,12 +253,16 @@ pub(super) fn write_row_if_newer(
     }
     let op: &ProxyDbOp = op;
     let local_cols = crate::mesh_sync::emit::device_local_columns(&op.table);
+    let strip_device_id = agent_policy == AgentDeviceIdPolicy::StripDeviceId;
     let sanitized;
-    let effective_op = if !local_cols.is_empty()
+    let effective_op = if (!local_cols.is_empty() || strip_device_id)
         && let Mutation::Upsert { columns } = &op.mutation
     {
         let mut filtered = columns.clone();
-        filtered.retain(|col| !local_cols.contains(&col.name.as_str()));
+        filtered.retain(|col| {
+            !local_cols.contains(&col.name.as_str())
+                && !(strip_device_id && col.name.eq_ignore_ascii_case("device_id"))
+        });
         sanitized = ProxyDbOp {
             table: op.table.clone(),
             key: op.key.clone(),
