@@ -29,7 +29,7 @@ impl<H: RowSyncHost> NodeRowStore<H> {
             return Ok(false);
         }
         let decoded = ProxyDbOp::decode(&op.body.payload)?;
-        if !super::row::admits(&self.db, &decoded)? {
+        if !super::row::admits(&self.db, &decoded, &op.body.device)? {
             return Ok(false);
         }
         let envelope_bytes = op
@@ -49,7 +49,7 @@ impl<H: RowSyncHost> NodeRowStore<H> {
                 if remote_op_is_complete(conn, &op.id)? {
                     return Ok(false);
                 }
-                if !super::row::admits(&self.db, &decoded)? {
+                if !super::row::admits(&self.db, &decoded, &op.body.device)? {
                     return Ok(false);
                 }
                 let canonical = super::row::preview_row(conn, &decoded)?;
