@@ -32,6 +32,7 @@ pub mod folder;
 mod head;
 pub mod image;
 pub mod manifest;
+pub mod opsec;
 pub mod publish;
 pub mod replicate;
 pub mod replicator;
@@ -102,6 +103,16 @@ pub(crate) const MAX_SLUG_LEN: usize = 64;
 /// unpublish.
 pub(crate) const CACHE_CONTROL: &str =
     "public, max-age=300, s-maxage=300, stale-while-revalidate=300, stale-if-error=604800";
+/// Cache policy for errors, drafts, and owner-local previews so private bytes
+/// never enter a shared cache.
+pub(crate) const PRIVATE_NO_STORE: &str = "private, no-store";
+
+/// Bundle-root control files that must never be served as page assets.
+pub(crate) fn is_internal_page_file(name: &str) -> bool {
+    name.eq_ignore_ascii_case(PAGE_ERROR_FILE)
+        || name.eq_ignore_ascii_case(PAGE_CONFIG_FILE)
+        || name.eq_ignore_ascii_case(PAGE_MANIFEST_FILE)
+}
 /// `Content-Security-Policy` on every page response. `sandbox` without
 /// `allow-same-origin` gives the document an opaque origin: no storage, no
 /// cookies, and no credentialed same-origin fetch against the proxy.ing
@@ -398,7 +409,7 @@ pub fn resolve_page_path(store: &PagesStore, slug: &str, rest: &str) -> Option<P
         return None;
     }
     let mut relative = split_rest_path(rest)?;
-    if relative.first().copied() == Some(PAGE_ERROR_FILE) {
+    if relative.first().copied().is_some_and(is_internal_page_file) {
         return None;
     }
     // The slug dir must be the store root's own child of exactly that name;

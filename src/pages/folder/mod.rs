@@ -98,23 +98,27 @@ impl PageConfig {
         }
         let raw: serde_yaml::Value = serde_yaml::from_str(&text)
             .map_err(|error| format!("{PAGE_CONFIG_FILE} does not parse: {error}"))?;
+        let Some(mapping) = raw.as_mapping() else {
+            if raw.is_null() {
+                return Ok(Self::default());
+            }
+            return Err(format!("{PAGE_CONFIG_FILE} must be a YAML mapping"));
+        };
         let mut config = Self::default();
-        if let Some(mapping) = raw.as_mapping() {
-            for (key, value) in mapping {
-                let Some(key) = key.as_str() else { continue };
-                match key {
-                    "visibility" => {
-                        let value = value.as_str().unwrap_or_default();
-                        config.visibility = Some(Visibility::parse(value).ok_or_else(|| {
-                            format!(
-                                "{PAGE_CONFIG_FILE}: visibility '{value}' is not one of draft, link, public"
-                            )
-                        })?);
-                    }
-                    "title" => config.title = scalar_string(value),
-                    "description" => config.description = scalar_string(value),
-                    _ => {}
+        for (key, value) in mapping {
+            let Some(key) = key.as_str() else { continue };
+            match key {
+                "visibility" => {
+                    let value = value.as_str().unwrap_or_default();
+                    config.visibility = Some(Visibility::parse(value).ok_or_else(|| {
+                        format!(
+                            "{PAGE_CONFIG_FILE}: visibility '{value}' is not one of draft, link, public"
+                        )
+                    })?);
                 }
+                "title" => config.title = scalar_string(value),
+                "description" => config.description = scalar_string(value),
+                _ => {}
             }
         }
         Ok(config)
