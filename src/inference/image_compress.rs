@@ -14,8 +14,9 @@ use image::{
 };
 use serde_json::Value;
 
-pub const DEFAULT_MAX_LONG_EDGE: u32 = 2048;
-pub const DEFAULT_TARGET_MAX_IMAGE_BYTES: usize = 1_500_000;
+pub const DEFAULT_MAX_LONG_EDGE: u32 = 1536;
+pub const DEFAULT_TARGET_MAX_IMAGE_BYTES: usize = 500_000;
+const LOSSLESS_PASSTHROUGH_MAX_BYTES: usize = 96_000;
 const MAX_DECODED_IMAGE_DIMENSION: u32 = 16_384;
 const MAX_DECODED_IMAGE_BYTES: u64 = 128 * 1024 * 1024;
 /// Result of preparing an image byte slice for outbound inference serialization.
@@ -97,9 +98,13 @@ pub fn prepare_image_for_inference<'a>(
     };
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let (w, h) = decoder.dimensions();
+    let passthrough_bytes = match format {
+        ImageFormat::Jpeg | ImageFormat::WebP => DEFAULT_TARGET_MAX_IMAGE_BYTES,
+        _ => LOSSLESS_PASSTHROUGH_MAX_BYTES,
+    };
     if orientation == Orientation::NoTransforms
         && w.max(h) <= DEFAULT_MAX_LONG_EDGE
-        && bytes.len() <= DEFAULT_TARGET_MAX_IMAGE_BYTES
+        && bytes.len() <= passthrough_bytes
     {
         return original;
     }
@@ -112,6 +117,9 @@ pub fn prepare_image_for_inference<'a>(
         }
         eprintln!("Animation exceeds the inference image limit. Sending a still preview only.");
     }
+    let must_transform = orientation != Orientation::NoTransforms
+        || w.max(h) > DEFAULT_MAX_LONG_EDGE
+        || bytes.len() > DEFAULT_TARGET_MAX_IMAGE_BYTES;
     let Ok(mut image) = DynamicImage::from_decoder(decoder) else {
         return original;
     };
@@ -123,18 +131,7 @@ pub fn prepare_image_for_inference<'a>(
             FilterType::CatmullRom,
         );
     }
-    if format != ImageFormat::Jpeg {
-        let mut png = Cursor::new(Vec::new());
-        if image.write_to(&mut png, ImageFormat::Png).is_ok()
-            && png.get_ref().len() <= DEFAULT_TARGET_MAX_IMAGE_BYTES
-        {
-            return PreparedInferenceImage {
-                media_type: Cow::Borrowed("image/png"),
-                bytes: Cow::Owned(png.into_inner()),
-            };
-        }
-    }
-    for edge in [DEFAULT_MAX_LONG_EDGE, 1536, 1280, 1024, 768, 512] {
+    for edge in [DEFAULT_MAX_LONG_EDGE, 1280, 1024, 768, 512] {
         if edge != DEFAULT_MAX_LONG_EDGE {
             if image.width().max(image.height()) <= edge {
                 continue;
@@ -142,10 +139,13 @@ pub fn prepare_image_for_inference<'a>(
             image = image.resize(edge, edge, FilterType::CatmullRom);
         }
         let rgb = flatten_to_rgb8(&image);
-        for quality in [85, 75, 65, 55] {
+        for quality in [82, 74, 65, 55] {
             if let Some(jpeg) =
                 encode_jpeg(&rgb, quality).filter(|buf| buf.len() <= DEFAULT_TARGET_MAX_IMAGE_BYTES)
             {
+                if !must_transform && jpeg.len() >= bytes.len() {
+                    return original;
+                }
                 return PreparedInferenceImage {
                     media_type: Cow::Borrowed("image/jpeg"),
                     bytes: Cow::Owned(jpeg),
@@ -237,5 +237,44 @@ fn normalize_uri(uri: &mut String) {
             prepared.media_type,
             STANDARD.encode(bytes)
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::RgbaImage;
+
+    #[test]
+    fn screenshot_png_data_uri_compresses_to_1536_jpeg() {
+        let mut img = RgbaImage::new(2560, 1440);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            let v = ((x.wrapping_mul(17) ^ y.wrapping_mul(31)).wrapping_add((x + y) / 3)) as u8;
+            px.0 = [v / 2, (x / 5) as u8, (y / 5) as u8, 255];
+        }
+        let mut out = Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(img)
+            .write_to(&mut out, ImageFormat::Png)
+            .unwrap();
+        let png = out.into_inner();
+        let mut payload = serde_json::json!({
+            "messages": [{
+                "role": "user",
+                "content": [{
+                    "type": "image_url",
+                    "image_url": { "url": format!("data:image/png;base64,{}", STANDARD.encode(&png)) }
+                }]
+            }]
+        });
+        compress_oversized_data_images_in_json(&mut payload);
+        let url = payload["messages"][0]["content"][0]["image_url"]["url"]
+            .as_str()
+            .unwrap();
+        assert!(url.starts_with("data:image/jpeg;base64,"));
+        let (_, b64) = url.split_once(',').unwrap();
+        let jpeg = STANDARD.decode(b64).unwrap();
+        assert!(jpeg.len() <= DEFAULT_TARGET_MAX_IMAGE_BYTES);
+        let decoded = image::load_from_memory(&jpeg).unwrap();
+        assert_eq!(decoded.width(), DEFAULT_MAX_LONG_EDGE);
     }
 }
