@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'pull_request' && (github.event.action != 'labeled' || github.event.label.name == 'merge-queue') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && (github.event.action != 'labeled' || github.event.label.name == 'merge-queue') }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -13,10 +18,25 @@ env:
 jobs:
   fmt:
     name: rustfmt
-    runs-on: [self-hosted, ci-cd]
+    if: ${{ github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'merge-queue' }}
+    runs-on: ${{ (github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'merge-queue')) && fromJSON('["self-hosted","merge-queue"]') || fromJSON('["self-hosted","ci-cd"]') }}
     steps:
       - uses: actions/checkout@v4
+      - name: Check green-tree marker
+        id: dedupe
+        run: &check_green_tree |
+          MARKERS="$HOME/.proxy-ci-cache/proxy-node-server/${{ github.job }}/green-trees"
+          mkdir -p "$MARKERS"
+          TREE_SHA=$(git rev-parse 'HEAD^{tree}')
+          echo "tree_sha=$TREE_SHA" >> "$GITHUB_OUTPUT"
+          if { [ "${{ github.event_name }}" = "push" ] || { [ "${{ github.event_name }}" = "pull_request" ] && [ "${{ github.event.action }}" = "labeled" ]; }; } && [ -f "$MARKERS/$TREE_SHA" ]; then
+            echo "Tree $TREE_SHA already passed for ${{ github.job }}; skipping redundant run."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
       - name: Select Rust toolchain
+        if: steps.dedupe.outputs.skip != 'true'
         run: &select_toolchain |
           export PATH="$HOME/.cargo/bin:/opt/homebrew/opt/rustup/bin:/usr/local/opt/rustup/bin:/opt/homebrew/bin:$PATH"
           toolchain="$RUSTUP_TOOLCHAIN"
@@ -29,29 +49,60 @@ jobs:
           echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
           "$bin/rustc" -V
           "$bin/cargo" -V
-      - run: cargo fmt --all -- --check
+      - if: steps.dedupe.outputs.skip != 'true'
+        run: cargo fmt --all -- --check
+      - name: Record green tree
+        if: steps.dedupe.outputs.skip != 'true'
+        run: &record_green_tree |
+          MARKERS="$HOME/.proxy-ci-cache/proxy-node-server/${{ github.job }}/green-trees"
+          mkdir -p "$MARKERS"
+          date -u +%Y-%m-%dT%H:%M:%SZ > "$MARKERS/${{ steps.dedupe.outputs.tree_sha }}"
+          ls -t "$MARKERS" | tail -n +201 | while read -r old; do rm -f "$MARKERS/$old"; done
 
   msrv:
     name: msrv
-    runs-on: [self-hosted, ci-cd]
+    if: ${{ github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'merge-queue' }}
+    runs-on: ${{ (github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'merge-queue')) && fromJSON('["self-hosted","merge-queue"]') || fromJSON('["self-hosted","ci-cd"]') }}
     steps:
       - uses: actions/checkout@v4
-      - run: *select_toolchain
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build --locked --all-features
+      - name: Check green-tree marker
+        id: dedupe
+        run: *check_green_tree
+      - if: steps.dedupe.outputs.skip != 'true'
+        run: *select_toolchain
+      - if: steps.dedupe.outputs.skip != 'true'
+        uses: Swatinem/rust-cache@v2
+      - if: steps.dedupe.outputs.skip != 'true'
+        run: cargo build --locked --all-features
+      - name: Record green tree
+        if: steps.dedupe.outputs.skip != 'true'
+        run: *record_green_tree
 
   build-test:
     name: build + test
-    runs-on: [self-hosted, ci-cd]
+    if: ${{ github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'merge-queue' }}
+    runs-on: ${{ (github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'merge-queue')) && fromJSON('["self-hosted","merge-queue"]') || fromJSON('["self-hosted","ci-cd"]') }}
     steps:
       - uses: actions/checkout@v4
-      - run: *select_toolchain
-      - uses: Swatinem/rust-cache@v2
+      - name: Check green-tree marker
+        id: dedupe
+        run: *check_green_tree
+      - if: steps.dedupe.outputs.skip != 'true'
+        run: *select_toolchain
+      - if: steps.dedupe.outputs.skip != 'true'
+        uses: Swatinem/rust-cache@v2
       - name: Build (all features)
+        if: steps.dedupe.outputs.skip != 'true'
         run: cargo build --locked --all-features
       - name: Build (library, no default features)
+        if: steps.dedupe.outputs.skip != 'true'
         run: cargo build --locked --no-default-features
       - name: Test HTTP, native process, crypto, and signed peer boundaries
-        run: cargo test --locked --all-features --lib --test n_node_sync --test two_node_sync --test adversarial_sync_security
+        if: steps.dedupe.outputs.skip != 'true'
+        run: cargo test --locked --all-features --lib --test n_node_sync --test two_node_sync --test adversarial_sync_security --test conversation_projection
       - name: Clippy
+        if: steps.dedupe.outputs.skip != 'true'
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - name: Record green tree
+        if: steps.dedupe.outputs.skip != 'true'
+        run: *record_green_tree

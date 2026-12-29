@@ -201,6 +201,17 @@ fn local_table_schema(
 
 impl TableSchema {
     fn admits(&self, op: &ProxyDbOp) -> bool {
+        self.admits_identity(op)
+            && match &op.mutation {
+                Mutation::Upsert { columns } => self
+                    .required_columns
+                    .iter()
+                    .all(|name| columns.iter().any(|column| column.name == *name)),
+                Mutation::Delete => true,
+            }
+    }
+
+    fn admits_identity(&self, op: &ProxyDbOp) -> bool {
         if self.primary_key.is_empty()
             || self.primary_key.len() != op.key.len()
             || !self.primary_key.iter().zip(&op.key).all(|(name, key)| {
@@ -216,10 +227,6 @@ impl TableSchema {
         columns
             .iter()
             .all(|column| is_valid_ident(&column.name) && names.insert(column.name.as_str()))
-            && self
-                .required_columns
-                .iter()
-                .all(|name| names.contains(name.as_str()))
             && op.key.iter().all(|key| {
                 columns
                     .iter()
@@ -228,12 +235,23 @@ impl TableSchema {
     }
 }
 
+/// `complete` is false for a table whose projection supplies the required
+/// columns an upsert leaves out.
 #[cfg(feature = "node-host")]
 pub(crate) fn matches_local_schema(
     conn: &rusqlite::Connection,
     op: &ProxyDbOp,
+    complete: bool,
 ) -> Result<bool, SqliteError> {
-    Ok(is_valid_ident(&op.table) && local_table_schema(conn, &op.table)?.admits(op))
+    if !is_valid_ident(&op.table) {
+        return Ok(false);
+    }
+    let schema = local_table_schema(conn, &op.table)?;
+    Ok(if complete {
+        schema.admits(op)
+    } else {
+        schema.admits_identity(op)
+    })
 }
 
 pub fn write_row(
@@ -244,7 +262,7 @@ pub fn write_row(
     Ok(project_row(conn, op, replicated_tables)? == RowWrite::Changed)
 }
 
-fn project_row(
+pub(crate) fn project_row(
     conn: &rusqlite::Connection,
     op: &ProxyDbOp,
     replicated_tables: &[&str],
