@@ -49,12 +49,12 @@ pub async fn create_thread(
     if !req.attachments.is_empty() {
         payload["attachments"] = attachments_payload(req.attachments);
     }
-    let (status, body) = send(bearer(
+    let (status, headers, body) = send_with_headers(bearer(
         request(reqwest::Method::POST, base_url, "/client/v1/threads")?.json(&payload),
         token,
     ))
     .await?;
-    client_data(status, &body)?
+    client_data_with_headers(status, &headers, &body)?
         .get("id")
         .and_then(Value::as_str)
         .map(str::to_string)
@@ -118,7 +118,7 @@ async fn post_message(
     payload: &Value,
 ) -> Result<(), ClientError> {
     let encoded = utf8_percent_encode(thread_id, UNRESERVED);
-    let (status, body) = send(bearer(
+    let (status, headers, body) = send_with_headers(bearer(
         request(
             reqwest::Method::POST,
             base_url,
@@ -128,5 +128,5 @@ async fn post_message(
         token,
     ))
     .await?;
-    client_data(status, &body).map(|_| ())
+    client_data_with_headers(status, &headers, &body).map(|_| ())
 }

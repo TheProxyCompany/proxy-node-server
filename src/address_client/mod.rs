@@ -21,12 +21,15 @@ pub struct RemoteMessagesPage {
 }
 
 pub const AVATAR_TINTABLE_HEADER: &str = "x-proxy-avatar-tintable";
+pub const TOKEN_REVOKED_HEADER: &str = "x-proxy-token-revoked";
 pub const MAX_AVATAR_BYTES: usize = 4 * 1024 * 1024;
 const NO_SUCH_CLIENT: &str = "No client with that client_id has registered here";
 const READ_AT_MOST: usize = 64 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
+    #[error("the address explicitly revoked this connection")]
+    Revoked,
     #[error("the address no longer admits this connection")]
     Unauthorized,
     #[error("{status} from the address: {body}")]
@@ -46,7 +49,7 @@ impl ClientError {
         match self {
             Self::Unreachable(_) => true,
             Self::Refused { status, .. } => edge_offline(*status),
-            Self::Unauthorized | Self::Transport(_) => false,
+            Self::Revoked | Self::Unauthorized | Self::Transport(_) => false,
         }
     }
 
@@ -59,7 +62,7 @@ impl ClientError {
             Self::Refused { status, .. } => {
                 (400..500).contains(status) && !matches!(status, 408 | 429)
             }
-            Self::Unauthorized => true,
+            Self::Revoked | Self::Unauthorized => true,
             Self::Unreachable(_) | Self::Transport(_) => false,
         }
     }

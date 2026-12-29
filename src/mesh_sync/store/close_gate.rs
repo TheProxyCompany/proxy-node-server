@@ -101,7 +101,8 @@ pub(super) fn prepare_remote_apply_close<H: RowSyncHost>(
     order_key: OrderKey,
     stage_budget: std::time::Duration,
 ) -> Result<RemoteCloseDecision<H::CloseGuard>, SqliteError> {
-    if !is_potential_conversation_close(signed_decoded) || !super::row::admits(db, signed_decoded)?
+    if !is_potential_conversation_close(signed_decoded)
+        || !super::row::admits(db, signed_decoded, &op.body.device)?
     {
         return Ok(RemoteCloseDecision::Proceed(None));
     }
@@ -183,7 +184,7 @@ pub(super) fn prepare_replay_close<H: RowSyncHost>(
     row: &ProxyDbOp,
     defer_budget: std::time::Duration,
 ) -> Result<ReplayCloseDecision<H::CloseGuard>, SqliteError> {
-    if !is_potential_conversation_close(row) || !super::row::admits(db, row)? {
+    if !is_potential_conversation_close(row) || !super::row::admits(db, row, &signed.body.device)? {
         return Ok(ReplayCloseDecision::Proceed(None));
     }
     let order_key = signed.order_key();
