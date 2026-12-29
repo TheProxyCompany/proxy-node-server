@@ -295,8 +295,8 @@ pub fn roster_priming_window_open() -> bool {
 /// still in flight. A peer that is untrusted once the roster has settled gets
 /// `403`, which is a real revocation. No ops are served in either case, so this
 /// changes retry semantics only, never access.
-pub fn untrusted_pull_refusal(roster_priming: bool) -> (StatusCode, &'static str) {
-    if roster_priming {
+pub fn untrusted_pull_refusal(retryable: bool) -> (StatusCode, &'static str) {
+    if retryable {
         (
             StatusCode::SERVICE_UNAVAILABLE,
             "Device roster is still priming",
@@ -336,6 +336,16 @@ pub fn authenticate_pull_request<S: MeshPullSocket + ?Sized>(
     match socket.is_peer_trusted(&peer) {
         Ok(true) => {}
         Ok(false) => {
+            match socket.peer_trust_is_suspended(&peer) {
+                Ok(true) => {
+                    let (status, message) = untrusted_pull_refusal(true);
+                    return Err((status, message.to_string()));
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    return Err((StatusCode::INTERNAL_SERVER_ERROR, error.to_string()));
+                }
+            }
             let priming = match socket.is_device_roster_primed() {
                 Ok(primed) => !primed && roster_priming_window_open(),
                 Err(error) => {
@@ -382,6 +392,15 @@ pub trait PullHandler: Clone + Send + Sync + 'static {
     /// once [`Self::lookup_peer_sec1`] returns a key).
     fn is_peer_trusted(&self, _peer: &DeviceId) -> Result<bool, String> {
         Ok(true)
+    }
+
+    /// Whether `peer`'s stored trust is suspended rather than revoked
+    /// (defaults to `false`).
+    ///
+    /// A suspended pairing is not trusted today and not revoked either, so the
+    /// pull gate answers it with a retryable priming refusal instead of `403`.
+    fn peer_trust_is_suspended(&self, _peer: &DeviceId) -> Result<bool, String> {
+        Ok(false)
     }
 
     /// Whether this node's device roster has finished its first account-feed
@@ -442,6 +461,16 @@ pub fn pull_router<H: PullHandler>(handler: H) -> axum::Router {
         match handler.is_peer_trusted(&peer) {
             Ok(true) => {}
             Ok(false) => {
+                match handler.peer_trust_is_suspended(&peer) {
+                    Ok(true) => {
+                        let (status, message) = untrusted_pull_refusal(true);
+                        return (status, message).into_response();
+                    }
+                    Ok(false) => {}
+                    Err(message) => {
+                        return (StatusCode::INTERNAL_SERVER_ERROR, message).into_response();
+                    }
+                }
                 let priming = match handler.is_device_roster_primed() {
                     Ok(primed) => !primed && roster_priming_window_open(),
                     Err(message) => {

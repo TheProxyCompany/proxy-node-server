@@ -479,6 +479,7 @@ struct TrustGateHandler {
     devices: Arc<Mutex<DeviceRegistry>>,
     trusted: bool,
     roster_primed: bool,
+    suspended: bool,
 }
 
 impl crate::net::PullHandler for TrustGateHandler {
@@ -501,6 +502,10 @@ impl crate::net::PullHandler for TrustGateHandler {
 
     fn is_peer_trusted(&self, _peer: &DeviceId) -> Result<bool, String> {
         Ok(self.trusted)
+    }
+
+    fn peer_trust_is_suspended(&self, _peer: &DeviceId) -> Result<bool, String> {
+        Ok(self.suspended)
     }
 
     fn is_device_roster_primed(&self) -> Result<bool, String> {
@@ -547,7 +552,12 @@ async fn post_pull_request(base_url: &str, client: &DeviceIdentity) -> (u16, Str
     (status, body)
 }
 
-fn trust_gate(trusted: bool, roster_primed: bool, peers: &[&DeviceIdentity]) -> TrustGateHandler {
+fn trust_gate(
+    trusted: bool,
+    roster_primed: bool,
+    suspended: bool,
+    peers: &[&DeviceIdentity],
+) -> TrustGateHandler {
     let mut registry = DeviceRegistry::new();
     for peer in peers {
         registry.insert_key(*peer.verifying_key());
@@ -557,13 +567,14 @@ fn trust_gate(trusted: bool, roster_primed: bool, peers: &[&DeviceIdentity]) -> 
         devices: Arc::new(Mutex::new(registry)),
         trusted,
         roster_primed,
+        suspended,
     }
 }
 
 #[tokio::test]
 async fn previously_vouched_peer_during_roster_priming_gets_503() {
     let sibling = DeviceIdentity::generate();
-    let base = spawn_trust_gate(trust_gate(false, false, &[&sibling])).await;
+    let base = spawn_trust_gate(trust_gate(false, false, false, &[&sibling])).await;
 
     let (status, body) = post_pull_request(&base, &sibling).await;
 
@@ -577,7 +588,7 @@ async fn previously_vouched_peer_during_roster_priming_gets_503() {
 #[tokio::test]
 async fn untrusted_peer_after_roster_primed_still_gets_403() {
     let revoked = DeviceIdentity::generate();
-    let base = spawn_trust_gate(trust_gate(false, true, &[&revoked])).await;
+    let base = spawn_trust_gate(trust_gate(false, true, false, &[&revoked])).await;
 
     let (status, body) = post_pull_request(&base, &revoked).await;
 
@@ -592,7 +603,7 @@ async fn unknown_device_never_sees_the_roster_priming_refusal() {
     // 503 is the security boundary the priming window must never cross.
     let stranger = DeviceIdentity::generate();
     let known = DeviceIdentity::generate();
-    let base = spawn_trust_gate(trust_gate(false, false, &[&known])).await;
+    let base = spawn_trust_gate(trust_gate(false, false, false, &[&known])).await;
 
     let (status, body) = post_pull_request(&base, &stranger).await;
 
@@ -622,4 +633,21 @@ fn roster_priming_ceiling_closes_the_window() {
         started,
         started + ROSTER_PRIMING_WINDOW + Duration::from_secs(1)
     ));
+}
+
+#[tokio::test]
+async fn suspended_peer_gets_retryable_503_even_after_the_roster_settled() {
+    // A suspended pairing is a stored third state (`trusted = 2`), not a boot
+    // artefact: the roster can be fully settled and the peer still must not be
+    // told its trust was revoked, because the account feed will restore it.
+    let suspended = DeviceIdentity::generate();
+    let base = spawn_trust_gate(trust_gate(false, true, true, &[&suspended])).await;
+
+    let (status, body) = post_pull_request(&base, &suspended).await;
+
+    assert_eq!(
+        status, 503,
+        "suspended trust must stay retryable, body: {body}"
+    );
+    assert_eq!(body.trim(), "Device roster is still priming");
 }
