@@ -224,7 +224,7 @@ pub(super) async fn send_signed_response(
             && attempt < 7
             && !has_proxy_origin_header(response.headers())
         {
-            if response.headers().contains_key("cf-mitigated") {
+            if is_cloudflare_mitigated_header(response.headers()) {
                 let delay_ms = edge_retry_delay_ms(edge_retries);
                 edge_retries += 1;
                 tracing::warn!(
@@ -343,13 +343,22 @@ fn is_html_content_type(headers: &reqwest::header::HeaderMap) -> bool {
         .is_some_and(|value| value.to_ascii_lowercase().contains("text/html"))
 }
 
+fn is_cloudflare_mitigated_header(headers: &reqwest::header::HeaderMap) -> bool {
+    headers
+        .get("cf-mitigated")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.to_ascii_lowercase().contains("challenge"))
+}
+
+/// Matches Cloudflare-specific challenge/block DOM markers rather than generic
+/// prose ("attention required!", "cloudflare") or universal request metadata
+/// ("cf-ray"), which can appear on origin-generated HTML responses.
 fn has_cloudflare_edge_marker(body: &str) -> bool {
     let lower = body.to_ascii_lowercase();
-    lower.contains("attention required!")
-        || lower.contains("cloudflare")
+    lower.contains("__cf_chl_")
+        || lower.contains("/cdn-cgi/challenge-platform")
         || lower.contains("cf-error-details")
-        || lower.contains("cf-ray")
-        || lower.contains("__cf_chl_")
+        || lower.contains("id=\"cf-wrapper\"")
 }
 
 fn edge_retry_delay_ms(retry: u8) -> u64 {
