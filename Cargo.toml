@@ -118,3 +118,7 @@ required-features = ["harness"]
 [[example]]
 name = "bench_mesh"
 required-features = ["harness"]
+
+[[test]]
+name = "worksite_submodules"
+required-features = ["node-host"]
