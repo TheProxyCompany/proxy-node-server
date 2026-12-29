@@ -58,6 +58,15 @@ pub fn store_attachment_bytes(
     filename: Option<&str>,
     mime_type: Option<&str>,
 ) -> Result<String, ContentError> {
+    if let Some((bytes, extension, _)) = super::normalize_image(
+        data,
+        filename.unwrap_or_default(),
+        mime_type.unwrap_or_default(),
+    )
+    .map_err(ContentError::TransformFailed)?
+    {
+        return Ok(store_bytes(data_dir, &bytes, extension)?.hash);
+    }
     let extension = effective_attachment_extension(data, filename, mime_type);
     let stored = store_bytes(data_dir, data, &extension)?;
     Ok(stored.hash)

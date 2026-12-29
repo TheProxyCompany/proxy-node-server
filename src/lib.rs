@@ -14,6 +14,7 @@ pub mod file_store;
 pub mod harness;
 pub mod hlc;
 pub mod identity;
+pub mod image;
 pub mod kv;
 pub mod log;
 #[cfg(feature = "pull-http")]

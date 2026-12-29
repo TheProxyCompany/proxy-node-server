@@ -7,6 +7,7 @@ pub mod none;
 pub mod storage;
 pub mod types;
 
+pub use crate::image::normalize_image;
 pub use fetch::{FetchedContent, fetch};
 pub use storage::{
     MAX_CONTENT_BLOB_BYTES, attachment_extension, attachment_reference, compute_hash, content_dir,
