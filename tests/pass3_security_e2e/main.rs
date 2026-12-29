@@ -150,13 +150,26 @@ fn peer_b_cannot_spoof_or_overwrite_human_mac_a_agents_device_id() {
     );
     assert!(store.apply_remote(&mac_a_bind).unwrap());
 
-    // Device-id-only clear targeting Mac A's bound agent is refused outright.
-    let hijack = seal(
-        &peer_b,
-        25,
-        &make_op("agents", &[("id", "mac-a-agent")], &[("device_id", None)]),
-    );
-    assert!(!store.apply_remote(&hijack).unwrap());
+    for (clock, binding) in [(24, None), (25, Some(peer_b_hex.as_str()))] {
+        let change = seal(
+            &peer_b,
+            clock,
+            &make_op(
+                "agents",
+                &[("id", "mac-a-agent")],
+                &[("device_id", binding)],
+            ),
+        );
+        assert!(!store.apply_remote(&change).unwrap());
+        let latest: i64 = RowSyncHost::sqlite_conn(store.inner())
+            .query_row(
+                "SELECT max(hlc) FROM oplog_db.oplog_heads WHERE table_name = 'agents'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(latest, 22);
+    }
 
     // Claiming a third foreign device's id on Mac A's bound agent is also refused.
     let peer_c_hex = DeviceIdentity::generate().device_id().to_hex();

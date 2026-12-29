@@ -60,9 +60,10 @@ pub(super) fn agent_device_id_policy(
                 Scalar::Text(v) => Some(v.trim()).filter(|v| !v.is_empty()),
                 _ => return Ok(AgentDeviceIdPolicy::Refuse),
             };
-            let other = columns
-                .iter()
-                .any(|c| !c.name.eq_ignore_ascii_case("device_id"));
+            let other = columns.iter().any(|c| {
+                !c.name.eq_ignore_ascii_case("device_id")
+                    && !op.key.iter().any(|k| k.col.eq_ignore_ascii_case(&c.name))
+            });
             (parsed, other)
         }
     };
