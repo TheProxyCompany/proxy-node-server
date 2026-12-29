@@ -246,3 +246,19 @@ pub fn select_metrics_port(preferred_port: i32) -> Result<i32, String> {
 fn metrics_port_range_error(err: TryFromIntError) -> String {
     format!("Invalid cloudflared metrics port: {}", err)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener as StdTcpListener;
+
+    #[test]
+    fn select_metrics_port_skips_busy_preferred_port() {
+        let listener = StdTcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let preferred_port = listener.local_addr().unwrap().port();
+        let selected_port = select_metrics_port(i32::from(preferred_port)).unwrap();
+
+        assert_ne!(selected_port, i32::from(preferred_port));
+        assert!((1..=65_535).contains(&selected_port));
+    }
+}
