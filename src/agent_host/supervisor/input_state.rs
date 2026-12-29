@@ -152,9 +152,14 @@ impl DirIndex {
             }
             Some("input_done") => {
                 if let Some(id) = record["id"].as_str() {
+                    if record["status"].as_str() == Some("daemon_shutdown") {
+                        return;
+                    }
                     let outcome = match record["status"].as_str() {
                         Some("error") => SeatInputOutcome::Error,
-                        Some("interrupted" | "aborted") => SeatInputOutcome::Interrupted,
+                        Some("interrupted" | "aborted" | "user_stop") => {
+                            SeatInputOutcome::Interrupted
+                        }
                         _ => SeatInputOutcome::Done,
                     };
                     self.inputs.entry(id.to_owned()).or_default().outcome = Some(outcome);

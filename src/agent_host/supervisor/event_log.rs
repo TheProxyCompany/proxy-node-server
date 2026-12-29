@@ -259,6 +259,7 @@ impl EventLog {
                 event["type"].as_str(),
                 Some("input_result" | "agent_settled")
             ) && let Some(status) = event.get("status").and_then(Value::as_str)
+                && status != "daemon_shutdown"
             {
                 self.input_outcomes.insert(input.into(), status.into());
             }
