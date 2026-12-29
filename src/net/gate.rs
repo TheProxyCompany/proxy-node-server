@@ -14,8 +14,10 @@ use axum::{
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use hmac::{Hmac, Mac};
 use p256::ecdsa::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 
 use crate::identity::{DeviceId, DeviceIdentity};
 use crate::oauth::ask_proof::PartyScope;
@@ -28,6 +30,20 @@ pub const DEVICE_REQUEST_MAX_SKEW_SECONDS: u64 = 300;
 pub const MAX_DEVICE_DISPATCH_BODY_BYTES: usize = 32 * 1024 * 1024;
 pub const PARTY_BEARER_METADATA_KEY: &str = "party_bearer";
 pub const EDGE_MAIL_DELIVERY_HEADER: &str = "x-proxy-edge-mail-delivery";
+/// Timestamp and signature half of the edge mail delivery contract. The sibling
+/// definition lives in `proxy-web-services`, `cloudflare/workers/_shared/
+/// edge-mail-signature.ts`, which is the single source of truth for both sides.
+pub const EDGE_MAIL_DELIVERY_TIMESTAMP_HEADER: &str = "x-proxy-edge-mail-timestamp";
+pub const EDGE_MAIL_DELIVERY_SIGNATURE_HEADER: &str = "x-proxy-edge-mail-signature";
+pub const EDGE_MAIL_DELIVERY_SIGNATURE_VERSION: &str = "v1";
+/// A delivery older or newer than this is rejected: five minutes is wide enough
+/// for a slow origin handshake and narrow enough that a captured signature is
+/// not replayable for long.
+pub const EDGE_MAIL_DELIVERY_MAX_SKEW_SECONDS: u64 = 300;
+/// Shared secret provisioned on both the edge worker and this origin.
+pub const EDGE_MAIL_DELIVERY_SECRET_ENV: &str = "EDGE_MAIL_DELIVERY_SECRET";
+/// Response stamp telling the edge worker which state its delivery met.
+pub const EDGE_MAIL_DELIVERY_STATE_HEADER: &str = "x-proxy-edge-mail-delivery-state";
 pub const RESOLVE_IN_PROXY: &str = "This Move can only be made from Proxy. A client on the address holds a bearer, not this Mac's trusted device key. Open the Move in Proxy and decide there.";
 
 pub const DEVICE_CLAIM_HEADERS: &[&str] = &[
@@ -119,6 +135,159 @@ pub fn is_edge_mail_inbound_request(method: &Method, path: &str, headers: &Heade
     *method == Method::POST
         && (path == "/client/v1/proxy-ing/mail/inbound" || path == "/v1/mail/inbound")
         && header_str(headers, EDGE_MAIL_DELIVERY_HEADER) == Some("1")
+}
+
+/// Why an edge mail delivery was refused. Mirrors `EdgeMailDeliveryFailure` in
+/// `edge-mail-signature.ts` so both sides name the same failure the same way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EdgeMailDeliveryFailure {
+    MissingTimestamp,
+    StaleTimestamp,
+    MissingSignature,
+    BadSignature,
+    RecipientMismatch,
+}
+
+impl EdgeMailDeliveryFailure {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MissingTimestamp => "missing_timestamp",
+            Self::StaleTimestamp => "stale_timestamp",
+            Self::MissingSignature => "missing_signature",
+            Self::BadSignature => "bad_signature",
+            Self::RecipientMismatch => "recipient_mismatch",
+        }
+    }
+}
+
+/// Outcome of checking an inbound edge mail delivery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EdgeMailDeliveryVerdict {
+    /// A fresh, correct signature over exactly this recipient and body.
+    Verified,
+    /// No shared secret on this host yet. Rollout-only state: the delivery is
+    /// admitted but stamped and logged as unverified. See
+    /// `EDGE_MAIL_DELIVERY_SECRET_ENV` for how long this may live.
+    SecretUnconfigured,
+    /// Fail closed: the delivery is not from the edge worker.
+    Rejected(EdgeMailDeliveryFailure),
+}
+
+impl EdgeMailDeliveryVerdict {
+    pub fn state_str(self) -> &'static str {
+        match self {
+            Self::Verified => "verified",
+            Self::SecretUnconfigured => "secret-unconfigured",
+            Self::Rejected(_) => "rejected",
+        }
+    }
+}
+
+/// The canonical string both sides sign, byte for byte.
+///
+/// UTF-8, `\n` between fields, raw delivery body last and untouched:
+///
+/// ```text
+/// v1
+/// <unix timestamp seconds>
+/// <username the envelope is addressed to>
+/// <raw JSON body>
+/// ```
+///
+/// The body is appended as bytes, never re-serialized, because the edge signs
+/// the exact payload it puts on the wire.
+pub fn edge_mail_delivery_canonical(timestamp: &str, username: &str, body: &[u8]) -> Vec<u8> {
+    let mut canonical = Vec::with_capacity(body.len() + timestamp.len() + username.len() + 8);
+    canonical.extend_from_slice(EDGE_MAIL_DELIVERY_SIGNATURE_VERSION.as_bytes());
+    canonical.push(b'\n');
+    canonical.extend_from_slice(timestamp.as_bytes());
+    canonical.push(b'\n');
+    canonical.extend_from_slice(username.as_bytes());
+    canonical.push(b'\n');
+    canonical.extend_from_slice(body);
+    canonical
+}
+
+/// HMAC-SHA256 over the canonical string, lowercase hex.
+pub fn edge_mail_delivery_signature(
+    secret: &str,
+    timestamp: &str,
+    username: &str,
+    body: &[u8],
+) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes())
+        .expect("hmac-sha256 accepts a key of any length");
+    mac.update(&edge_mail_delivery_canonical(timestamp, username, body));
+    let tag = mac.finalize().into_bytes();
+    let mut hex = String::with_capacity(tag.len() * 2);
+    for byte in tag {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    hex
+}
+
+/// Verify an inbound edge mail delivery.
+///
+/// `username` is the mailbox this origin is serving, taken from routing rather
+/// than from the body, so a signature minted for one recipient cannot authorize
+/// a delivery to another. `secret` comes from [`EDGE_MAIL_DELIVERY_SECRET_ENV`];
+/// an empty or missing secret is reported as [`EdgeMailDeliveryVerdict::
+/// SecretUnconfigured`] instead of being treated as a wrong signature.
+pub fn verify_edge_mail_delivery(
+    secret: Option<&str>,
+    headers: &HeaderMap,
+    username: &str,
+    body: &[u8],
+    now_seconds: Option<u64>,
+) -> EdgeMailDeliveryVerdict {
+    let Some(secret) = secret.map(str::trim).filter(|secret| !secret.is_empty()) else {
+        return EdgeMailDeliveryVerdict::SecretUnconfigured;
+    };
+
+    let Some(timestamp) = header_str(headers, EDGE_MAIL_DELIVERY_TIMESTAMP_HEADER) else {
+        return EdgeMailDeliveryVerdict::Rejected(EdgeMailDeliveryFailure::MissingTimestamp);
+    };
+    let Some(signature) = header_str(headers, EDGE_MAIL_DELIVERY_SIGNATURE_HEADER) else {
+        return EdgeMailDeliveryVerdict::Rejected(EdgeMailDeliveryFailure::MissingSignature);
+    };
+
+    let (Ok(sent_at), Some(now)) = (
+        timestamp.parse::<u64>(),
+        now_seconds.or_else(|| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .map(|elapsed| elapsed.as_secs())
+        }),
+    ) else {
+        return EdgeMailDeliveryVerdict::Rejected(EdgeMailDeliveryFailure::StaleTimestamp);
+    };
+    if sent_at.abs_diff(now) > EDGE_MAIL_DELIVERY_MAX_SKEW_SECONDS {
+        return EdgeMailDeliveryVerdict::Rejected(EdgeMailDeliveryFailure::StaleTimestamp);
+    }
+
+    let Some(presented) = signature.strip_prefix(EDGE_MAIL_DELIVERY_SIGNATURE_VERSION) else {
+        return EdgeMailDeliveryVerdict::Rejected(EdgeMailDeliveryFailure::BadSignature);
+    };
+    let Some(presented) = presented.strip_prefix('=') else {
+        return EdgeMailDeliveryVerdict::Rejected(EdgeMailDeliveryFailure::BadSignature);
+    };
+    let expected = edge_mail_delivery_signature(secret, timestamp, username, body);
+    if !bytes_equal_constant_time(presented.as_bytes(), expected.as_bytes()) {
+        return EdgeMailDeliveryVerdict::Rejected(EdgeMailDeliveryFailure::BadSignature);
+    }
+
+    EdgeMailDeliveryVerdict::Verified
+}
+
+/// ASCII case-insensitive constant-time comparison, matching the sender's hex
+/// comparison without leaking where the first mismatch sits.
+fn bytes_equal_constant_time(left: &[u8], right: &[u8]) -> bool {
+    left.len() == right.len()
+        && left
+            .to_ascii_lowercase()
+            .ct_eq(&right.to_ascii_lowercase())
+            .into()
 }
 
 pub fn family_of(method: &Method, path: &str) -> Option<&'static str> {

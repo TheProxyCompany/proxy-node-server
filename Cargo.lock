@@ -2362,6 +2362,7 @@ dependencies = [
  "futures",
  "futures-util",
  "hex",
+ "hmac",
  "html2text",
  "iana-time-zone",
  "image",
