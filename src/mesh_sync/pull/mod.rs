@@ -275,6 +275,14 @@ impl<P: MeshPoolHost> crate::net::PullHandler for PullState<P> {
             .map_err(|e| e.to_string())
     }
 
+    /// The account feed clears this flag before each reconciliation pass and
+    /// sets it again once the roster is settled, which also bounds the boot
+    /// trust reset: a sibling demoted at startup is "priming", not "revoked",
+    /// until the first pass completes.
+    fn is_device_roster_primed(&self) -> Result<bool, String> {
+        Ok(self.mesh.is_account_feed_reconciled())
+    }
+
     fn is_coverage_primed(&self) -> Result<bool, String> {
         let db = self.proxy_pool.get().map_err(|e| e.to_string())?;
         crate::mesh_sync::coverage::is_primed(db.sqlite_conn()).map_err(|e| e.to_string())

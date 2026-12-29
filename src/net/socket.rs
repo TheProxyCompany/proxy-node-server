@@ -79,6 +79,13 @@ pub trait MeshPullSocket {
         Ok(true)
     }
 
+    /// Whether the local device roster has finished its first account-feed
+    /// reconciliation. While `false`, an untrusted peer is refused with a
+    /// retryable "Device roster is still priming" instead of a hard 403.
+    fn is_device_roster_primed(&self) -> Result<bool, Self::Error> {
+        Ok(true)
+    }
+
     /// Whether per-origin coverage is primed and ready to serve/pull v3.
     fn is_coverage_primed(&self) -> Result<bool, Self::Error> {
         Ok(true)

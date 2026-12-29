@@ -58,8 +58,10 @@ pub use pull_client::{
     unix_ms, validate_pull_reset,
 };
 pub use pull_server::{
-    PullAck, PullHandler, admit_pull_ack, authenticate_pull_request, build_pull_page,
-    classify_pull_request_error, pull_ack_decision, pull_needs_reset, pull_router, reset_pull_page,
+    PullAck, PullHandler, ROSTER_PRIMING_WINDOW, admit_pull_ack, authenticate_pull_request,
+    build_pull_page, classify_pull_request_error, pull_ack_decision, pull_needs_reset, pull_router,
+    reset_pull_page, roster_priming_ceiling_open, roster_priming_window_open,
+    untrusted_pull_refusal,
 };
 pub use server::{ServeState, relay_router, router};
 pub use socket::{MeshPullHost, MeshPullSocket, OpLogPullSocket, PullAdmission, PullStorage};
