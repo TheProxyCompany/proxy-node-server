@@ -185,10 +185,15 @@ pub(crate) async fn serve(
     };
     let version = manifest.as_ref().map(|(_, version)| version.clone());
     let record = manifest.and_then(|(record, _)| record);
-    let visibility = record
+    // Files land before `page.json` does. Until the record says who may see the
+    // page, only its owner can.
+    let Some(visibility) = record
         .as_ref()
         .map(|record| record.visibility)
-        .unwrap_or_default();
+        .or((!public).then_some(publish::Visibility::Draft))
+    else {
+        return not_found_with(&store, None);
+    };
     if public && visibility == publish::Visibility::Draft {
         return not_found_with(&store, Some("draft"));
     }
