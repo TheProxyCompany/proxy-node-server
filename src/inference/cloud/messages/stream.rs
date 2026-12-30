@@ -142,7 +142,12 @@ pub(crate) fn parse_sse_event(
                 "end_turn" | "stop" => ProviderFinishReason::Stop,
                 "max_tokens" => ProviderFinishReason::Length,
                 "tool_use" => ProviderFinishReason::ToolUse,
-                "content_filter" => ProviderFinishReason::ContentFilter,
+                "content_filter" | "refusal" => ProviderFinishReason::ContentFilter,
+                "model_context_window_exceeded" => ProviderFinishReason::Length,
+                "malformed_function_call"
+                | "unexpected_tool_call"
+                | "MALFORMED_FUNCTION_CALL"
+                | "UNEXPECTED_TOOL_CALL" => ProviderFinishReason::MalformedFunctionCall,
                 _ => ProviderFinishReason::Stop,
             };
 

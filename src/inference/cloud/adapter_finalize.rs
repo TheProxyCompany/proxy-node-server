@@ -51,6 +51,7 @@ impl ResponseEventAdapter {
         let incomplete_reason = match finish_reason {
             ProviderFinishReason::Length => Some("max_output_tokens"),
             ProviderFinishReason::ContentFilter => Some("content_filter"),
+            ProviderFinishReason::MalformedFunctionCall => Some("malformed_function_call"),
             ProviderFinishReason::Stop | ProviderFinishReason::ToolUse => None,
         };
         if let Some(reason) = incomplete_reason {
@@ -213,5 +214,117 @@ impl ResponseEventAdapter {
             stop_token: None,
             generation: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod malformed_function_call_tests {
+    use super::*;
+    use crate::inference::cloud::chat_completions::stream::{
+        StreamParseState as ChatState, parse_sse_event_with_state as parse_chat_sse,
+    };
+    use crate::inference::cloud::generate_content::sse::parse_sse_event as parse_gemini_sse;
+    use crate::inference::cloud::messages::stream::{
+        AnthropicStreamState, parse_sse_event as parse_anthropic_sse,
+    };
+
+    #[test]
+    fn malformed_and_unexpected_tool_calls_finalize_as_incomplete_across_stream_adapters() {
+        for finish in ["MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL"] {
+            let gemini_raw = serde_json::json!({
+                "candidates": [{
+                    "content": {"role": "model", "parts": [{"text": "Starting worker now."}]},
+                    "finishReason": finish
+                }],
+                "usageMetadata": {"promptTokenCount": 12, "candidatesTokenCount": 5, "totalTokenCount": 17}
+            })
+            .to_string();
+            let chunks = parse_gemini_sse("message", &gemini_raw);
+            let mut adapter = ResponseEventAdapter::new(
+                "gemini-4-carbon",
+                InferenceStreamMetadataHandle::default(),
+            );
+            let mut saw_incomplete = false;
+            for chunk in chunks {
+                for ev in adapter.ingest(chunk.expect("valid chunk")) {
+                    if let ResponseEvent::ResponseIncomplete(ref inc) = ev {
+                        assert_eq!(inc.response.status, OutputStatus::Incomplete);
+                        assert_eq!(
+                            inc.response
+                                .incomplete_details
+                                .as_ref()
+                                .map(|d| d.reason.as_str()),
+                            Some("malformed_function_call")
+                        );
+                        saw_incomplete = true;
+                    }
+                    assert!(
+                        !matches!(ev, ResponseEvent::ResponseCompleted(_)),
+                        "malformed tool call must never emit ResponseCompleted"
+                    );
+                }
+            }
+            assert!(
+                saw_incomplete,
+                "Gemini {finish} must emit ResponseIncomplete"
+            );
+        }
+
+        let mut chat_state = ChatState::default();
+        let chat_raw = serde_json::json!({
+            "choices": [{"delta": {"content": "Trying tool"}, "finish_reason": "malformed_function_call"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14}
+        })
+        .to_string();
+        let mut chat_adapter =
+            ResponseEventAdapter::new("gpt-6.3-astra", InferenceStreamMetadataHandle::default());
+        let mut chat_incomplete = false;
+        for chunk in parse_chat_sse("message", &chat_raw, &mut chat_state) {
+            for ev in chat_adapter.ingest(chunk.expect("valid chat chunk")) {
+                if let ResponseEvent::ResponseIncomplete(ref inc) = ev {
+                    assert_eq!(
+                        inc.response
+                            .incomplete_details
+                            .as_ref()
+                            .map(|d| d.reason.as_str()),
+                        Some("malformed_function_call")
+                    );
+                    chat_incomplete = true;
+                }
+            }
+        }
+        assert!(
+            chat_incomplete,
+            "Chat Completions malformed_function_call must emit ResponseIncomplete"
+        );
+
+        let mut anth_state = AnthropicStreamState::default();
+        let anth_raw = serde_json::json!({
+            "type": "message_delta",
+            "delta": {"stop_reason": "unexpected_tool_call"},
+            "usage": {"output_tokens": 3}
+        })
+        .to_string();
+        let mut anth_adapter =
+            ResponseEventAdapter::new("test-model", InferenceStreamMetadataHandle::default());
+        let mut anth_incomplete = false;
+        for chunk in parse_anthropic_sse("message_delta", &anth_raw, &mut anth_state) {
+            for ev in anth_adapter.ingest(chunk.expect("valid anthropic chunk")) {
+                if let ResponseEvent::ResponseIncomplete(ref inc) = ev {
+                    assert_eq!(
+                        inc.response
+                            .incomplete_details
+                            .as_ref()
+                            .map(|d| d.reason.as_str()),
+                        Some("malformed_function_call")
+                    );
+                    anth_incomplete = true;
+                }
+            }
+        }
+        assert!(
+            anth_incomplete,
+            "Messages stream unexpected_tool_call must emit ResponseIncomplete"
+        );
     }
 }

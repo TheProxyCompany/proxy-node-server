@@ -145,12 +145,13 @@ pub fn take_complete_line(buffer: &mut Vec<u8>) -> Option<String> {
     )
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProviderFinishReason {
     Stop,
     Length,
     ToolUse,
     ContentFilter,
+    MalformedFunctionCall,
 }
 
 #[derive(Clone, Debug)]
