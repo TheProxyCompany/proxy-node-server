@@ -1,11 +1,12 @@
 use super::supervise::resolve_retryable_input_id_from_outcomes;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Seek, Write};
+use std::io::{BufReader, Seek, Write};
 use std::path::Path;
 
 use serde_json::Value;
 
+use super::ops_control::{HistoryRecord, read_history_event};
 use super::{HostError, HostEvent};
 
 pub fn host_stop_message(event: &Value) -> Option<String> {
@@ -331,13 +332,17 @@ pub(super) fn open_log(path: &Path, id: &str) -> Result<EventLog, HostError> {
 }
 
 fn repair_log_sequences(path: &Path, id: &str) -> Result<(), HostError> {
-    let raw = std::fs::read_to_string(path)?;
+    // Repair streams the log for the same reason reads do: one oversized record
+    // must not be loaded whole. An omitted record is rewritten as its placeholder.
+    let mut reader = BufReader::with_capacity(1 << 20, File::open(path)?);
     let mut repaired = Vec::new();
     let mut seq = 0u64;
     let mut creator_id: Option<String> = None;
-    for line in raw.lines() {
-        let Ok(mut event) = serde_json::from_str::<HostEvent>(line) else {
-            continue;
+    while let Some(record) = read_history_event(&mut reader)? {
+        let mut event = match record {
+            HistoryRecord::Event(event) => event,
+            HistoryRecord::Omitted { event, terminated } if terminated => event,
+            HistoryRecord::Omitted { .. } | HistoryRecord::Torn => break,
         };
         if event.agent_id != id {
             continue;
@@ -366,8 +371,7 @@ pub(super) fn read_log(
     id: &str,
     repair_incomplete_tail: bool,
 ) -> Result<EventLog, HostError> {
-    let mut reader = BufReader::new(file.try_clone()?);
-    let mut line = String::new();
+    let mut reader = BufReader::with_capacity(1 << 20, file.try_clone()?);
     let mut log = EventLog {
         file,
         sequence: 0,
@@ -396,18 +400,27 @@ pub(super) fn read_log(
         creator_id: None,
     };
     let mut valid_end = 0;
-    loop {
-        line.clear();
-        if reader.read_line(&mut line)? == 0 {
-            break;
-        }
-        if !line.ends_with('\n') {
-            if repair_incomplete_tail {
-                log.file.set_len(valid_end)?;
+    // The boot path reads history a record at a time, so a single huge tool
+    // output is skipped by its header instead of being loaded into memory.
+    while let Some(record) = read_history_event(&mut reader)? {
+        let event = match record {
+            HistoryRecord::Event(event) => event,
+            HistoryRecord::Omitted { event, terminated } => {
+                if !terminated {
+                    if repair_incomplete_tail {
+                        log.file.set_len(valid_end)?;
+                    }
+                    break;
+                }
+                event
             }
-            break;
-        }
-        let event: HostEvent = serde_json::from_str(&line)?;
+            HistoryRecord::Torn => {
+                if repair_incomplete_tail {
+                    log.file.set_len(valid_end)?;
+                }
+                break;
+            }
+        };
         if event.sequence != log.sequence + 1 || event.agent_id != id {
             return Err(HostError::Invalid(
                 "host event log sequence is corrupt".into(),
@@ -431,4 +444,79 @@ pub(super) fn read_log(
     }
     log.bytes = valid_end;
     Ok(log)
+}
+
+#[cfg(test)]
+mod boot_read_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn record(sequence: u64, event: Value) -> String {
+        format!(
+            "{}\n",
+            serde_json::to_string(&HostEvent {
+                sequence,
+                agent_id: "proxy".into(),
+                event,
+            })
+            .unwrap()
+        )
+    }
+
+    /// The real boot read, driven with the shape of row that stopped the fleet:
+    /// one tool output far above the cap, surrounded by ordinary events.
+    #[test]
+    fn the_boot_read_survives_a_giant_tool_output() {
+        let dir = std::env::temp_dir().join(format!("boot-read-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("events.jsonl");
+        {
+            let mut file = File::create(&path).unwrap();
+            file.write_all(
+                record(
+                    1,
+                    json!({"type":"host_instance_registered","creator_id":"creator"}),
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            let text = "y".repeat(64 * 1024 * 1024);
+            file.write_all(record(2, json!({"type":"tool_execution_end","text":text})).as_bytes())
+                .unwrap();
+            file.write_all(record(3, json!({"type":"input_result","status":"done"})).as_bytes())
+                .unwrap();
+            file.sync_all().unwrap();
+        }
+        let size = std::fs::metadata(&path).unwrap().len();
+        assert!(size > 64 * 1024 * 1024, "fixture kept the giant row");
+
+        let started = std::time::Instant::now();
+        let file = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        let log = read_log(file, "proxy", true).unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(log.sequence, 3, "every record kept its place");
+        assert_eq!(
+            log.bytes, size,
+            "byte accounting reached the end of the file"
+        );
+        let omitted = log
+            .recent
+            .iter()
+            .find(|event| event.sequence == 2)
+            .expect("the giant row is still addressable");
+        assert_eq!(omitted.event["type"], "host_event_omitted");
+        assert!(omitted.event["bytes"].as_u64().unwrap() > 64 * 1024 * 1024);
+        assert!(
+            omitted.event.get("text").is_none(),
+            "the payload stayed on disk"
+        );
+        assert!(log.recent.iter().any(|event| event.sequence == 3));
+        println!("boot read of {size} bytes took {elapsed:?} and kept no payload");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
