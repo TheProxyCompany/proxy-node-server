@@ -38,15 +38,16 @@ use crate::inference::cloud::openai_compatible::resolve_api_key;
 pub async fn stream(
     http: &Client,
     credentials: &Arc<dyn CredentialStore>,
-    request: InferenceRequest,
+    mut request: InferenceRequest,
     base_url: Option<&str>,
     credential_provider: Option<&str>,
 ) -> Result<InferenceStream, InferenceError> {
     let api_key = resolve_api_key(credentials, credential_provider)?;
     let credential_provider_label = credential_provider.unwrap_or("openai-compatible");
-    let is_openrouter_route = credential_provider
-        .map(|provider| is_openrouter_route(base_url, provider))
-        .unwrap_or(false);
+    let is_openrouter_route = is_openrouter_route(base_url, credential_provider_label);
+    if request.model.endpoint.as_deref() != base_url {
+        request.model.endpoint = base_url.map(str::to_owned);
+    }
     let body = merged_request_body(&request, is_openrouter_route)?;
     let api_url = openai_compatible::api_url(base_url, "chat/completions");
     tracing::debug!(
@@ -81,24 +82,41 @@ pub async fn stream(
     }
 
     let gemini = targets_gemini(&request);
-    Ok(parse_response(response, request.model.name, gemini).await)
+    let anthropic = anthropic_reasoning::is_anthropic_model_id(&request.model);
+    Ok(stream_response_with_flags(response, request.model.name, gemini, anthropic).await)
 }
 
 /// Parse the shared OpenAI streaming protocol, including incremental tool calls and trailing usage.
 pub async fn stream_response(response: reqwest::Response, model: String) -> InferenceStream {
     let gemini = is_gemini_model(&model);
-    parse_response(response, model, gemini).await
+    let anthropic = anthropic_reasoning::is_anthropic_model(&model);
+    stream_response_with_flags(response, model, gemini, anthropic).await
 }
 
-async fn parse_response(
+pub async fn stream_response_for_model(
+    response: reqwest::Response,
+    model: &crate::inference::ModelId,
+) -> InferenceStream {
+    let gemini = model.api_format == crate::inference::ApiFormat::GenerateContent
+        || model
+            .auth_provider
+            .as_deref()
+            .is_some_and(|p| p.eq_ignore_ascii_case("google") || p.eq_ignore_ascii_case("gemini"))
+        || is_gemini_model(&model.name);
+    let anthropic = anthropic_reasoning::is_anthropic_model_id(model);
+    stream_response_with_flags(response, model.name.clone(), gemini, anthropic).await
+}
+
+async fn stream_response_with_flags(
     response: reqwest::Response,
     model: String,
     gemini: bool,
+    anthropic: bool,
 ) -> InferenceStream {
     let mut parse_state = StreamParseState {
         started: false,
         gemini,
-        anthropic: anthropic_reasoning::is_anthropic_model(&model),
+        anthropic,
         ..Default::default()
     };
     let provider_rx = spawn_sse_parser(response, move |event_type, data| {

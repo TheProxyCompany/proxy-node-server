@@ -29,7 +29,7 @@ pub fn merged_request_body_with_reasoning(
     request: &InferenceRequest,
     is_openrouter_route: bool,
     allow_openrouter_reasoning: bool,
-    is_proxy_credits_route: bool,
+    is_paid_route: bool,
 ) -> Result<Value, InferenceError> {
     crate::inference::reject_native_responses_items(&request.messages, "Chat Completions")
         .map_err(InferenceError::InvalidRequest)?;
@@ -48,7 +48,7 @@ pub fn merged_request_body_with_reasoning(
         }
         openrouter_reasoning::validate_history(&message.content)?;
     }
-    if anthropic_reasoning::is_anthropic_model(&request.model.name) {
+    if anthropic_reasoning::is_anthropic_model_id(&request.model) {
         for message in &request.messages {
             for block in anthropic_reasoning::history_blocks(&message.content) {
                 if is_openrouter_route {
@@ -67,7 +67,7 @@ pub fn merged_request_body_with_reasoning(
         request,
         is_openrouter_route,
         allow_openrouter_reasoning,
-        is_proxy_credits_route,
+        is_paid_route,
     );
     let mut body = serde_json::to_value(typed)
         .map_err(|e| InferenceError::StreamParse(format!("serialize request body: {e}")))?;
@@ -75,6 +75,9 @@ pub fn merged_request_body_with_reasoning(
         (request.model.request_config.as_ref(), body.as_object_mut())
     {
         for (key, value) in config {
+            if key == "messages" || is_catalog_metadata_key(key) {
+                continue;
+            }
             if is_openrouter_route && key == "thinking" {
                 if thinking_extra_wants_reasoning(value) && !body_map.contains_key("reasoning") {
                     let effort = config
@@ -93,6 +96,23 @@ pub fn merged_request_body_with_reasoning(
         }
     }
     Ok(body)
+}
+
+/// Proxy-internal `model_catalog.request_config` keys that must never be overlaid onto
+/// upstream provider HTTP JSON request bodies.
+fn is_catalog_metadata_key(key: &str) -> bool {
+    key.starts_with("pricing_per_")
+        || key.starts_with("audio_pricing_")
+        || matches!(
+            key,
+            "rollover_policy"
+                | "pricing_tiers"
+                | "price_per_image_usd"
+                | "price_per_minute_usd"
+                | "price_per_1k_chars"
+                | "image_video_pricing_input"
+                | "vertex_location"
+        )
 }
 
 /// Whether a `request_config` `thinking` extra asks for reasoning to be on.
@@ -140,7 +160,7 @@ fn resolved_tool_name(
     name: Option<&str>,
     tool_use_id: &str,
     tool_name_by_id: &HashMap<&str, String>,
-    is_proxy_credits_route: bool,
+    is_paid_route: bool,
 ) -> Option<String> {
     if let Some(name) = name {
         return Some(name.to_owned());
@@ -148,7 +168,7 @@ fn resolved_tool_name(
     if let Some(name) = tool_name_by_id.get(tool_use_id) {
         return Some(name.clone());
     }
-    if is_proxy_credits_route {
+    if is_paid_route {
         return None;
     }
     let prefix = tool_use_id
@@ -163,15 +183,15 @@ pub(crate) fn build_request_with_reasoning(
     request: &InferenceRequest,
     is_openrouter_route: bool,
     allow_openrouter_reasoning: bool,
-    is_proxy_credits_route: bool,
+    is_paid_route: bool,
 ) -> OpenAIRequest {
-    let xai = !is_openrouter_route && !is_proxy_credits_route && targets_xai(request);
+    let xai = !is_openrouter_route && !is_paid_route && targets_xai(request);
     let mut messages: Vec<OpenAIMessage> = Vec::new();
     let gemini = targets_gemini(request);
     let openrouter_video = is_openrouter_route && gemini;
     // The caller's prompt-cache marks mean something only to Anthropic models.
     let carry_cache_marks =
-        is_proxy_credits_route && anthropic_reasoning::is_anthropic_model(&request.model.name);
+        is_paid_route && anthropic_reasoning::is_anthropic_model_id(&request.model);
 
     // Kimi-class chat models require every `tool` message to carry a resolvable name.
     let mut tool_name_by_id: HashMap<&str, String> = HashMap::new();
@@ -222,7 +242,7 @@ pub(crate) fn build_request_with_reasoning(
                             name,
                             tool_use_id,
                             &tool_name_by_id,
-                            is_proxy_credits_route,
+                            is_paid_route,
                         )
                     },
                     content: Some(OpenAIContent::Text(content.clone())),
@@ -325,7 +345,7 @@ pub(crate) fn build_request_with_reasoning(
         };
 
         let thinking = if msg.role == Role::Assistant
-            && anthropic_reasoning::is_anthropic_model(&request.model.name)
+            && anthropic_reasoning::is_anthropic_model_id(&request.model)
         {
             anthropic_reasoning::history_blocks(&msg.content)
         } else {
@@ -350,9 +370,29 @@ pub(crate) fn build_request_with_reasoning(
         let has_provider_reasoning = msg.content.iter().any(|b| {
             matches!(b, ContentBlock::ProviderReasoning { .. }) && !b.is_local_engine_state()
         });
+        let is_deepseek_provider = request
+            .model
+            .auth_provider
+            .as_deref()
+            .is_some_and(|p| p.eq_ignore_ascii_case("deepseek"))
+            || request
+                .model
+                .name
+                .trim()
+                .strip_prefix("proxy-credits:")
+                .unwrap_or(request.model.name.trim())
+                .to_ascii_lowercase()
+                .starts_with("deepseek/")
+            || request
+                .model
+                .capabilities
+                .as_ref()
+                .and_then(|c| c.get("requires_reasoning_content_on_tool_calls"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
         let deepseek_tool = (request.reasoning == Some(true) || request.reasoning_effort.is_some())
             && tool_calls.is_some()
-            && request.model.name.to_ascii_lowercase().contains("deepseek");
+            && is_deepseek_provider;
         let reasoning_content = (msg.role == Role::Assistant && !has_provider_reasoning)
             .then(|| {
                 msg.reasoning_content

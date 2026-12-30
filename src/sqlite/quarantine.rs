@@ -456,7 +456,12 @@ pub fn record_verified_ops(
                 .map_err(|error| {
                     SqliteError::Other(format!("check verified remote op presence: {error}"))
                 })?;
-            if in_oplog {
+            #[cfg(feature = "node-host")]
+            let pending_mismatch = !in_oplog && conn.execute("UPDATE oplog_db.external_row_pending_ops SET verified_digest = ?2 WHERE op_id = ?1 AND envelope = ?3", params![op_id, digest.as_slice(), envelope])? == 0
+                && conn.query_row("SELECT EXISTS(SELECT 1 FROM oplog_db.external_row_pending_ops WHERE op_id = ?1 AND envelope IS NOT NULL)", [op_id], |row| row.get::<_, bool>(0))?;
+            #[cfg(not(feature = "node-host"))]
+            let pending_mismatch = false;
+            if in_oplog || pending_mismatch {
                 return Err(SqliteError::Other(format!(
                     "verified remote op {} is not durably present with the verified envelope",
                     encode_hex(op_id)

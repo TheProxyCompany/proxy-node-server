@@ -12,13 +12,11 @@ fn model_slug(model: &str) -> String {
 
 pub fn is_gemini_model(model: &str) -> bool {
     let model = model_slug(model);
-    let slug = model
-        .strip_prefix("google/")
-        .or_else(|| model.strip_prefix("gemini/"))
-        .unwrap_or(&model);
-    slug.strip_prefix("models/")
-        .unwrap_or(slug)
-        .starts_with("gemini-")
+    if model.starts_with("google/") || model.starts_with("gemini/") {
+        return true;
+    }
+    let slug = model.strip_prefix("models/").unwrap_or(&model);
+    slug.starts_with("gemini-")
 }
 
 fn model_matches(request: &InferenceRequest, matches: fn(&str) -> bool) -> bool {
@@ -31,7 +29,13 @@ fn model_matches(request: &InferenceRequest, matches: fn(&str) -> bool) -> bool 
 }
 
 pub fn targets_gemini(request: &InferenceRequest) -> bool {
-    model_matches(request, is_gemini_model)
+    request.model.api_format == crate::inference::ApiFormat::GenerateContent
+        || request
+            .model
+            .auth_provider
+            .as_deref()
+            .is_some_and(|p| p.eq_ignore_ascii_case("google") || p.eq_ignore_ascii_case("gemini"))
+        || model_matches(request, is_gemini_model)
 }
 
 pub(super) fn targets_xai(request: &InferenceRequest) -> bool {

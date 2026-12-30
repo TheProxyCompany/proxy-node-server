@@ -25,8 +25,9 @@ pub struct CatalogTool {
     pub availability: ToolAvailability,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ToolGrant {
+    #[default]
     Nothing,
     Seat,
     Writer,
@@ -281,6 +282,8 @@ pub struct ToolCallRequest {
     pub arguments: Option<Value>,
     #[serde(skip)]
     pub caller: ToolCaller,
+    #[serde(skip)]
+    pub grant: ToolGrant,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

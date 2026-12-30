@@ -45,11 +45,37 @@ where
 {
     let (tx, rx) = mpsc::unbounded_channel();
 
+    let status = response.status();
     tokio::spawn(async move {
+        let started_at = std::time::Instant::now();
         let mut stream = response.bytes_stream();
         // Buffer raw bytes so multibyte UTF-8 codepoints split across HTTP chunks heal on `\n`.
         let mut buffer: Vec<u8> = Vec::new();
         let mut current_event_type: Option<String> = None;
+        let mut bytes_received: usize = 0;
+        let mut events_emitted: usize = 0;
+
+        let mut dispatch_line = |line: &str,
+                                 current_event_type: &mut Option<String>,
+                                 events_emitted: &mut usize|
+         -> bool {
+            if line.is_empty() {
+                *current_event_type = None;
+                return true;
+            }
+            if let Some(event_data) = line.strip_prefix("event:") {
+                *current_event_type = Some(event_data.trim().to_string());
+            } else if let Some(data) = line.strip_prefix("data:") {
+                let event_type = current_event_type.as_deref().unwrap_or("");
+                for result in parser(event_type, data.trim_start()) {
+                    *events_emitted += 1;
+                    if tx.send(result).is_err() {
+                        return false;
+                    }
+                }
+            }
+            true
+        };
 
         loop {
             let chunk_result = tokio::select! {
@@ -63,29 +89,45 @@ where
             let chunk = match chunk_result {
                 Ok(bytes) => bytes,
                 Err(e) => {
+                    tracing::warn!(
+                        status = status.as_u16(),
+                        elapsed_ms = started_at.elapsed().as_millis() as u64,
+                        bytes = bytes_received,
+                        events = events_emitted,
+                        error = %e,
+                        "upstream SSE stream transport error"
+                    );
                     let _ = tx.send(Err(InferenceError::Network(e.to_string())));
-                    break;
+                    return;
                 }
             };
 
+            bytes_received += chunk.len();
             buffer.extend_from_slice(&chunk);
 
             while let Some(line) = take_complete_line(&mut buffer) {
-                if line.is_empty() {
-                    current_event_type = None;
-                    continue;
-                }
-                if let Some(event_data) = line.strip_prefix("event:") {
-                    current_event_type = Some(event_data.trim().to_string());
-                } else if let Some(data) = line.strip_prefix("data:") {
-                    let event_type = current_event_type.as_deref().unwrap_or("");
-                    for result in parser(event_type, data.trim_start()) {
-                        if tx.send(result).is_err() {
-                            return;
-                        }
-                    }
+                if !dispatch_line(&line, &mut current_event_type, &mut events_emitted) {
+                    return;
                 }
             }
+        }
+
+        if !buffer.is_empty() {
+            let trailing = String::from_utf8_lossy(&buffer).trim().to_string();
+            if !trailing.is_empty()
+                && !dispatch_line(&trailing, &mut current_event_type, &mut events_emitted)
+            {
+                return;
+            }
+        }
+
+        if events_emitted == 0 {
+            tracing::warn!(
+                status = status.as_u16(),
+                elapsed_ms = started_at.elapsed().as_millis() as u64,
+                bytes = bytes_received,
+                "upstream SSE stream closed at EOF with zero parsed events"
+            );
         }
     });
 

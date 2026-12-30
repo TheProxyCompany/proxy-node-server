@@ -7,15 +7,15 @@
 //! transaction while holding `PreparedClose` (`ClosingConversationGuard`).
 //! Stale ops never stop a reopened session; unconfirmed exits stay pending.
 
+use crate::mesh_sync::conversation_image::would_close;
 #[allow(unused_imports)]
 use crate::mesh_sync::op::ProxyDbOpExt as _;
 use crate::{OrderKey, SignedOp};
 
 use super::classify::{pending_op_exists, queue_pending_op, remote_op_is_complete};
-use super::projection::record_projection_pending;
 use super::{
     Mutation, ORIGIN_REMOTE, ProxyDbOp, ReplayJob, RowSyncHost, SLOW_REMOTE_REPLAY_ATTEMPT_FLOOR,
-    Scalar, SqliteError, external_row_ids, oplog, remaining_maintenance_time,
+    Scalar, SqliteError, oplog,
 };
 
 pub(super) enum RemoteCloseDecision<G> {
@@ -40,7 +40,7 @@ pub(super) fn is_potential_conversation_close(op: &ProxyDbOp) -> bool {
     }
 }
 
-fn is_newer_than_applied(
+pub(super) fn is_newer_than_applied(
     conn: &rusqlite::Connection,
     materialized: &ProxyDbOp,
     order_key: OrderKey,
@@ -55,6 +55,19 @@ fn is_newer_than_applied(
     Ok(!newest.is_some_and(|current| order_key <= current))
 }
 
+fn close_wins(
+    conn: &rusqlite::Connection,
+    op: &ProxyDbOp,
+    order: OrderKey,
+) -> Result<bool, SqliteError> {
+    if let Mutation::Upsert { columns } = &op.mutation
+        && let Some(scope) = super::subagent_archive::archived_scope(conn, op)?
+    {
+        return Ok(scope.should_close(columns));
+    }
+    would_close(conn, op, order)
+}
+
 pub(super) fn prepare_direct_apply_close<H: RowSyncHost>(
     db: &H,
     op: &ProxyDbOp,
@@ -67,8 +80,9 @@ pub(super) fn prepare_direct_apply_close<H: RowSyncHost>(
         let conn = db.sqlite_conn();
         let resolved = super::row::resolve_row(conn, op.clone())?;
         if !is_potential_conversation_close(&resolved)
+            || super::subagent_archive::single_child(conn, &resolved)?
             || super::row::incoming_cdn_suppressed(conn, &resolved)?
-            || !is_newer_than_applied(conn, &resolved, order_key)?
+            || !close_wins(conn, &resolved, order_key)?
         {
             return Ok(None);
         }
@@ -85,19 +99,20 @@ pub(super) fn prepare_remote_apply_close<H: RowSyncHost>(
     op: &SignedOp,
     signed_decoded: &ProxyDbOp,
     order_key: OrderKey,
-    transaction_deadline: std::time::Instant,
+    stage_budget: std::time::Duration,
 ) -> Result<RemoteCloseDecision<H::CloseGuard>, SqliteError> {
-    if !is_potential_conversation_close(signed_decoded) {
+    if !is_potential_conversation_close(signed_decoded)
+        || !super::row::admits(db, signed_decoded, &op.body.device)?
+    {
         return Ok(RemoteCloseDecision::Proceed(None));
     }
     let target_id = {
         let conn = db.sqlite_conn();
-        let Some(canonical) = external_row_ids::canonicalize_remote_op(conn, signed_decoded)?
-        else {
+        let Some(materialized) = super::row::preview_row(conn, signed_decoded)? else {
             return Ok(RemoteCloseDecision::Proceed(None));
         };
-        let materialized = super::row::resolve_row(conn, canonical)?;
         if !is_potential_conversation_close(&materialized)
+            || super::subagent_archive::single_child(conn, &materialized)?
             || super::row::incoming_cdn_suppressed(conn, &materialized)?
         {
             return Ok(RemoteCloseDecision::Proceed(None));
@@ -111,17 +126,12 @@ pub(super) fn prepare_remote_apply_close<H: RowSyncHost>(
         }
         if !pending_op_exists(conn, &op.id)?
             && !oplog::contains(conn, &op.id)?
-            && oplog::is_covered_by_pruned_head(
-                conn,
-                crate::mesh_sync::op::STORE_ID,
-                &materialized.table,
-                &materialized.row_pk(),
-                order_key,
-            )?
+            && crate::mesh_sync::conversation_image::covered(conn, &materialized, order_key)?
+            && !super::subagent_archive::advances_archive(conn, Some(&materialized))?
         {
             return Ok(RemoteCloseDecision::Proceed(None));
         }
-        if !is_newer_than_applied(conn, &materialized, order_key)? {
+        if !close_wins(conn, &materialized, order_key)? {
             return Ok(RemoteCloseDecision::Proceed(None));
         }
         materialized.row_pk()
@@ -130,41 +140,30 @@ pub(super) fn prepare_remote_apply_close<H: RowSyncHost>(
     match db.prepare_conversation_close(&target_id) {
         Ok(prepared) => Ok(RemoteCloseDecision::Proceed(Some(prepared))),
         Err(close_error) => {
-            let timeout = remaining_maintenance_time(transaction_deadline)?;
             let decision = db.with_immediate_transaction_timeout(
                 "mesh_stage_unconfirmed_conversation_close",
-                timeout,
+                stage_budget,
                 || {
                     let conn = db.sqlite_conn();
                     if remote_op_is_complete(conn, &op.id)? {
                         return Ok(RemoteCloseDecision::StagedPending(false));
                     }
-                    if let Some(canonical) =
-                        external_row_ids::canonicalize_remote_op(conn, signed_decoded)?
+                    if let Some(materialized) = super::row::preview_row(conn, signed_decoded)?
+                        && !close_wins(conn, &materialized, order_key)?
                     {
-                        let materialized = super::row::resolve_row(conn, canonical)?;
-                        if !is_newer_than_applied(conn, &materialized, order_key)? {
-                            return Ok(RemoteCloseDecision::Proceed(None));
-                        }
+                        return Ok(RemoteCloseDecision::Proceed(None));
                     }
-                    let inserted = oplog::append(
+                    let inserted = queue_pending_op(
                         conn,
                         op,
-                        &signed_decoded.table,
-                        &signed_decoded.row_pk(),
+                        signed_decoded,
                         ORIGIN_REMOTE,
-                    )?;
-                    queue_pending_op(conn, &op.id, signed_decoded)?;
-                    record_projection_pending(
-                        conn,
-                        op,
-                        ORIGIN_REMOTE,
-                        SLOW_REMOTE_REPLAY_ATTEMPT_FLOOR,
+                        Some(SLOW_REMOTE_REPLAY_ATTEMPT_FLOOR),
                     )?;
                     Ok(RemoteCloseDecision::StagedPending(inserted))
                 },
             )?;
-            if matches!(decision, RemoteCloseDecision::StagedPending(_)) {
+            if matches!(decision, RemoteCloseDecision::StagedPending(true)) {
                 tracing::warn!(
                     op_id = %op.id.to_hex(),
                     conversation_id = %target_id,
@@ -183,9 +182,9 @@ pub(super) fn prepare_replay_close<H: RowSyncHost>(
     claimed_until: i64,
     signed: &SignedOp,
     row: &ProxyDbOp,
-    deadline: std::time::Instant,
+    defer_budget: std::time::Duration,
 ) -> Result<ReplayCloseDecision<H::CloseGuard>, SqliteError> {
-    if !is_potential_conversation_close(row) {
+    if !is_potential_conversation_close(row) || !super::row::admits(db, row, &signed.body.device)? {
         return Ok(ReplayCloseDecision::Proceed(None));
     }
     let order_key = signed.order_key();
@@ -194,13 +193,13 @@ pub(super) fn prepare_replay_close<H: RowSyncHost>(
         if !super::replay::replay_job_claim_is_current(conn, job, claimed_until)? {
             return Ok(ReplayCloseDecision::Proceed(None));
         }
-        let Some(canonical) = external_row_ids::canonicalize_remote_op(conn, row)? else {
+        let Some(materialized) = super::row::preview_row(conn, row)? else {
             return Ok(ReplayCloseDecision::Proceed(None));
         };
-        let materialized = super::row::resolve_row(conn, canonical)?;
         if !is_potential_conversation_close(&materialized)
+            || super::subagent_archive::single_child(conn, &materialized)?
             || super::row::incoming_cdn_suppressed(conn, &materialized)?
-            || !is_newer_than_applied(conn, &materialized, order_key)?
+            || !close_wins(conn, &materialized, order_key)?
         {
             return Ok(ReplayCloseDecision::Proceed(None));
         }
@@ -210,25 +209,20 @@ pub(super) fn prepare_replay_close<H: RowSyncHost>(
     match db.prepare_conversation_close(&target_id) {
         Ok(prepared) => Ok(ReplayCloseDecision::Proceed(Some(prepared))),
         Err(close_error) => {
-            let timeout = remaining_maintenance_time(deadline)?;
             let decision = db.with_immediate_transaction_timeout(
                 "mesh_defer_unconfirmed_close_replay",
-                timeout,
+                defer_budget,
                 || {
                     let conn = db.sqlite_conn();
                     if !super::replay::replay_job_claim_is_current(conn, job, claimed_until)? {
                         return Ok(ReplayCloseDecision::Deferred(false));
                     }
-                    if let Some(canonical) = external_row_ids::canonicalize_remote_op(conn, row)? {
-                        let materialized = super::row::resolve_row(conn, canonical)?;
-                        if !is_newer_than_applied(conn, &materialized, order_key)? {
-                            return Ok(ReplayCloseDecision::Proceed(None));
-                        }
+                    if let Some(materialized) = super::row::preview_row(conn, row)?
+                        && !close_wins(conn, &materialized, order_key)?
+                    {
+                        return Ok(ReplayCloseDecision::Proceed(None));
                     }
-                    if !oplog::contains(conn, &signed.id)? {
-                        oplog::append(conn, signed, &row.table, &row.row_pk(), job.origin)?;
-                    }
-                    queue_pending_op(conn, &signed.id, row)?;
+                    queue_pending_op(conn, signed, row, job.origin, None)?;
                     let deferred = super::replay::defer_replay_job(
                         conn,
                         job,
@@ -246,13 +240,20 @@ pub(super) fn prepare_replay_close<H: RowSyncHost>(
                     Ok(ReplayCloseDecision::Deferred(deferred))
                 },
             )?;
+            let attempt = job
+                .attempts
+                .saturating_sub(SLOW_REMOTE_REPLAY_ATTEMPT_FLOOR)
+                .max(1) as u64;
             if matches!(decision, ReplayCloseDecision::Deferred(true)) {
-                tracing::warn!(
-                    replay_id = job.id,
-                    conversation_id = %target_id,
-                    %close_error,
-                    "deferred replayed conversation close until seat runtime exit is confirmed"
-                );
+                if attempt.is_power_of_two() {
+                    tracing::warn!(
+                        replay_id = job.id, attempts = job.attempts, conversation_id = %target_id,
+                        %close_error, "deferred replayed conversation close until seat runtime exit is confirmed"
+                    );
+                } else {
+                    tracing::debug!(replay_id = job.id, attempts = job.attempts, conversation_id = %target_id,
+                        %close_error, "conversation close replay is still pending");
+                }
             }
             Ok(decision)
         }
