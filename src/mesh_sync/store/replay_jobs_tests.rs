@@ -71,7 +71,6 @@ fn expired_replay_owner_cannot_mutate_or_retire_a_reclaimed_row() {
             envelope: envelope.clone(),
             attempts: 1,
             claimed_until: 100,
-            suppressed: false,
         }],
     )
     .unwrap();
@@ -102,7 +101,6 @@ fn expired_replay_owner_cannot_mutate_or_retire_a_reclaimed_row() {
             envelope,
             attempts: 2,
             claimed_until: 200,
-            suppressed: false,
         }],
     )
     .unwrap();

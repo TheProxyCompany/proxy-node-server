@@ -50,6 +50,28 @@ pub(crate) fn parse_sse_event(
         state.merge_usage_metadata(usage);
     }
 
+    if let Some(block_reason) = json
+        .pointer("/promptFeedback/blockReason")
+        .and_then(Value::as_str)
+        .filter(|reason| {
+            !reason.is_empty()
+                && *reason != "BLOCK_REASON_UNSPECIFIED"
+                && *reason != "BLOCKED_REASON_UNSPECIFIED"
+        })
+    {
+        let detail = json
+            .pointer("/promptFeedback/blockReasonMessage")
+            .and_then(Value::as_str)
+            .filter(|msg| !msg.is_empty())
+            .map(|msg| format!("Prompt blocked by Gemini ({block_reason}): {msg}"))
+            .unwrap_or_else(|| format!("Prompt blocked by Gemini ({block_reason})"));
+        events.push(Ok(ProviderChunk::Error {
+            error_type: Some("content_filter".to_string()),
+            message: detail,
+        }));
+        return events;
+    }
+
     let Some(candidates) = json["candidates"].as_array() else {
         return events;
     };
@@ -58,12 +80,14 @@ pub(crate) fn parse_sse_event(
     }
 
     let candidate = &candidates[0];
-    let parts = candidate["content"]["parts"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
+    let content = &candidate["content"];
 
-    for (idx, part) in parts.iter().enumerate() {
+    for (idx, part) in content["parts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
         if let Some(text) = part["text"].as_str()
             && !text.is_empty()
         {

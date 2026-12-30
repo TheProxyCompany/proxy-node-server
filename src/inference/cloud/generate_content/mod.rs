@@ -111,7 +111,31 @@ pub fn gemini_http_error(
             message: error_message,
         };
     }
-    InferenceError::api_error_from_body(status, error_text)
+    let mut error = InferenceError::api_error_from_body(status, error_text);
+    if credential_provider == "proxy-credits"
+        && let InferenceError::ApiError {
+            error_type,
+            code: Some(code),
+            ..
+        } = &mut error
+        && matches!(
+            (status, error_type.as_deref()),
+            (401, Some("UNAUTHENTICATED")) | (403, Some("PERMISSION_DENIED"))
+        )
+        && matches!(
+            code.as_str(),
+            "unknown device"
+                | "unknown_device"
+                | "ownership_changed"
+                | "invalid device signature"
+                | "invalid_device_signature"
+                | "device request timestamp out of range"
+                | "device_request_timestamp_out_of_range"
+        )
+    {
+        *error_type = Some("proxy_billing_error".into());
+    }
+    error
 }
 
 /// List available models from Google Gemini.

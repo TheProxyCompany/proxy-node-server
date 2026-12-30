@@ -3,7 +3,7 @@
 //! transaction (D3) and a remote apply lands in its own (D5). Pruning lives in
 //! [`super::retention`]; the tombstone invariant it must respect is documented
 //! on the LWW guard ([`newest_applied`]).
-//! The family lives in the attached `oplog.db` — placement inventory in
+//! The family lives in the attached `oplog.db`; placement inventory in
 //! `crate::database::schema::oplog_db`, tear analysis on `ProxyDb::emit_ops`.
 
 use crate::{DeviceId, Hlc, OpId, OrderKey, SignedOp};
@@ -68,7 +68,7 @@ pub fn append(
         upsert_head(conn, op, table, row_pk)?;
         // Self-coverage (pull v3, channel A): our own emissions are contiguous
         // by construction, so claiming them keeps peers from re-serving our
-        // history back to us. A remote arrival must NOT advance coverage here —
+        // history back to us. A remote arrival must NOT advance coverage here;
         // arrival order is not per-origin prefix-safe, so only the channel-A
         // apply path, which walks one origin ascending, may claim a remote one.
         if origin == crate::row_op::ORIGIN_LOCAL {
@@ -154,8 +154,9 @@ pub fn relay_since_with_envelopes(
         .prepare_cached(
             "SELECT arrivals.relay_seq, oplog.envelope
              FROM oplog_db.oplog_arrivals AS arrivals
-             JOIN oplog_db.oplog ON oplog.op_id = arrivals.op_id
+             CROSS JOIN oplog_db.oplog ON oplog.op_id = arrivals.op_id
              WHERE arrivals.relay_seq > ?1
+               AND oplog.applied = 1
              ORDER BY arrivals.relay_seq
              LIMIT ?2",
         )
@@ -199,11 +200,13 @@ pub fn origin_since(
         "SELECT hlc, op_id, envelope FROM oplog_db.oplog INDEXED BY idx_oplog_store
          WHERE store_id = ?4 AND device_id = ?1
            AND (hlc, device_id, op_id) > (?2, ?1, ?3)
+           AND applied = 1
          ORDER BY hlc, device_id, op_id
          LIMIT ?5"
     } else {
         "SELECT hlc, op_id, envelope FROM oplog_db.oplog INDEXED BY idx_oplog_origin
          WHERE device_id = ?1 AND (hlc, op_id) > (?2, ?3)
+           AND applied = 1
          ORDER BY hlc, op_id
          LIMIT ?5"
     };
@@ -346,7 +349,7 @@ pub fn rotate_relay_stream_epoch(conn: &rusqlite::Connection) -> Result<(), GCEr
 }
 
 /// The highest applied order key written to `(table, row_pk)`, excluding
-/// `exclude` — the current LWW winner for that row (D6), ignoring the op being
+/// `exclude`; the current LWW winner for that row (D6), ignoring the op being
 /// applied so the guard is order-independent whether or not that op is already
 /// logged. A single seek on `idx_oplog_lww`.
 pub fn newest_applied(
@@ -370,7 +373,7 @@ pub fn newest_applied_in_store(
 ) -> Result<Option<OrderKey>, GCError> {
     // The materialized head answers directly whenever it is not the excluded op:
     // excluding a non-winner cannot change the winner. Only when the head IS the
-    // excluded op (or the head row is absent) does the indexed per-row scan run —
+    // excluded op (or the head row is absent) does the indexed per-row scan run;
     // the pre-heads plan, one seek on idx_oplog_lww.
     let head = conn
         .prepare_cached(

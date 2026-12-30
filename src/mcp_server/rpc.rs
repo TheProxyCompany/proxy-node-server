@@ -231,18 +231,8 @@ async fn handle_tools_call(
             return JsonRpcResponse::error(request.id, -32602, &format!("Invalid params: {e}"));
         }
     };
-    call.caller = if matches!(caller, ToolCaller::Agent)
-        && state.surface.name() == "proxy"
-        && call.name == "proxy_make_move"
-        && participant_id.is_some()
-        && state
-            .surface
-            .participant_may_call(participant_id.as_deref(), grant, "proxy_make_move")
-    {
-        ToolCaller::Owner
-    } else {
-        caller
-    };
+    call.grant = grant;
+    call.caller = caller;
 
     if !state
         .surface

@@ -13,8 +13,16 @@ pub fn admit_device_key(
     sec1: &[u8; 33],
     trust_source: Option<&str>,
 ) -> Result<(), SqliteError> {
+    let device_hex = peer.to_hex();
+    if let Some(state) = db.device_admission_state(&device_hex)?
+        && state.trusted
+        && state.public_key.as_deref() == Some(sec1.as_slice())
+        && (state.trust_source.is_none()
+            || (!state.is_local && state.trust_source.as_deref() == trust_source))
+    {
+        return Ok(());
+    }
     db.with_immediate_transaction("admit mesh device key", || {
-        let device_hex = peer.to_hex();
         let was_trusted = db.device_key_is_trusted(&device_hex)?;
         let prior_trust_source = db.device_trust_source(&device_hex)?;
         let row_created = db.trust_device_key(&device_hex, sec1)?;
