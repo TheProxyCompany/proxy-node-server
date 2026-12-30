@@ -86,7 +86,9 @@ pub(crate) async fn sync_slug_unlocked<P: MeshPoolHost>(
         return Ok(SyncOutcome::Invalid(message));
     }
 
+    // A matching database row alone cannot serve a page. Rebuild a missing manifest.
     let unchanged = !options.force
+        && inspection.has_disk_manifest
         && inspection.previous.as_ref().is_some_and(|previous| {
             previous.files == inspection.files
                 && previous.visibility == visibility

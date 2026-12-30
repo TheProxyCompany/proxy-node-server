@@ -102,11 +102,17 @@ pub(crate) async fn index_page(
 /// A bare `/p/<slug>` redirects to the directory shape so relative asset
 /// links inside `index.html` resolve. The edge must pass this 3xx through
 /// as-is: it is neither an origin failure nor something to cache.
-pub(crate) async fn slug_root(UrlPath(slug): UrlPath<String>) -> Response {
-    if !is_valid_slug(&slug) {
-        return not_found();
-    }
-    Redirect::permanent(&format!("/p/{slug}/")).into_response()
+pub(crate) async fn slug_root(
+    State(endpoint): State<Arc<Endpoint>>,
+    UrlPath(slug): UrlPath<String>,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
+    serve(endpoint, slug, String::new(), method, headers, true).await
+}
+
+fn page_redirect(path: &str) -> Response {
+    ([(header::CACHE_CONTROL, CACHE_CONTROL)], Redirect::permanent(path)).into_response()
 }
 
 pub(crate) async fn slug_index(
@@ -115,7 +121,7 @@ pub(crate) async fn slug_index(
     method: Method,
     headers: HeaderMap,
 ) -> Response {
-    serve(endpoint, slug, String::new(), method, headers).await
+    serve(endpoint, slug, String::new(), method, headers, false).await
 }
 
 pub(crate) async fn slug_file(
@@ -124,7 +130,7 @@ pub(crate) async fn slug_file(
     method: Method,
     headers: HeaderMap,
 ) -> Response {
-    serve(endpoint, slug, path, method, headers).await
+    serve(endpoint, slug, path, method, headers, false).await
 }
 
 /// Resolve on the blocking pool, answer 304 and HEAD from the file's
@@ -149,6 +155,7 @@ pub(crate) async fn serve(
     rest: String,
     method: Method,
     headers: HeaderMap,
+    bare_slug: bool,
 ) -> Response {
     let store = Arc::clone(&endpoint.store);
     let public = endpoint.is_public(&headers);
@@ -166,21 +173,18 @@ pub(crate) async fn serve(
                 target = resolve_page_path(&store, &slug, &rest);
             }
             let manifest = match &target {
-                Some(PageTarget::File(_)) => read_manifest(&store, &slug),
+                Some(PageTarget::File(_) | PageTarget::Directory) => read_manifest(&store, &slug),
                 _ => None,
             };
             (target, manifest)
         }
     })
     .await;
-    let (file, manifest) = match resolved {
-        Ok((Some(PageTarget::File(file)), manifest)) => (file, manifest),
-        Ok((Some(PageTarget::Directory), _)) => {
-            return Redirect::permanent(&format!("/p/{slug}/{rest}/")).into_response();
-        }
+    let (target, manifest) = match resolved {
         Ok((Some(PageTarget::Missing { removed }), _)) => {
             return not_found_with(&store, removed.then_some("removed"));
         }
+        Ok((Some(target), manifest)) => (target, manifest),
         Ok((None, _)) | Err(_) => return not_found_with(&store, None),
     };
     let version = manifest.as_ref().map(|(_, version)| version.clone());
@@ -188,10 +192,16 @@ pub(crate) async fn serve(
     let visibility = record
         .as_ref()
         .map(|record| record.visibility)
-        .unwrap_or_default();
+        .unwrap_or(publish::Visibility::Draft);
     if public && visibility == publish::Visibility::Draft {
         return not_found_with(&store, Some("draft"));
     }
+    if bare_slug {
+        return page_redirect(&format!("/p/{slug}/"));
+    }
+    let PageTarget::File(file) = target else {
+        return page_redirect(&format!("/p/{slug}/{rest}/"));
+    };
     let is_index = Path::new(&file.relative_path)
         .file_name()
         .and_then(|name| name.to_str())
@@ -271,7 +281,7 @@ pub fn not_found() -> Response {
         StatusCode::NOT_FOUND,
         [
             (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-store"),
+            (header::CACHE_CONTROL, CACHE_CONTROL),
         ],
         "not found",
     )

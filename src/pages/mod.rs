@@ -95,13 +95,9 @@ pub const PAGES_VERSION_HEADER: &str = "x-proxy-pages-version";
 pub(crate) const ROBOTS_HEADER: &str = "x-robots-tag";
 
 pub(crate) const MAX_SLUG_LEN: usize = 64;
-/// Shared caches (the edge) hold a page for at most five minutes so an
-/// unpublish or a republish lands everywhere within that window. Surviving
-/// the laptop being asleep is the edge's durable copy's job, not a long
-/// `s-maxage`; `stale-if-error` only covers origin 5xx, never a 404 from an
-/// unpublish.
-pub(crate) const CACHE_CONTROL: &str =
-    "public, max-age=300, s-maxage=300, stale-while-revalidate=300, stale-if-error=604800";
+/// A page can be withdrawn at any time. A cached success would hide the
+/// next draft or removal response from a shared cache.
+pub(crate) const CACHE_CONTROL: &str = "private, no-store";
 /// `Content-Security-Policy` on every page response. `sandbox` without
 /// `allow-same-origin` gives the document an opaque origin: no storage, no
 /// cookies, and no credentialed same-origin fetch against the proxy.ing
