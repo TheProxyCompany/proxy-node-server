@@ -14,10 +14,14 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use serde::Serialize;
 
+use crate::identity::DeviceIdentity;
+
+use super::cimd::{CIMD_CACHE_TTL_SECS, fetch_cimd, is_cimd_client_id};
+use super::oidc::{jwks, openid_configuration, userinfo as build_userinfo};
 use super::{
     AuthorizeRequest, Consent, Progress, Refusal, Registered, Registration, Server, Store,
-    TokenRequest, family_words, redirect_origin, resource_metadata, scope_families,
-    server_metadata,
+    TokenRequest, family_words, insufficient_scope, redirect_origin, resource_metadata,
+    scope_families, scope_has_openid, scope_oidc, server_metadata, www_authenticate,
 };
 
 const SOURCE_HEADER: &str = "cf-connecting-ip";
@@ -58,8 +62,8 @@ impl<S: Store, C: Consent> Clone for At<S, C> {
     }
 }
 
-/// `/register`, `/authorize`, `/ask/{id}`, `/token`, `/revoke`: mount under
-/// `/oauth`.
+/// `/register`, `/authorize`, `/ask/{id}`, `/token`, `/revoke`, `/userinfo`:
+/// mount under `/oauth`.
 pub fn router<S, C>(server: Arc<Server<S, C>>, issuer: Issuer, audit: Audit) -> Router
 where
     S: Store + 'static,
@@ -71,6 +75,7 @@ where
         .route("/ask/{id}", get(ask::<S, C>))
         .route("/token", post(token::<S, C>).options(preflight))
         .route("/revoke", post(revoke::<S, C>).options(preflight))
+        .route("/userinfo", get(userinfo::<S, C>).options(preflight))
         .with_state(At {
             server,
             issuer,
@@ -99,9 +104,24 @@ fn slowed(window_secs: u64, description: &str) -> Response {
     response
 }
 
-/// `/oauth-authorization-server` and `/oauth-protected-resource`: mount
-/// under `/.well-known`.
+#[derive(Clone)]
+struct WellKnownState {
+    issuer: Issuer,
+    signer: Option<Arc<DeviceIdentity>>,
+}
+
+/// `/oauth-authorization-server`, `/oauth-protected-resource`,
+/// `/openid-configuration`, and `/jwks.json`: mount under `/.well-known`.
 pub fn well_known_router(issuer: Issuer) -> Router {
+    well_known_router_with_signer(issuer, None)
+}
+
+/// [`well_known_router`] with an explicit [`DeviceIdentity`] signer so
+/// `/.well-known/jwks.json` publishes the node's P-256 ES256 verification key.
+pub fn well_known_router_with_signer(
+    issuer: Issuer,
+    signer: Option<Arc<DeviceIdentity>>,
+) -> Router {
     Router::new()
         .route(
             "/oauth-authorization-server",
@@ -115,7 +135,12 @@ pub fn well_known_router(issuer: Issuer) -> Router {
             "/oauth-protected-resource/{*rest}",
             get(protected_resource_metadata).options(preflight),
         )
-        .with_state(issuer)
+        .route(
+            "/openid-configuration",
+            get(openid_configuration_metadata).options(preflight),
+        )
+        .route("/jwks.json", get(jwks_metadata).options(preflight))
+        .with_state(WellKnownState { issuer, signer })
 }
 
 fn address(issuer: &Issuer) -> Result<String, Box<Response>> {
@@ -168,18 +193,29 @@ async fn preflight() -> Response {
     cors(StatusCode::NO_CONTENT.into_response())
 }
 
-async fn authorization_server_metadata(State(issuer): State<Issuer>) -> Response {
-    match address(&issuer) {
+async fn authorization_server_metadata(State(state): State<WellKnownState>) -> Response {
+    match address(&state.issuer) {
         Ok(issuer) => json(StatusCode::OK, &server_metadata(&issuer)),
         Err(response) => *response,
     }
 }
 
-async fn protected_resource_metadata(State(issuer): State<Issuer>) -> Response {
-    match address(&issuer) {
+async fn protected_resource_metadata(State(state): State<WellKnownState>) -> Response {
+    match address(&state.issuer) {
         Ok(issuer) => json(StatusCode::OK, &resource_metadata(&issuer)),
         Err(response) => *response,
     }
+}
+
+async fn openid_configuration_metadata(State(state): State<WellKnownState>) -> Response {
+    match address(&state.issuer) {
+        Ok(issuer) => json(StatusCode::OK, &openid_configuration(&issuer)),
+        Err(response) => *response,
+    }
+}
+
+async fn jwks_metadata(State(state): State<WellKnownState>) -> Response {
+    json(StatusCode::OK, &jwks(state.signer.as_deref()))
 }
 
 fn failed(error: super::OAuthError) -> Response {
@@ -307,6 +343,77 @@ where
         return response;
     }
     let wants_json = asks_for_json(&headers);
+    if let Some(cid) = request
+        .client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| is_cimd_client_id(id))
+        .map(str::to_string)
+    {
+        let lookup_cid = cid.clone();
+        let cached = match blocking(Arc::clone(&server), move |server| {
+            server.store().client(&lookup_cid)
+        })
+        .await
+        {
+            Ok(Ok(client)) => client,
+            Ok(Err(error)) => return failed(error),
+            Err(response) => return *response,
+        };
+        let needs_fetch = match cached {
+            None => true,
+            Some(client) => at.saturating_sub(client.registered_at) >= CIMD_CACHE_TTL_SECS,
+        };
+        if needs_fetch {
+            match fetch_cimd(&cid, at).await {
+                Ok(client) => {
+                    let name = client.name.clone();
+                    let origins: Vec<String> = client
+                        .redirect_uris
+                        .iter()
+                        .map(|uri| redirect_origin(uri))
+                        .collect();
+                    match blocking(Arc::clone(&server), move |server| {
+                        server.store().put_client(&client)
+                    })
+                    .await
+                    {
+                        Ok(Ok(())) => {
+                            audit(&format!(
+                                "oauth: {source} resolved CIMD client {:?} ({cid}), sent back to {}",
+                                name,
+                                origins.join(", ")
+                            ));
+                        }
+                        Ok(Err(error)) => return failed(error),
+                        Err(response) => return *response,
+                    }
+                }
+                Err(error) => {
+                    audit(&format!(
+                        "oauth: {source} CIMD resolution failed for {cid}: {error}"
+                    ));
+                    let message = format!(
+                        "Could not load client metadata from {cid}: {error}"
+                    );
+                    if wants_json {
+                        return json(
+                            StatusCode::BAD_REQUEST,
+                            &serde_json::json!({
+                                "error": "invalid_client_metadata",
+                                "error_description": message,
+                            }),
+                        );
+                    }
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Html(page(&issuer, "This ask cannot go on", &message, None)),
+                    )
+                        .into_response();
+                }
+            }
+        }
+    }
     let asked_at = issuer.clone();
     match blocking(server, move |server| {
         server.authorize(request, &asked_at, at)
@@ -461,6 +568,74 @@ where
     }
 }
 
+fn bearer_from(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
+    let (scheme, token) = raw.split_once(char::is_whitespace)?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = token.trim();
+    (!token.is_empty()).then(|| token.to_string())
+}
+
+async fn userinfo<S, C>(
+    State(At { server, issuer, .. }): State<At<S, C>>,
+    headers: HeaderMap,
+) -> Response
+where
+    S: Store + 'static,
+    C: Consent + 'static,
+{
+    let issuer = match address(&issuer) {
+        Ok(issuer) => issuer,
+        Err(response) => return *response,
+    };
+    let unauthorized = || {
+        let mut response = json(
+            StatusCode::UNAUTHORIZED,
+            &serde_json::json!({
+                "error": "invalid_token",
+                "error_description": "A valid Bearer token with openid scope is required."
+            }),
+        );
+        if let Ok(value) = www_authenticate(&issuer, Some("openid")).parse() {
+            response
+                .headers_mut()
+                .insert(header::WWW_AUTHENTICATE, value);
+        }
+        response
+    };
+    let Some(bearer) = bearer_from(&headers) else {
+        return unauthorized();
+    };
+    let at = now();
+    let token = match blocking(server, move |server| server.admit(&bearer, at)).await {
+        Ok(Ok(Some(token))) => token,
+        Ok(Ok(None)) => return unauthorized(),
+        Ok(Err(error)) => return failed(error),
+        Err(response) => return *response,
+    };
+    if !scope_has_openid(token.scope.as_deref()) {
+        let mut response = json(
+            StatusCode::FORBIDDEN,
+            &serde_json::json!({
+                "error": "insufficient_scope",
+                "error_description": "This token does not grant the openid scope."
+            }),
+        );
+        if let Ok(value) = insufficient_scope(&issuer, "openid").parse() {
+            response
+                .headers_mut()
+                .insert(header::WWW_AUTHENTICATE, value);
+        }
+        return response;
+    }
+    json(
+        StatusCode::OK,
+        &build_userinfo(&issuer, token.scope.as_deref()),
+    )
+}
+
 fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -487,7 +662,9 @@ fn address_of(issuer: &str) -> String {
 pub fn scope_words(scope: Option<&str>) -> String {
     let words: Vec<&str> = scope_families(scope)
         .into_iter()
+        .chain(scope_oidc(scope))
         .map(family_words)
+        .filter(|text| !text.is_empty())
         .collect();
     match words.as_slice() {
         [] => "nothing at your address itself".to_string(),

@@ -1,14 +1,19 @@
 //! OAuth wire types, metadata builders, and authorization [`Server`] state
 //! machine.
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
+use crate::identity::DeviceIdentity;
+
+use super::oidc;
 use super::store::{Consent, Store};
 use super::{
-    ASK_TTL_SECS, AUTHORIZE_LIMIT, Answer, Ask, CODE_TTL_SECS, Client, DEFAULT_SCOPE, FAMILIES,
+    ALL_SCOPES, ASK_TTL_SECS, AUTHORIZE_LIMIT, Answer, Ask, CODE_TTL_SECS, Client, DEFAULT_SCOPE,
     Limiter, OAuthError, REGISTER_LIMIT, TOKEN_TTL_SECS, TOUCH_EVERY_SECS, Token,
     code_challenge_is_well_formed, expires_at_for, hash_token, normalize_scope, pkce_matches,
-    random_hex, redirect_uri_is_allowed, redirect_with,
+    random_hex, redirect_uri_is_allowed, redirect_with, scope_has_openid,
 };
 
 /// RFC 7591 client registration request body.
@@ -60,6 +65,8 @@ pub struct AuthorizeRequest {
     pub redirect_uri: Option<String>,
     pub scope: Option<String>,
     pub state: Option<String>,
+    #[serde(default)]
+    pub nonce: Option<String>,
     pub code_challenge: Option<String>,
     pub code_challenge_method: Option<String>,
 }
@@ -90,7 +97,7 @@ pub struct TokenRequest {
     pub code_verifier: Option<String>,
 }
 
-/// RFC 6749 §5.1 token response.
+/// RFC 6749 §5.1 token response (with optional OIDC `id_token`).
 #[derive(Clone, Debug, Serialize)]
 pub struct Issued {
     pub access_token: String,
@@ -98,6 +105,8 @@ pub struct Issued {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_in: Option<u64>,
     pub scope: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id_token: Option<String>,
 }
 
 /// RFC 6749 §5.2 token error response.
@@ -116,10 +125,10 @@ impl TokenRefusal {
     }
 
     pub fn status(&self) -> u16 {
-        if self.error == "invalid_client" {
-            401
-        } else {
-            400
+        match self.error {
+            "invalid_client" => 401,
+            "server_error" => 500,
+            _ => 400,
         }
     }
 }
@@ -130,14 +139,18 @@ pub struct ServerMetadata {
     pub issuer: String,
     pub authorization_endpoint: String,
     pub token_endpoint: String,
+    pub userinfo_endpoint: String,
+    pub jwks_uri: String,
     pub registration_endpoint: String,
     pub revocation_endpoint: String,
     pub response_types_supported: [&'static str; 1],
     pub grant_types_supported: [&'static str; 1],
+    pub id_token_signing_alg_values_supported: [&'static str; 1],
     pub code_challenge_methods_supported: [&'static str; 1],
     pub token_endpoint_auth_methods_supported: [&'static str; 1],
     pub revocation_endpoint_auth_methods_supported: [&'static str; 1],
-    pub scopes_supported: [&'static str; 8],
+    pub scopes_supported: [&'static str; 11],
+    pub client_id_metadata_document_supported: bool,
 }
 
 /// RFC 9728 protected resource metadata.
@@ -146,7 +159,7 @@ pub struct ResourceMetadata {
     pub resource: String,
     pub authorization_servers: [String; 1],
     pub bearer_methods_supported: [&'static str; 1],
-    pub scopes_supported: [&'static str; 8],
+    pub scopes_supported: [&'static str; 11],
 }
 
 pub fn server_metadata(issuer: &str) -> ServerMetadata {
@@ -154,15 +167,19 @@ pub fn server_metadata(issuer: &str) -> ServerMetadata {
     ServerMetadata {
         authorization_endpoint: format!("{issuer}/oauth/authorize"),
         token_endpoint: format!("{issuer}/oauth/token"),
+        userinfo_endpoint: format!("{issuer}/oauth/userinfo"),
+        jwks_uri: format!("{issuer}/.well-known/jwks.json"),
         registration_endpoint: format!("{issuer}/oauth/register"),
         revocation_endpoint: format!("{issuer}/oauth/revoke"),
         issuer,
         response_types_supported: ["code"],
         grant_types_supported: ["authorization_code"],
+        id_token_signing_alg_values_supported: ["ES256"],
         code_challenge_methods_supported: ["S256"],
         token_endpoint_auth_methods_supported: ["none"],
         revocation_endpoint_auth_methods_supported: ["none"],
-        scopes_supported: FAMILIES,
+        scopes_supported: ALL_SCOPES,
+        client_id_metadata_document_supported: true,
     }
 }
 
@@ -172,7 +189,7 @@ pub fn resource_metadata(issuer: &str) -> ResourceMetadata {
         resource: issuer.clone(),
         authorization_servers: [issuer],
         bearer_methods_supported: ["header"],
-        scopes_supported: FAMILIES,
+        scopes_supported: ALL_SCOPES,
     }
 }
 
@@ -200,6 +217,7 @@ pub fn insufficient_scope(issuer: &str, scope: &str) -> String {
 pub struct Server<S: Store, C: Consent> {
     store: S,
     consent: C,
+    signer: Option<Arc<DeviceIdentity>>,
     registers: Limiter,
     asks: Limiter,
 }
@@ -209,9 +227,21 @@ impl<S: Store, C: Consent> Server<S, C> {
         Self {
             store,
             consent,
+            signer: None,
             registers: Limiter::new(REGISTER_LIMIT.0, REGISTER_LIMIT.1),
             asks: Limiter::new(AUTHORIZE_LIMIT.0, AUTHORIZE_LIMIT.1),
         }
+    }
+
+    /// Attach a [`DeviceIdentity`] signer for minting ES256 OIDC `id_token`
+    /// JWTs and serving `/.well-known/jwks.json`.
+    pub fn with_signer(mut self, signer: Arc<DeviceIdentity>) -> Self {
+        self.signer = Some(signer);
+        self
+    }
+
+    pub fn signer(&self) -> Option<&Arc<DeviceIdentity>> {
+        self.signer.as_ref()
     }
 
     pub fn store(&self) -> &S {
@@ -370,6 +400,10 @@ impl<S: Store, C: Consent> Server<S, C> {
             redirect_uri: redirect_uri.to_string(),
             scope: Some(scope),
             state: request.state.filter(|state| !state.is_empty()),
+            nonce: request
+                .nonce
+                .map(|n| n.trim().to_string())
+                .filter(|n| !n.is_empty()),
             code_challenge: code_challenge.to_string(),
             asked_at: now,
             code: None,
@@ -488,6 +522,24 @@ impl<S: Store, C: Consent> Server<S, C> {
         }
         let secret = random_hex(32);
         let scope = ask.scope.unwrap_or_else(|| DEFAULT_SCOPE.to_string());
+        let id_token = if scope_has_openid(Some(&scope)) {
+            let Some(signer) = &self.signer else {
+                return Ok(Err(TokenRefusal::new(
+                    "server_error",
+                    "This server has no OIDC signing key configured.",
+                )));
+            };
+            Some(oidc::mint_id_token(
+                signer,
+                &ask.issuer,
+                &ask.client_id,
+                Some(&scope),
+                ask.nonce.as_deref(),
+                now,
+            ))
+        } else {
+            None
+        };
         let token = Token {
             id: random_hex(16),
             client_id: ask.client_id,
@@ -505,6 +557,7 @@ impl<S: Store, C: Consent> Server<S, C> {
             token_type: "Bearer",
             expires_in: token.runs_out().then_some(TOKEN_TTL_SECS),
             scope,
+            id_token,
         }))
     }
 
