@@ -328,22 +328,14 @@ pub async fn fetch_settled_receipts_at_origin(
         return Ok(Vec::new());
     }
     let identity = resolve_billing_identity(context).await?;
-    let lookup_id = uuid::Uuid::new_v4().to_string();
     let payload = json!({
         "username": identity.username,
         "request_ids": request_ids,
     });
-    let response = http_transport::post_signed_for_receipts(
-        http,
-        &context.identity,
-        origin,
-        "/v1/proxy-ing/billing/receipts",
-        &identity.username,
-        &identity.registry_device_id,
-        &lookup_id,
-        payload,
-    )
-    .await?;
+    let signer = ProxyCreditsSigner::new(context, origin);
+    let (_lookup_id, response) = signer
+        .post_json(http, "/v1/proxy-ing/billing/receipts", &[], &payload)
+        .await?;
     let parsed: SettledCreditReceiptsEnvelope = response.json().await.map_err(|e| {
         InferenceError::StreamParse(format!("Failed to parse billing receipts response: {e}"))
     })?;
