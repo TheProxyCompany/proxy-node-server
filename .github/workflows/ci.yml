@@ -18,7 +18,7 @@ env:
 jobs:
   fmt:
     name: rustfmt
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'merge-queue') }}
+    if: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && (github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'merge-queue') }}
     runs-on: ${{ (github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'merge-queue')) && fromJSON('["self-hosted","merge-queue"]') || fromJSON('["self-hosted","ci-cd"]') }}
     steps:
       - uses: actions/checkout@v4
@@ -61,7 +61,7 @@ jobs:
 
   msrv:
     name: msrv
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'merge-queue') }}
+    if: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && (github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'merge-queue') }}
     runs-on: ${{ (github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'merge-queue')) && fromJSON('["self-hosted","merge-queue"]') || fromJSON('["self-hosted","ci-cd"]') }}
     steps:
       - uses: actions/checkout@v4
@@ -80,7 +80,7 @@ jobs:
 
   build-test:
     name: build + test
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'merge-queue') }}
+    if: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && (github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'merge-queue') }}
     runs-on: ${{ (github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'merge-queue')) && fromJSON('["self-hosted","merge-queue"]') || fromJSON('["self-hosted","ci-cd"]') }}
     steps:
       - uses: actions/checkout@v4
