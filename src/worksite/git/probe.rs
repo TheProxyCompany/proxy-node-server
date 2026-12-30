@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::{PUSH_TIMEOUT, TimedGitOutcome, contains_commit, git, git_bounded, git_output, git_timed};
+use super::{
+    PUSH_TIMEOUT, TimedGitOutcome, contains_commit, git, git_bounded, git_output, git_timed,
+};
 
 const CHERRY_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -169,7 +171,12 @@ fn root_head_is_on_origin_default(path: &Path) -> bool {
 fn submodule_matches_gitlink(parent_dir: &Path, sub_rel: &str, sub_dir: &Path) -> bool {
     let Ok(recorded) = git(
         parent_dir,
-        &["rev-parse", "--verify", "--quiet", &format!("HEAD:{sub_rel}")],
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("HEAD:{sub_rel}"),
+        ],
     ) else {
         return false;
     };
@@ -439,10 +446,25 @@ mod tests {
         let base = tmp.path();
 
         let sub_origin = base.join("sub_origin.git");
-        run_git(base, &["init", "--bare", "--initial-branch=main", sub_origin.to_str().unwrap()]);
+        run_git(
+            base,
+            &[
+                "init",
+                "--bare",
+                "--initial-branch=main",
+                sub_origin.to_str().unwrap(),
+            ],
+        );
 
         let sub_seed = base.join("sub_seed");
-        run_git(base, &["clone", sub_origin.to_str().unwrap(), sub_seed.to_str().unwrap()]);
+        run_git(
+            base,
+            &[
+                "clone",
+                sub_origin.to_str().unwrap(),
+                sub_seed.to_str().unwrap(),
+            ],
+        );
         std::fs::write(sub_seed.join("f.txt"), "base\n").unwrap();
         run_git(&sub_seed, &["add", "f.txt"]);
         run_git(&sub_seed, &["commit", "-m", "sub base"]);
@@ -463,22 +485,53 @@ mod tests {
         run_git(&sub_seed, &["push", "origin", "main"]);
 
         let root_origin = base.join("root_origin.git");
-        run_git(base, &["init", "--bare", "--initial-branch=main", root_origin.to_str().unwrap()]);
+        run_git(
+            base,
+            &[
+                "init",
+                "--bare",
+                "--initial-branch=main",
+                root_origin.to_str().unwrap(),
+            ],
+        );
 
         let root_seed = base.join("root_seed");
-        run_git(base, &["clone", root_origin.to_str().unwrap(), root_seed.to_str().unwrap()]);
+        run_git(
+            base,
+            &[
+                "clone",
+                root_origin.to_str().unwrap(),
+                root_seed.to_str().unwrap(),
+            ],
+        );
         std::fs::write(root_seed.join("README.md"), "root\n").unwrap();
         run_git(&root_seed, &["add", "README.md"]);
         run_git(&root_seed, &["commit", "-m", "root init"]);
-        run_git(&root_seed, &["submodule", "add", sub_origin.to_str().unwrap(), "sub"]);
+        run_git(
+            &root_seed,
+            &["submodule", "add", sub_origin.to_str().unwrap(), "sub"],
+        );
         run_git(&root_seed.join("sub"), &["fetch", "origin", &branch_sha]);
-        run_git(&root_seed.join("sub"), &["checkout", "--detach", &branch_sha]);
+        run_git(
+            &root_seed.join("sub"),
+            &["checkout", "--detach", &branch_sha],
+        );
         run_git(&root_seed, &["add", ".gitmodules", "sub"]);
-        run_git(&root_seed, &["commit", "-m", "pin sub to non-main branch sha"]);
+        run_git(
+            &root_seed,
+            &["commit", "-m", "pin sub to non-main branch sha"],
+        );
         run_git(&root_seed, &["push", "origin", "main"]);
 
         let worksite = base.join("worksite");
-        run_git(base, &["clone", root_origin.to_str().unwrap(), worksite.to_str().unwrap()]);
+        run_git(
+            base,
+            &[
+                "clone",
+                root_origin.to_str().unwrap(),
+                worksite.to_str().unwrap(),
+            ],
+        );
         run_git(&worksite, &["checkout", "--detach", "origin/main"]);
         run_git(&worksite, &["submodule", "update", "--init", "--recursive"]);
 
@@ -507,19 +560,36 @@ mod tests {
         let root_updater = fx._tmp.path().join("root_updater");
         run_git(
             fx._tmp.path(),
-            &["clone", fx.root_origin.to_str().unwrap(), root_updater.to_str().unwrap()],
+            &[
+                "clone",
+                fx.root_origin.to_str().unwrap(),
+                root_updater.to_str().unwrap(),
+            ],
         );
-        run_git(&root_updater, &["submodule", "update", "--init", "--recursive"]);
+        run_git(
+            &root_updater,
+            &["submodule", "update", "--init", "--recursive"],
+        );
         run_git(&root_updater.join("sub"), &["fetch", "origin", "main"]);
-        run_git(&root_updater.join("sub"), &["checkout", "--detach", "origin/main"]);
+        run_git(
+            &root_updater.join("sub"),
+            &["checkout", "--detach", "origin/main"],
+        );
         run_git(&root_updater, &["add", "sub"]);
-        run_git(&root_updater, &["commit", "-m", "advance sub to origin/main"]);
+        run_git(
+            &root_updater,
+            &["commit", "-m", "advance sub to origin/main"],
+        );
         run_git(&root_updater, &["push", "origin", "main"]);
 
         // Ensure recycle can fetch/checkout the updated submodule commit.
         let _ = &fx.sub_origin;
-        let outcome = crate::worksite::recycle::recycle(&fx.worksite, "origin/main", crate::worksite::recycle::BaseSource::Remote)
-            .expect("recycle must succeed on clean worksite pinned by upstream root");
+        let outcome = crate::worksite::recycle::recycle(
+            &fx.worksite,
+            "origin/main",
+            crate::worksite::recycle::BaseSource::Remote,
+        )
+        .expect("recycle must succeed on clean worksite pinned by upstream root");
         assert!(outcome.head_sha.is_some());
     }
 
@@ -534,7 +604,10 @@ mod tests {
 
         let health = probe(&fx.worksite);
         assert!(health.probe_ok);
-        assert!(!health.is_clean(), "local submodule commit must not read clean");
+        assert!(
+            !health.is_clean(),
+            "local submodule commit must not read clean"
+        );
         assert!(health.ahead_commits > 0);
         assert!(health.per_submodule.contains_key("sub"));
     }
@@ -560,7 +633,10 @@ mod tests {
         );
         assert!(health.ahead_commits > 0);
         let (_, sub_ahead) = health.per_submodule.get("sub").copied().unwrap_or((0, 0));
-        assert!(sub_ahead > 0, "submodule must still report ahead when root is ahead of origin/main");
+        assert!(
+            sub_ahead > 0,
+            "submodule must still report ahead when root is ahead of origin/main"
+        );
     }
 
     #[test]
