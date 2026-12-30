@@ -154,7 +154,21 @@ pub(crate) fn relative_avatar(folder: &Path) -> Option<PathBuf> {
         .then_some(path)
 }
 
-/// Map an event path to its reimport target. Paths outside the three synced
+/// FSEvents reports the physical tree, including when its logical name is
+/// a symlink. Restore the logical prefix before classifying. Do not resolve
+/// the event itself: removed paths no longer exist.
+fn logical_event(trees: &[(PathBuf, PathBuf)], path: &Path) -> Option<PathBuf> {
+    trees
+        .iter()
+        .filter_map(|(physical, logical)| {
+            let rest = path.strip_prefix(physical).ok()?;
+            Some((physical.components().count(), logical, rest))
+        })
+        .max_by_key(|(depth, _, _)| *depth)
+        .map(|(_, logical, rest)| logical.join(rest))
+}
+
+/// Map an event path to its reimport target. Paths outside the synced
 /// trees -- and paths inside an agent root other than its `agent.yaml` and
 /// `jobs/`, which are runtime state (`graph/`, nested `proxy.db`), not
 /// definition -- are None.
@@ -418,7 +432,7 @@ pub(crate) fn synced_hashes() -> &'static Mutex<HashMap<PathBuf, u64>> {
 }
 
 pub(crate) fn target_key(data_root: &Path, target: &SyncTarget) -> PathBuf {
-    match target {
+    let path = match target {
         SyncTarget::Party(id) => data_root.join("parties").join(id),
         SyncTarget::Agents => data_root.join("agents"),
         SyncTarget::AgentIdentity { agent_id, kind } => data_root
@@ -429,7 +443,20 @@ pub(crate) fn target_key(data_root: &Path, target: &SyncTarget) -> PathBuf {
         SyncTarget::Skillsets => data_root.join("skillsets"),
         SyncTarget::Widget(id) => data_root.join("widgets").join(id),
         SyncTarget::Page(slug) => data_root.join("pages").join(slug),
-    }
+    };
+    // Resolve only the tree, so a deleted target retains its pre-delete key.
+    let Ok(relative) = path.strip_prefix(data_root) else {
+        return path;
+    };
+    let mut parts = relative.components();
+    let Some(tree) = parts.next() else {
+        return path;
+    };
+    data_root
+        .join(tree)
+        .canonicalize()
+        .map(|base| base.join(parts.as_path()))
+        .unwrap_or(path)
 }
 
 pub(crate) fn recorded_hash(key: &Path) -> Option<u64> {
