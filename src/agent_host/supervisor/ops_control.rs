@@ -168,7 +168,7 @@ impl EventSubscription {
 
     pub async fn recv(&mut self) -> Result<HostEvent, HostError> {
         loop {
-            {
+            let written = {
                 let log = self.agent.log.lock().unwrap();
                 if let Some(first_mem) = log.recent.front().map(|e| e.sequence)
                     && self.after_sequence + 1 >= first_mem
@@ -181,14 +181,17 @@ impl EventSubscription {
                     self.after_sequence = found.sequence;
                     return Ok(found);
                 }
-                let mut line = String::new();
-                while self.reader.read_line(&mut line)? != 0 {
-                    let event: HostEvent = serde_json::from_str(&line)?;
-                    line.clear();
-                    if event.sequence > self.after_sequence {
-                        self.after_sequence = event.sequence;
-                        return Ok(event);
-                    }
+                log.sequence
+            };
+            // Read history without the log lock: new input needs that lock. Every
+            // record up to `written` is already complete on disk.
+            while self.after_sequence < written {
+                let Some(event) = read_history_event(&mut self.reader)? else {
+                    break;
+                };
+                if event.sequence > self.after_sequence {
+                    self.after_sequence = event.sequence;
+                    return Ok(event);
                 }
             }
             self.updates
@@ -412,4 +415,85 @@ fn child_pgroup_alive(pid: u64) -> bool {
 #[cfg(not(unix))]
 fn child_pgroup_alive(pid: u64) -> bool {
     pid != 0
+}
+
+/// Largest stored event that history readers receive whole. Matches the peer response limit.
+const MAX_HISTORY_EVENT_BYTES: usize = 2 * 1024 * 1024;
+
+/// Reads one event. An oversized one is skipped without loading it, and a small
+/// placeholder keeps its sequence so readers can move past it.
+fn read_history_event(reader: &mut impl BufRead) -> Result<Option<HostEvent>, HostError> {
+    let mut line = Vec::new();
+    let limit = MAX_HISTORY_EVENT_BYTES as u64 + 1;
+    if std::io::Read::take(&mut *reader, limit).read_until(b'\n', &mut line)? == 0 {
+        return Ok(None);
+    }
+    if line.len() <= MAX_HISTORY_EVENT_BYTES || line.ends_with(b"\n") {
+        return Ok(Some(serde_json::from_slice(&line)?));
+    }
+    let skipped = reader.skip_until(b'\n')?;
+    // HostEvent writes its sequence and agent id before the payload.
+    let head = String::from_utf8_lossy(&line[..line.len().min(1024)]);
+    let header = head
+        .split_once(",\"event\":")
+        .and_then(|(fields, _)| serde_json::from_str::<Value>(&format!("{fields}}}")).ok());
+    let (sequence, agent_id) = header
+        .as_ref()
+        .and_then(|h| Some((h["sequence"].as_u64()?, h["agent_id"].as_str()?)))
+        .ok_or_else(|| HostError::Invalid("oversized event has no readable header".into()))?;
+    Ok(Some(HostEvent {
+        sequence,
+        agent_id: agent_id.into(),
+        event: json!({"type":"host_event_omitted","reason":"too_large","bytes":line.len() + skipped}),
+    }))
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+
+    fn line(sequence: u64, text: &str) -> String {
+        let event = HostEvent {
+            sequence,
+            agent_id: "proxy".into(),
+            event: json!({"type":"tool_execution_end","text":text}),
+        };
+        format!("{}\n", serde_json::to_string(&event).unwrap())
+    }
+
+    #[test]
+    fn an_oversized_event_keeps_its_place_without_its_payload() {
+        let big = line(2, &"x".repeat(MAX_HISTORY_EVENT_BYTES + 10));
+        let log = format!("{}{big}{}", line(1, "a"), line(3, "b"));
+        let mut reader = std::io::Cursor::new(log.into_bytes());
+        let mut next = || read_history_event(&mut reader).unwrap();
+        assert_eq!(next().unwrap().event["text"], "a");
+        let omitted = next().unwrap();
+        assert_eq!((omitted.sequence, omitted.agent_id.as_str()), (2, "proxy"));
+        assert_eq!(omitted.event["type"], "host_event_omitted");
+        assert_eq!(omitted.event["bytes"], big.len());
+        assert_eq!(next().unwrap().event["text"], "b");
+        assert!(next().is_none());
+    }
+
+    /// Run by hand against a real log: HISTORY_LOG=path HISTORY_OFFSET=n cargo test real_log -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn real_log_oversized_event() {
+        let mut file = File::open(std::env::var("HISTORY_LOG").unwrap()).unwrap();
+        let offset = std::env::var("HISTORY_OFFSET").unwrap().parse().unwrap();
+        std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(offset)).unwrap();
+        let mut reader = BufReader::with_capacity(1 << 20, file);
+        for _ in 0..2 {
+            let start = std::time::Instant::now();
+            let event = read_history_event(&mut reader).unwrap().unwrap();
+            println!(
+                "seq {} type {} bytes {} in {:?}",
+                event.sequence,
+                event.event["type"],
+                event.event["bytes"],
+                start.elapsed()
+            );
+        }
+    }
 }

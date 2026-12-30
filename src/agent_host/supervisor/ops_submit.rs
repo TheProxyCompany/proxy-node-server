@@ -153,7 +153,7 @@ impl AgentHost {
             after_sequence
         };
         let initial_stop = log.terminal_stop.clone();
-        let mut reader = BufReader::new(File::open(&agent.log_path)?);
+        let mut reader = BufReader::with_capacity(1 << 20, File::open(&agent.log_path)?);
         if effective_after == log.sequence {
             reader.seek(SeekFrom::End(0))?;
         } else if let Some((_, offset)) = log.offsets.range(..=effective_after + 1).next_back() {
