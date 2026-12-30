@@ -37,7 +37,9 @@ mod store;
 #[cfg(test)]
 mod tests;
 
-pub use oidc::{Jwk, JwkSet, OpenIdConfiguration, UserInfo, jwk, jwks, openid_configuration, userinfo};
+pub use oidc::{
+    Jwk, JwkSet, OpenIdConfiguration, UserInfo, jwk, jwks, openid_configuration, userinfo,
+};
 pub use server::{
     AuthorizeRequest, Issued, Progress, Refusal, Registered, Registration, RegistrationRefusal,
     ResourceMetadata, Server, ServerMetadata, TokenRefusal, TokenRequest, insufficient_scope,

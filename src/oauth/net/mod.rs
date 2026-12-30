@@ -393,9 +393,7 @@ where
                     audit(&format!(
                         "oauth: {source} CIMD resolution failed for {cid}: {error}"
                     ));
-                    let message = format!(
-                        "Could not load client metadata from {cid}: {error}"
-                    );
+                    let message = format!("Could not load client metadata from {cid}: {error}");
                     if wants_json {
                         return json(
                             StatusCode::BAD_REQUEST,
