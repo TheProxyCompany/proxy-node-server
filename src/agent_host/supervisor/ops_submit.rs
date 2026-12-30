@@ -325,6 +325,11 @@ impl AgentHost {
         agent.pid.store(0, Ordering::SeqCst);
         *agent.stdin.lock().await = None;
         *agent.readiness.lock().unwrap() = None;
+        if mode == ShutdownMode::CancelInstance
+            && !mode.confirmed(agent.shutdown_confirmed.load(Ordering::SeqCst))
+        {
+            super::cold_exit::reconcile(agent)?;
+        }
         let log_cleanup_confirmed = {
             let log = agent.log.lock().unwrap();
             *agent.state.lock().unwrap() = json!({"status":log.stop_reason.as_deref().unwrap_or("stopped"),

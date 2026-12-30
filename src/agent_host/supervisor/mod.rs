@@ -5,6 +5,7 @@
 //! pipe write is never reported as durable acceptance: only the runtime's
 //! fsynced `accepted` event completes `submit`.
 
+mod cold_exit;
 mod event_log;
 pub mod input_state;
 mod ops_control;
