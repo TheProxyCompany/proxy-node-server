@@ -112,7 +112,11 @@ pub(crate) async fn slug_root(
 }
 
 fn page_redirect(path: &str) -> Response {
-    ([(header::CACHE_CONTROL, CACHE_CONTROL)], Redirect::permanent(path)).into_response()
+    (
+        [(header::CACHE_CONTROL, CACHE_CONTROL)],
+        Redirect::permanent(path),
+    )
+        .into_response()
 }
 
 pub(crate) async fn slug_index(

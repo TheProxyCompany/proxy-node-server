@@ -86,6 +86,16 @@ pub async fn set_visibility<P: MeshPoolHost>(
     }
     let lock = slug_lock(slug);
     let _held = lock.lock().await;
+    set_visibility_unlocked(store, pool, slug, visibility, username).await
+}
+
+pub(super) async fn set_visibility_unlocked<P: MeshPoolHost>(
+    store: &PagesStore,
+    pool: Option<Arc<P>>,
+    slug: &str,
+    visibility: Visibility,
+    username: Option<String>,
+) -> Result<SyncOutcome, SqliteError> {
     let dir = store.slug_dir(slug);
     if !dir.is_dir() || dir.join("share.json").exists() {
         return Ok(SyncOutcome::Missing);
