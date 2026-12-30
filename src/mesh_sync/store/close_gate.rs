@@ -7,6 +7,7 @@
 //! transaction while holding `PreparedClose` (`ClosingConversationGuard`).
 //! Stale ops never stop a reopened session; unconfirmed exits stay pending.
 
+use crate::mesh_sync::conversation_image::would_close;
 #[allow(unused_imports)]
 use crate::mesh_sync::op::ProxyDbOpExt as _;
 use crate::{OrderKey, SignedOp};
@@ -64,7 +65,7 @@ fn close_wins(
     {
         return Ok(scope.should_close(columns));
     }
-    is_newer_than_applied(conn, op, order)
+    would_close(conn, op, order)
 }
 
 pub(super) fn prepare_direct_apply_close<H: RowSyncHost>(
@@ -100,7 +101,8 @@ pub(super) fn prepare_remote_apply_close<H: RowSyncHost>(
     order_key: OrderKey,
     stage_budget: std::time::Duration,
 ) -> Result<RemoteCloseDecision<H::CloseGuard>, SqliteError> {
-    if !is_potential_conversation_close(signed_decoded) || !super::row::admits(db, signed_decoded)?
+    if !is_potential_conversation_close(signed_decoded)
+        || !super::row::admits(db, signed_decoded, &op.body.device)?
     {
         return Ok(RemoteCloseDecision::Proceed(None));
     }
@@ -124,13 +126,7 @@ pub(super) fn prepare_remote_apply_close<H: RowSyncHost>(
         }
         if !pending_op_exists(conn, &op.id)?
             && !oplog::contains(conn, &op.id)?
-            && oplog::is_covered_by_pruned_head(
-                conn,
-                crate::mesh_sync::op::STORE_ID,
-                &materialized.table,
-                &materialized.row_pk(),
-                order_key,
-            )?
+            && crate::mesh_sync::conversation_image::covered(conn, &materialized, order_key)?
             && !super::subagent_archive::advances_archive(conn, Some(&materialized))?
         {
             return Ok(RemoteCloseDecision::Proceed(None));
@@ -188,7 +184,7 @@ pub(super) fn prepare_replay_close<H: RowSyncHost>(
     row: &ProxyDbOp,
     defer_budget: std::time::Duration,
 ) -> Result<ReplayCloseDecision<H::CloseGuard>, SqliteError> {
-    if !is_potential_conversation_close(row) || !super::row::admits(db, row)? {
+    if !is_potential_conversation_close(row) || !super::row::admits(db, row, &signed.body.device)? {
         return Ok(ReplayCloseDecision::Proceed(None));
     }
     let order_key = signed.order_key();
