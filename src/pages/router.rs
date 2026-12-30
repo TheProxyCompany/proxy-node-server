@@ -96,7 +96,19 @@ pub(crate) async fn index_page(
     } else {
         Body::from(html).into_response()
     };
-    with_page_headers(response, INDEX_FILE, &etag, &store, None)
+    let mut response = with_page_headers(response, INDEX_FILE, &etag, &store, None);
+    if !public {
+        // The owner’s listing includes drafts and unlisted pages.
+        mark_private(&mut response);
+    }
+    response
+}
+
+fn mark_private(response: &mut Response) {
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(PRIVATE_CACHE),
+    );
 }
 
 /// A bare `/p/<slug>` redirects to the directory shape so relative asset
@@ -113,7 +125,7 @@ pub(crate) async fn slug_root(
 
 fn page_redirect(path: &str) -> Response {
     (
-        [(header::CACHE_CONTROL, CACHE_CONTROL)],
+        [(header::CACHE_CONTROL, PRIVATE_CACHE)],
         Redirect::permanent(path),
     )
         .into_response()
@@ -250,6 +262,9 @@ pub(crate) async fn serve(
         &store,
         version.as_deref(),
     );
+    if visibility == publish::Visibility::Draft {
+        mark_private(&mut response);
+    }
     if visibility == publish::Visibility::Link {
         response
             .headers_mut()
@@ -285,7 +300,7 @@ pub fn not_found() -> Response {
         StatusCode::NOT_FOUND,
         [
             (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
-            (header::CACHE_CONTROL, CACHE_CONTROL),
+            (header::CACHE_CONTROL, PRIVATE_CACHE),
         ],
         "not found",
     )
@@ -348,7 +363,7 @@ pub fn with_page_headers(
     }
     headers.insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static(CACHE_CONTROL),
+        HeaderValue::from_static(PUBLISHED_CACHE),
     );
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
@@ -434,4 +449,101 @@ pub fn escape_html(value: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn check(store: &PagesStore, slug: &str, status: StatusCode, cache: &str) -> Response {
+        use tower::ServiceExt;
+        let response = public_router("/client/p", Arc::new(store.clone()))
+            .oneshot(
+                axum::http::Request::get(format!("/client/p/{slug}/"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        println!(
+            "GET /client/p/{slug}/ {} {:?}",
+            response.status(),
+            response.headers()
+        );
+        assert_eq!(response.status(), status);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], cache);
+        response
+    }
+
+    async fn register(store: &PagesStore, slug: &str, visibility: &str) {
+        let dir = store.slug_dir(slug);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(PAGE_CONFIG_FILE),
+            format!("visibility: {visibility}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(INDEX_FILE),
+            "<html><head><title>Proof</title></head><body>folder-first</body></html>",
+        )
+        .unwrap();
+        check(store, slug, StatusCode::NOT_FOUND, "private, no-store").await;
+        let outcome = folder::sync_slug::<publish::DummyPagesPool>(
+            store,
+            None,
+            slug,
+            folder::SyncOptions {
+                username: Some("sample".into()),
+                force: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(outcome, folder::SyncOutcome::Published(_)),
+            "{outcome:?}"
+        );
+        let record = read_manifest(store, slug).unwrap().0.unwrap();
+        assert_eq!(record.visibility.as_str(), visibility);
+        println!("{slug}/page.json registered visibility={visibility}");
+    }
+
+    #[tokio::test]
+    async fn folder_first_public_page_registers_and_serves_cacheable_html() {
+        let root = tempfile::tempdir().unwrap();
+        let store = PagesStore::new(root.path());
+        register(&store, "published", "public").await;
+        let response = check(&store, "published", StatusCode::OK, "public, max-age=60").await;
+        assert!(!response.headers().contains_key(ROBOTS_HEADER));
+        let body = axum::body::to_bytes(response.into_body(), MAX_FILE_BYTES as usize)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("folder-first"));
+    }
+
+    #[tokio::test]
+    async fn draft_and_missing_pages_fail_closed_uncached() {
+        let root = tempfile::tempdir().unwrap();
+        let store = PagesStore::new(root.path());
+        register(&store, "unpublished", "draft").await;
+        let response = check(
+            &store,
+            "unpublished",
+            StatusCode::NOT_FOUND,
+            "private, no-store",
+        )
+        .await;
+        assert_eq!(response.headers()[PAGES_STATE_HEADER], "draft");
+        check(&store, "absent", StatusCode::NOT_FOUND, "private, no-store").await;
+        store.mark_removed("withdrawn").unwrap();
+        let response = check(
+            &store,
+            "withdrawn",
+            StatusCode::NOT_FOUND,
+            "private, no-store",
+        )
+        .await;
+        assert_eq!(response.headers()[PAGES_STATE_HEADER], "removed");
+    }
 }

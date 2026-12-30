@@ -74,17 +74,6 @@ pub(crate) async fn sync_slug_unlocked<P: MeshPoolHost>(
                 .map(|record| record.visibility)
                 .unwrap_or(Visibility::Draft)
         });
-    // A marker alone is not a publish request for a new folder. Explicit
-    // publish, visibility changes and repairs from a valid row still work.
-    if visibility != Visibility::Draft
-        && inspection.previous.is_none()
-        && !options.force
-        && visibility_override.is_none()
-    {
-        let message = "publish this folder to register it before sharing".to_string();
-        write_error(&dir, &message);
-        return Ok(SyncOutcome::Invalid(message));
-    }
     let Some(username) = inspection.username.clone() else {
         let message = "no proxy.ing username configured on this Mac".to_string();
         write_error(&dir, &message);
@@ -166,8 +155,8 @@ fn seed_home<P: MeshPoolHost>(store: &PagesStore, pool: Option<&P>) -> bool {
 /// are logged per slug and never stop the pass.
 pub async fn sync_all<P: MeshPoolHost>(store: PagesStore, pool: Arc<P>) {
     let seeded_home = seed_home(&store, Some(&pool));
-    // A fixed cutoff lets unfinished backfills retry without admitting
-    // folders created later (including reuse of a previously shared slug).
+    // A fixed cutoff lets unfinished backfills retry without promoting
+    // new link-only folders to public listings.
     let marker = store.data_dir().join(".pages-registration-v1");
     let cutoff = match std::fs::File::create_new(&marker) {
         Ok(file) => file.metadata(),
