@@ -27,17 +27,13 @@ pub async fn post_raw_responses_at_origin(
     request_id: &str,
     body: Vec<u8>,
 ) -> Result<reqwest::Response, InferenceError> {
-    let identity = resolve_billing_identity(context).await?;
     send_signed_response(
         http,
-        &context.identity,
-        origin,
+        &ProxyCreditsSigner::new(context, origin),
         reqwest::Method::POST,
         "/v1/responses",
         Some("application/json"),
         &[("accept", "text/event-stream")],
-        &identity.username,
-        &identity.registry_device_id,
         request_id,
         body,
     )
@@ -53,90 +49,35 @@ pub async fn request_raw_at_origin(
     content_type: Option<&str>,
     body: Vec<u8>,
 ) -> Result<reqwest::Response, InferenceError> {
-    let identity = resolve_billing_identity(context).await?;
     let request_id = uuid::Uuid::new_v4().to_string();
     send_signed_bytes(
         http,
-        &context.identity,
-        origin,
+        &ProxyCreditsSigner::new(context, origin),
         method,
         path_and_query,
         content_type,
-        &identity.username,
-        &identity.registry_device_id,
         &request_id,
         body,
     )
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn post_signed_for_receipts(
-    http: &Client,
-    identity: &crate::device_identity::DeviceIdentityHandle,
-    origin: &str,
-    path: &str,
-    username: &str,
-    device_id: &str,
-    request_id: &str,
-    payload: Value,
-) -> Result<reqwest::Response, InferenceError> {
-    post_signed(
-        http, identity, origin, path, username, device_id, request_id, payload,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn post_signed(
-    http: &Client,
-    identity: &crate::device_identity::DeviceIdentityHandle,
-    origin: &str,
-    path: &str,
-    username: &str,
-    device_id: &str,
-    request_id: &str,
-    payload: Value,
-) -> Result<reqwest::Response, InferenceError> {
-    let body = serde_json::to_vec(&payload)?;
-    send_signed_bytes(
-        http,
-        identity,
-        origin,
-        reqwest::Method::POST,
-        path,
-        Some("application/json"),
-        username,
-        device_id,
-        request_id,
-        body,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
 async fn send_signed_bytes(
     http: &Client,
-    identity: &crate::device_identity::DeviceIdentityHandle,
-    origin: &str,
+    signer: &ProxyCreditsSigner,
     method: reqwest::Method,
     path_and_query: &str,
     content_type: Option<&str>,
-    username: &str,
-    device_id: &str,
     request_id: &str,
     body: Vec<u8>,
 ) -> Result<reqwest::Response, InferenceError> {
     let response = send_signed_response(
         http,
-        identity,
-        origin,
+        signer,
         method,
         path_and_query,
         content_type,
         &[],
-        username,
-        device_id,
         request_id,
         body,
     )
@@ -152,31 +93,33 @@ async fn send_signed_bytes(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn send_signed_response(
     http: &Client,
-    identity: &crate::device_identity::DeviceIdentityHandle,
-    origin: &str,
+    signer: &ProxyCreditsSigner,
     method: reqwest::Method,
     path_and_query: &str,
     content_type: Option<&str>,
     extra_headers: &[(&str, &str)],
-    username: &str,
-    device_id: &str,
     request_id: &str,
     body: Vec<u8>,
 ) -> Result<reqwest::Response, InferenceError> {
-    let origin = origin.trim_end_matches('/');
+    let origin = signer.origin.trim_end_matches('/');
     let url = format!("{origin}{path_and_query}");
     let parsed_url = reqwest::Url::parse(&url)
         .map_err(|e| InferenceError::InvalidRequest(format!("Invalid Proxy Credits URL: {e}")))?;
     let signed_path = parsed_url.path().to_string();
     let hash = URL_SAFE_NO_PAD.encode(Sha256::digest(&body));
+    let body = bytes::Bytes::from(body);
+    let mut billing = signer.billing_identity().await?;
+    let mut refreshed = false;
     for attempt in 0..8 {
+        let username = &billing.username;
+        let device_id = &billing.registry_device_id;
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|e| InferenceError::Internal(e.to_string()))?
             .as_secs()
             .to_string();
         let signature = URL_SAFE_NO_PAD.encode(
-            identity.sign(
+            signer.identity.sign(
                 canonical_payload(username, method.as_str(), &signed_path, &timestamp, &hash)
                     .as_bytes(),
             ),
@@ -205,6 +148,55 @@ pub(super) async fn send_signed_response(
             builder = builder.body(body.clone());
         }
         let response = builder.send().await?;
+        if response.status().as_u16() == 401 && !refreshed && attempt < 7 {
+            const LIMIT: usize = 64 * 1024;
+            if response
+                .content_length()
+                .is_some_and(|len| len > LIMIT as u64)
+            {
+                return Ok(response);
+            }
+            let (parts, body) = axum::http::Response::<reqwest::Body>::from(response).into_parts();
+            let bytes = axum::body::to_bytes(axum::body::Body::new(body), LIMIT)
+                .await
+                .map_err(|e| {
+                    InferenceError::api_error_from_body(
+                        401,
+                        format!("Could not read the authorization response: {e}"),
+                    )
+                })?;
+            let error = InferenceError::api_error_from_body(
+                401,
+                String::from_utf8_lossy(&bytes).into_owned(),
+            );
+            let billing_error = error.api_error_type() == Some("proxy_billing_error")
+                || (signed_path.starts_with("/v1beta/")
+                    && error.api_error_type() == Some("UNAUTHENTICATED"));
+            if !billing_error
+                || !matches!(
+                    error.api_error_code(),
+                    Some(
+                        "unknown device"
+                            | "unknown_device"
+                            | "invalid device signature"
+                            | "invalid_device_signature"
+                            | "device request timestamp out of range"
+                            | "device_request_timestamp_out_of_range"
+                    )
+                )
+            {
+                return Ok(axum::http::Response::from_parts(parts, bytes).into());
+            }
+            // Signed timestamps have whole-second resolution.
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            let next = signer.billing_identity().await?;
+            if next.username != billing.username {
+                return Err(setup_required());
+            }
+            billing = next;
+            refreshed = true;
+            continue;
+        }
         if response.status().as_u16() == 409 && attempt < 7 {
             let text = response.text().await.unwrap_or_default();
             // This exact response is issued before admission or dispatch. Reuse the
@@ -224,38 +216,9 @@ pub(super) async fn send_signed_response(
     unreachable!("last attempt returns without retrying")
 }
 
-#[cfg(test)]
-pub async fn stream_signed(
-    http: &Client,
-    identity: &crate::device_identity::DeviceIdentityHandle,
-    origin: &str,
-    username: &str,
-    device_id: &str,
-    request: Value,
-) -> Result<InferenceStream, InferenceError> {
-    let model = request["model"].as_str().unwrap_or_default().to_string();
-    let request_id = uuid::Uuid::new_v4().to_string();
-    let response = post_signed(
-        http,
-        identity,
-        origin,
-        PATH,
-        username,
-        device_id,
-        &request_id,
-        request,
-    )
-    .await?;
-    Ok(chat_completions::stream_response(response, model).await)
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn compact_signed(
     http: &Client,
-    identity: &crate::device_identity::DeviceIdentityHandle,
-    origin: &str,
-    username: &str,
-    device_id: &str,
+    signer: &ProxyCreditsSigner,
     model: &str,
     input: Vec<Value>,
     instructions: Option<&str>,
@@ -268,15 +231,14 @@ pub(super) async fn compact_signed(
     if let Some(instructions) = instructions {
         payload["instructions"] = json!(instructions);
     }
-    let response = post_signed(
+    let response = send_signed_bytes(
         http,
-        identity,
-        origin,
+        signer,
+        reqwest::Method::POST,
         COMPACT_PATH,
-        username,
-        device_id,
+        Some("application/json"),
         &request_id,
-        payload,
+        serde_json::to_vec(&payload)?,
     )
     .await?;
     let body: Value = response.json().await.map_err(|e| {

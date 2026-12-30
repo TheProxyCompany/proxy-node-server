@@ -4,10 +4,8 @@ use std::sync::{Arc, OnceLock};
 
 use parking_lot::{Mutex, RwLock};
 
-use super::{
-    ImageSource, decode_flexible_base64, is_missing_or_generic_media_type,
-    map_uti_or_alias_to_mime, resolve_media_type,
-};
+use super::image_compress::prepare_image_for_inference;
+use super::{ImageSource, decode_flexible_base64, resolve_media_type};
 
 const CONTENT_IMAGE_CACHE_CAPACITY: usize = 64;
 const CONTENT_IMAGE_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
@@ -99,10 +97,17 @@ pub fn warm_content_image_cache(filename: &str, media_type: &str, base64_data: &
     if !is_safe_content_filename(filename) || base64_data.is_empty() {
         return;
     }
-    if get_cached_content_image(filename).is_none()
-        && let Some(bytes) = decode_flexible_base64(base64_data)
-    {
-        let _ = encode_content_image(filename, media_type, &bytes);
+    if get_cached_content_image(filename).is_some() {
+        return;
+    }
+    if let Some(bytes) = decode_flexible_base64(base64_data) {
+        let sniffed = resolve_media_type(Some(media_type), Some(filename), Some(&bytes));
+        let prepared = prepare_image_for_inference(&bytes, &sniffed);
+        let _ = encode_content_image(
+            filename,
+            prepared.media_type.as_ref(),
+            prepared.bytes.as_ref(),
+        );
     }
 }
 
@@ -162,51 +167,14 @@ fn try_resolve_proxy_content_url(url: &str) -> Result<Option<ImageSource>, Strin
     if bytes.is_empty() {
         return Err("backing file is empty in the active Proxy content directory".into());
     }
-    let media_type = resolve_media_type(None, Some(filename), Some(&bytes));
-    let (media_type, encoded) = encode_content_image(filename, &media_type, &bytes)?;
+    let raw_media_type = resolve_media_type(None, Some(filename), Some(&bytes));
+    let prepared = prepare_image_for_inference(&bytes, &raw_media_type);
+    let (media_type, encoded) =
+        encode_content_image(filename, prepared.media_type.as_ref(), prepared.bytes.as_ref())?;
     Ok(Some(ImageSource::Base64 {
         media_type,
         data: (*encoded).clone(),
     }))
-}
-
-fn std_b64_sextet(b: u8) -> Option<u8> {
-    match b {
-        b'A'..=b'Z' => Some(b - b'A'),
-        b'a'..=b'z' => Some(b - b'a' + 26),
-        b'0'..=b'9' => Some(b - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    }
-}
-
-pub(super) fn is_canonical_standard_base64(data: &str) -> bool {
-    let bytes = data.as_bytes();
-    if bytes.len() < 4 || !bytes.len().is_multiple_of(4) {
-        return false;
-    }
-    let head_end = bytes.len() - 2;
-    if !bytes[..head_end]
-        .iter()
-        .all(|&b| std_b64_sextet(b).is_some())
-    {
-        return false;
-    }
-    match (bytes[head_end], bytes[head_end + 1]) {
-        (b'=', b'=') => std_b64_sextet(bytes[head_end - 1]).is_some_and(|v| (v & 0b1111) == 0),
-        (b2, b'=') => std_b64_sextet(b2).is_some_and(|v| (v & 0b11) == 0),
-        (b2, b3) => std_b64_sextet(b2).is_some() && std_b64_sextet(b3).is_some(),
-    }
-}
-
-pub(super) fn is_normalized_base64(media_type: &str, data: &str) -> bool {
-    !is_missing_or_generic_media_type(Some(media_type))
-        && map_uti_or_alias_to_mime(media_type).is_none()
-        && !media_type.contains(';')
-        && media_type == media_type.trim()
-        && !media_type.bytes().any(|b| b.is_ascii_uppercase())
-        && is_canonical_standard_base64(data)
 }
 
 #[cfg(test)]
