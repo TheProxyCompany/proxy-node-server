@@ -1,4 +1,4 @@
-use super::transport::{ReplayState, ReplayStore};
+use super::transport::{ReplayClaim, ReplayResolution, ReplayStore};
 use super::*;
 use crate::{
     DeviceBook, DeviceId, DeviceIdentity, ENVELOPE_VERSION, Hlc, OpBody, SignedOp, StoreId,
@@ -244,25 +244,71 @@ async fn handle_request<D: DeviceBook>(
     payload.command.validate()?;
 
     let read_only = payload.command.is_read_only();
-    let _claim = if read_only {
+    let claim = if read_only {
         None
     } else {
-        match state.replays.get(&envelope.id)? {
-            Some(ReplayState::Completed(reply)) => return Ok(reply),
-            Some(ReplayState::Pending) => return Err(PeerError::OutcomeUnknown),
-            None => {}
-        }
-        let claim = state
+        match state
             .replays
-            .claim(&envelope.id)?
-            .ok_or(PeerError::OutcomeUnknown)?;
-        state.replays.admit(&envelope.id)?;
-        Some(claim)
+            .resolve(&envelope.id, PENDING_REPLAY_WAIT)
+            .await?
+        {
+            // The original attempt finished: serve its stored reply verbatim.
+            ReplayResolution::Completed(reply) => return Ok(reply),
+            // The original attempt is still running and outlasted our wait:
+            // tell the client to retry the same request rather than guess.
+            ReplayResolution::StillPending => return Err(PeerError::InProgress),
+            // Fresh id, or a durable Pending record whose handler is gone
+            // (process crash or restart). Request handlers are idempotent on
+            // their command, so running it now reconciles the request.
+            ReplayResolution::Claimed(claim) => {
+                state.replays.admit(&envelope.id)?;
+                Some(claim)
+            }
+        }
     };
+    if let Some(claim) = claim {
+        // Run the handler in its own task so a client disconnect (a proxy
+        // timeout, a dropped tunnel) cannot cancel work that may already be
+        // halfway done. The claim lives in the task until the reply is
+        // recorded as Completed, so a retry of the same request waits on it
+        // or replays its stored reply instead of running the handler twice.
+        let task_state = Arc::clone(state);
+        let task_envelope = envelope.clone();
+        let command = payload.command.clone();
+        return match tokio::spawn(execute_request(
+            task_state,
+            task_envelope,
+            command,
+            Some(claim),
+        ))
+        .await
+        {
+            Ok(result) => result,
+            Err(join) => Err(PeerError::Handler(format!(
+                "peer request handler stopped unexpectedly: {join}"
+            ))),
+        };
+    }
+    execute_request(
+        Arc::clone(state),
+        envelope.clone(),
+        payload.command.clone(),
+        None,
+    )
+    .await
+}
 
+/// Run the verified command and, when `claim` is held, durably record its
+/// reply so a duplicate or reconnecting client replays it verbatim.
+async fn execute_request<D: DeviceBook>(
+    state: Arc<ServerState<D>>,
+    envelope: SignedOp,
+    command: PeerCommand,
+    claim: Option<ReplayClaim>,
+) -> Result<Vec<u8>, PeerError> {
     let verified = VerifiedRequest {
         sender: envelope.body.device,
-        command: payload.command.clone(),
+        command,
     };
     let reply_payload = match state.handler.handle(verified).await {
         Ok(value) => ReplyPayload {
@@ -286,8 +332,9 @@ async fn handle_request<D: DeviceBook>(
     }
     let reply_envelope = seal_payload(REPLY_STORE, &reply_payload, &state.identity)?;
     let reply_bytes = frame_response(&reply_envelope, &reply_payload)?;
-    if !read_only {
+    if claim.is_some() {
         state.replays.complete(&envelope.id, reply_bytes.clone())?;
     }
+    drop(claim);
     Ok(reply_bytes)
 }

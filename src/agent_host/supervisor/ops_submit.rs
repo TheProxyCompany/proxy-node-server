@@ -20,6 +20,28 @@ impl AgentHost {
             return Err(HostError::Busy);
         }
         let agent = self.agent(id)?;
+        if agent.log.lock().unwrap().stop_reason.as_deref() == Some("completed") {
+            return Err(HostError::Stopped);
+        }
+        // A peer request reconciled after a crash or dropped connection may
+        // re-deliver the same stable input id. If the durable log already
+        // recorded this input (or it is still in flight), answer with the
+        // durable acceptance again instead of spawning a runtime and sending
+        // the prompt a second time.
+        let already_started = agent
+            .log
+            .lock()
+            .unwrap()
+            .input_starts
+            .contains_key(&input.id);
+        if already_started || agent.inputs.lock().unwrap().contains(&input.id) {
+            return Ok(json!({
+                "type": "accepted",
+                "durable": true,
+                "id": input.id,
+                "event_id": input.id,
+            }));
+        }
         self.ensure_started(id).await?;
         let submission = agent.submission.lock().await;
         if self.is_handoff_fenced(id) {
