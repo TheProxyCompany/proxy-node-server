@@ -147,7 +147,7 @@ pub(super) fn publish(agent: &Agent, event: Value) -> Result<(), HostError> {
         "host_process_exit" | "host_deadline_expired" | "host_cancelled" | "host_retired"
     ) || (kind == "host_error" && event["work_stopped"] == true)
     {
-        discard_unaccepted_inputs(&agent, "runtime stopped before accepting input");
+        discard_unaccepted_inputs(agent, "runtime stopped before accepting input");
     }
     if kind == "child_stopped" {
         agent.hooks.on_child_stopped(&event);
