@@ -195,11 +195,7 @@ pub fn userinfo(issuer: &str, scope: Option<&str>) -> UserInfo {
     let username = proxy_ing_username(issuer);
 
     let (preferred_username, name, profile) = if wants_profile {
-        (
-            username.clone(),
-            username.clone(),
-            Some(issuer.to_string()),
-        )
+        (username.clone(), username.clone(), Some(issuer.to_string()))
     } else {
         (None, None, None)
     };

@@ -112,7 +112,10 @@ pub fn parse_cimd_url(client_id: &str) -> Result<(String, u16), CimdError> {
             "client_id must include a non-root path component".to_string(),
         ));
     }
-    if path.split('/').any(|segment| segment == "." || segment == "..") {
+    if path
+        .split('/')
+        .any(|segment| segment == "." || segment == "..")
+    {
         return Err(CimdError::InvalidUrl(
             "client_id path must not contain dot segments".to_string(),
         ));
