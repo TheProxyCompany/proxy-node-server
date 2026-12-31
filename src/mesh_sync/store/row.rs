@@ -232,6 +232,8 @@ pub(super) fn needs_post_commit(op: &ProxyDbOp) -> bool {
             | "skillsets"
             | "skillset_skills"
             | "app_config"
+            | "conversations"
+            | "sequences"
     )
 }
 
