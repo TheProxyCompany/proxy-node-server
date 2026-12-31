@@ -4,13 +4,13 @@
 //! ([`REQUEST_STORE`]/[`REPLY_STORE`]) verified against the injected [`DeviceBook`]
 //! and guarded against replay by [`ReplayStore`].
 
+mod replay;
 mod server;
 mod transport;
 pub use self::server::*;
 
-pub use transport::{
-    PeerClient, PeerEndpoint, ReplayClaim, ReplayResolution, ReplayState, ReplayStore,
-};
+pub use replay::{ReplayClaim, ReplayResolution, ReplayState, ReplayStore};
+pub use transport::{PeerClient, PeerEndpoint};
 
 use std::collections::HashSet;
 use std::time::Duration;

@@ -24,23 +24,46 @@ impl AgentHost {
             return Err(HostError::Stopped);
         }
         // A peer request reconciled after a crash or dropped connection may
-        // re-deliver the same stable input id. If the durable log already
-        // recorded this input (or it is still in flight), answer with the
-        // durable acceptance again instead of spawning a runtime and sending
-        // the prompt a second time.
-        let already_started = agent
-            .log
-            .lock()
-            .unwrap()
-            .input_starts
-            .contains_key(&input.id);
-        if already_started || agent.inputs.lock().unwrap().contains(&input.id) {
+        // re-deliver the same stable input id. Only a durable log entry
+        // (input_starts) proves the runtime accepted it: answer with that
+        // acceptance and boot a runtime when the turn is not settled yet.
+        let (already_started, settled) = {
+            let log = agent.log.lock().unwrap();
+            (
+                log.input_starts.contains_key(&input.id),
+                log.settled_inputs.contains(&input.id),
+            )
+        };
+        if already_started {
+            if !settled {
+                self.ensure_started(id).await?;
+            }
             return Ok(json!({
                 "type": "accepted",
                 "durable": true,
                 "id": input.id,
                 "event_id": input.id,
             }));
+        }
+        if agent.inputs.lock().unwrap().contains(&input.id) {
+            // Another submit is writing this input but the runtime has not
+            // fsynced accepted yet: wait for the real acknowledgement instead
+            // of synthesizing durable: true for it.
+            let (sender, response) = oneshot::channel();
+            agent
+                .acknowledgements
+                .lock()
+                .unwrap()
+                .entry(input.id.clone())
+                .or_default()
+                .push(sender);
+            let result = match tokio::time::timeout(Duration::from_secs(30), response).await {
+                Ok(Ok(Ok(ack))) => Ok(ack),
+                Ok(Ok(Err(error))) => Err(HostError::Rejected(error)),
+                _ => Err(HostError::AcceptanceUnknown),
+            };
+            prune_closed_waiters(&agent, &input.id);
+            return result;
         }
         self.ensure_started(id).await?;
         let submission = agent.submission.lock().await;

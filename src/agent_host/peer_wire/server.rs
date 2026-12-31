@@ -1,4 +1,4 @@
-use super::transport::{ReplayClaim, ReplayResolution, ReplayStore};
+use super::replay::{ReplayClaim, ReplayResolution, ReplayStore};
 use super::*;
 use crate::{
     DeviceBook, DeviceId, DeviceIdentity, ENVELOPE_VERSION, Hlc, OpBody, SignedOp, StoreId,
