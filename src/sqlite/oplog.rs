@@ -319,12 +319,11 @@ pub fn save_relay_cursor(
          ON CONFLICT(peer_device_id) DO UPDATE
          SET protocol_version = 2,
              stream_epoch = excluded.stream_epoch,
-             relay_seq = CASE
-                 WHEN mesh_relay_cursors.stream_epoch = excluded.stream_epoch
-                 THEN MAX(mesh_relay_cursors.relay_seq, excluded.relay_seq)
-                 ELSE excluded.relay_seq
-             END,
-             updated_at = excluded.updated_at",
+             relay_seq = excluded.relay_seq,
+             updated_at = excluded.updated_at
+         WHERE mesh_relay_cursors.protocol_version != 2
+            OR mesh_relay_cursors.stream_epoch != excluded.stream_epoch
+            OR excluded.relay_seq > mesh_relay_cursors.relay_seq",
     )
     .and_then(|mut s| {
         s.execute(params![
