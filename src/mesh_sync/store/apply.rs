@@ -30,7 +30,7 @@ impl<H: RowSyncHost> NodeRowStore<H> {
         }
         let decoded = ProxyDbOp::decode(&op.body.payload)?;
         super::sharing::admit(&self.db, op, &decoded)?;
-        if !super::row::admits(&self.db, &decoded)? {
+        if !super::row::admits(&self.db, &decoded, &op.body.device)? {
             return Ok(false);
         }
         let envelope_bytes = op
@@ -42,7 +42,6 @@ impl<H: RowSyncHost> NodeRowStore<H> {
             Mutation::Delete => "delete",
         };
         let table = decoded.table.clone();
-        let row_pk = decoded.row_pk();
         let inserted = self.db.with_immediate_transaction_timeout(
             "mesh_stage_slow_remote_projection",
             SLOW_REMOTE_STAGE_BUDGET,
@@ -52,21 +51,15 @@ impl<H: RowSyncHost> NodeRowStore<H> {
                 if remote_op_is_complete(conn, &op.id)? {
                     return Ok(false);
                 }
-                if !super::row::admits(&self.db, &decoded)? {
+                if !super::row::admits(&self.db, &decoded, &op.body.device)? {
                     return Ok(false);
                 }
                 let canonical = super::row::preview_row(conn, &decoded)?;
-                let (target_table, target_pk) = canonical
-                    .as_ref()
-                    .map(|item| (item.table.as_str(), item.row_pk()))
-                    .unwrap_or_else(|| (decoded.table.as_str(), row_pk.clone()));
                 if !pending_op_exists(conn, &op.id)?
                     && !oplog::contains(conn, &op.id)?
-                    && oplog::is_covered_by_pruned_head(
+                    && crate::mesh_sync::conversation_image::covered(
                         conn,
-                        crate::mesh_sync::op::STORE_ID,
-                        target_table,
-                        &target_pk,
+                        canonical.as_ref().unwrap_or(&decoded),
                         op.order_key(),
                     )?
                     && !super::subagent_archive::advances_archive(conn, canonical.as_ref())?
@@ -98,9 +91,9 @@ impl<H: RowSyncHost> NodeRowStore<H> {
         op: &SignedOp,
         deadline: Option<std::time::Instant>,
     ) -> Result<bool, SqliteError> {
-        let transaction_deadline =
-            deadline.unwrap_or_else(|| std::time::Instant::now() + self.transaction_budget);
-        remaining_maintenance_time(transaction_deadline)?;
+        if let Some(deadline) = deadline {
+            remaining_maintenance_time(deadline)?;
+        }
         if remote_op_is_complete(self.db.sqlite_conn(), &op.id)? {
             return Ok(false);
         }
@@ -111,12 +104,16 @@ impl<H: RowSyncHost> NodeRowStore<H> {
             op,
             &signed_decoded,
             order_key,
-            transaction_deadline,
+            self.transaction_budget,
         )? {
             super::close_gate::RemoteCloseDecision::Proceed(prepared) => prepared,
             super::close_gate::RemoteCloseDecision::StagedPending(inserted) => return Ok(inserted),
         };
-        let fk = FkSuspendGuard::for_mutation(self.db.sqlite_conn(), &signed_decoded.mutation)?;
+        let fk = crate::mesh_sync::conversation_image::fk_guard(
+            self.db.sqlite_conn(),
+            &signed_decoded,
+            order_key,
+        )?;
         let apply = || {
             let result = apply_remote_op_in_txn(&self.db, op, &signed_decoded, false)?;
             if let Some(materialized) = result.2.as_ref() {
@@ -130,7 +127,10 @@ impl<H: RowSyncHost> NodeRowStore<H> {
             }
             Ok(result)
         };
-        let transaction_timeout = remaining_maintenance_time(transaction_deadline)?;
+        let transaction_timeout = match deadline {
+            Some(deadline) if prepared_close.is_none() => remaining_maintenance_time(deadline)?,
+            _ => self.transaction_budget,
+        };
         let (inserted, applied, materialized) = self.db.with_immediate_transaction_timeout(
             "mesh_apply_remote",
             transaction_timeout,

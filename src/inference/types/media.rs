@@ -61,7 +61,9 @@ pub fn sniff_media_type(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*") {
         return Some("image/tiff");
     }
-    if bytes.starts_with(b"GIF8") {
+    if (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"))
+        && !std::str::from_utf8(bytes).is_ok_and(|text| !text.contains('\0'))
+    {
         return Some("image/gif");
     }
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {

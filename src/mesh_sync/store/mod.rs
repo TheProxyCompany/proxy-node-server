@@ -5,6 +5,7 @@
 //! two-phase `oplog.db -> main` crash-safe projection tickets, byte-bounded
 //! background replay, and conversation close gating.
 
+mod agent_binding;
 mod apply;
 mod apply_pending;
 mod classify;
