@@ -354,4 +354,10 @@ impl ToolCallResult {
             is_error: Some(true),
         }
     }
+
+    /// Error result from any message-like string; alias of `error_text`
+    /// expected by MCP server handlers in grand-central.
+    pub fn error(message: impl Into<String>) -> Self {
+        Self::error_text(message.into())
+    }
 }
