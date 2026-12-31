@@ -2,20 +2,19 @@
 
 pub mod install;
 
-use std::net::TcpListener as StdTcpListener;
-use std::num::TryFromIntError;
-use std::process::Stdio;
+mod process;
+use process::RunningCloudflared;
+pub use process::{orphaned_cloudflared_pids, reap_orphaned_cloudflared, select_metrics_port};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
-use tokio::process::{Child, Command};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, RwLock, watch};
 use tokio::task::JoinHandle;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct TunnelConfig {
     pub id: String,
     pub username: String,
@@ -24,6 +23,18 @@ pub struct TunnelConfig {
     pub metrics_port: i32,
     pub enabled: bool,
     pub updated_at: String,
+}
+
+impl std::fmt::Debug for TunnelConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TunnelConfig")
+            .field("username", &self.username)
+            .field("tunnel_token", &"[REDACTED]")
+            .field("local_port", &self.local_port)
+            .field("metrics_port", &self.metrics_port)
+            .field("enabled", &self.enabled)
+            .finish_non_exhaustive()
+    }
 }
 
 pub trait TunnelConfigSource: Send + Sync + 'static {
@@ -65,22 +76,15 @@ pub fn restart_delay(attempt: u32) -> Option<Duration> {
         .then(|| exponential_backoff_interval(RESTART_BACKOFF_BASE, RESTART_BACKOFF_MAX, attempt))
 }
 
-static MANAGER: OnceLock<Arc<TunnelManager>> = OnceLock::new();
-
-pub fn install(manager: Arc<TunnelManager>) {
-    let _ = MANAGER.set(manager);
-}
-
-pub fn manager() -> Option<Arc<TunnelManager>> {
-    MANAGER.get().map(Arc::clone)
-}
-
 pub struct TunnelManager {
     state: RwLock<TunnelState>,
+    connected_epoch: watch::Sender<u64>,
     install_state: RwLock<Option<InstallProgress>>,
     active_metrics_port: RwLock<Option<i32>>,
     lifecycle: Mutex<()>,
-    child: Mutex<Option<Child>>,
+    child: Mutex<Option<RunningCloudflared>>,
+    runtime_dir: Result<PathBuf, String>,
+    owns_runtime_dir: bool,
     start_task: Mutex<Option<JoinHandle<()>>>,
     health_task: Mutex<Option<JoinHandle<()>>>,
     generation: AtomicU64,
@@ -88,10 +92,46 @@ pub struct TunnelManager {
     config_source: Arc<dyn TunnelConfigSource>,
 }
 
+impl Drop for TunnelManager {
+    fn drop(&mut self) {
+        if let Some(handle) = self.health_task.get_mut().take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.start_task.get_mut().take() {
+            handle.abort();
+        }
+        self.child.get_mut().take();
+        if self.owns_runtime_dir
+            && let Ok(dir) = &self.runtime_dir
+        {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+}
+
 impl TunnelManager {
     pub fn new(config_source: Arc<dyn TunnelConfigSource>) -> Self {
+        Self::build(config_source, process::instance_dir(), true)
+    }
+
+    pub fn with_runtime_dir(
+        config_source: Arc<dyn TunnelConfigSource>,
+        runtime_dir: PathBuf,
+    ) -> Self {
+        Self::build(config_source, Ok(runtime_dir), false)
+    }
+
+    fn build(
+        config_source: Arc<dyn TunnelConfigSource>,
+        runtime_dir: Result<PathBuf, String>,
+        owns_runtime_dir: bool,
+    ) -> Self {
+        let (connected_epoch, _) = watch::channel(0u64);
         Self {
+            runtime_dir,
+            owns_runtime_dir,
             state: RwLock::new(TunnelState::Stopped),
+            connected_epoch,
             install_state: RwLock::new(None),
             active_metrics_port: RwLock::new(None),
             lifecycle: Mutex::new(()),
@@ -104,6 +144,12 @@ impl TunnelManager {
         }
     }
 
+    /// Subscribe to a monotonic counter incremented on every transition into
+    /// `TunnelState::Connected` (initial connect and every reconnect).
+    pub fn subscribe_connected(&self) -> watch::Receiver<u64> {
+        self.connected_epoch.subscribe()
+    }
+
     pub async fn start(self: &Arc<Self>) -> Result<(), String> {
         self.restart_attempts.store(0, Ordering::Release);
         self.start_from_config(None).await
@@ -113,12 +159,14 @@ impl TunnelManager {
         self: &Arc<Self>,
         only_if_generation: Option<u64>,
     ) -> Result<(), String> {
+        let generation =
+            only_if_generation.unwrap_or_else(|| self.generation.load(Ordering::Acquire));
+        let config = self.load_config().await;
         let _lifecycle = self.lifecycle.lock().await;
-        if only_if_generation.is_some_and(|generation| !self.is_current_generation(generation)) {
+        if !self.is_current_generation(generation) {
             return Ok(());
         }
-        let config = self.load_config().await?;
-        let config = match config {
+        let config = match config? {
             Some(config) => config,
             None => {
                 let message = "Tunnel is not configured yet".to_string();
@@ -141,11 +189,30 @@ impl TunnelManager {
         }
 
         let mut start_task = self.start_task.lock().await;
-        {
-            let state = self.state.read().await;
-            if matches!(*state, TunnelState::Starting | TunnelState::Connected) {
-                return Ok(());
+        if matches!(
+            *self.state.read().await,
+            TunnelState::Starting | TunnelState::Connected
+        ) {
+            return Ok(());
+        }
+        let dir = match self.runtime_dir.as_ref() {
+            Ok(dir) => dir.clone(),
+            Err(message) => {
+                self.set_state(TunnelState::Error(message.clone())).await;
+                return Err(message.clone());
             }
+        };
+        if let Err(err) = process::ensure_private_dir(&dir) {
+            let message = format!("Cannot prepare tunnel directory: {err}");
+            self.set_state(TunnelState::Error(message.clone())).await;
+            return Err(message);
+        }
+        if self.child.lock().await.is_none()
+            && let Err(err) = process::sweep_stale_tokens(&dir)
+        {
+            let message = format!("Cannot prepare tunnel directory: {err}");
+            self.set_state(TunnelState::Error(message.clone())).await;
+            return Err(message);
         }
         if let Some(previous) = start_task.take() {
             previous.abort();
@@ -155,13 +222,13 @@ impl TunnelManager {
 
         let manager = Arc::clone(self);
         *start_task = Some(tokio::spawn(async move {
-            manager.start_inner(config, generation).await;
+            manager.start_inner(config, generation, dir).await;
         }));
 
         Ok(())
     }
 
-    async fn start_inner(self: Arc<Self>, config: TunnelConfig, generation: u64) {
+    async fn start_inner(self: Arc<Self>, config: TunnelConfig, generation: u64, dir: PathBuf) {
         let cloudflared_path = match self.which_cloudflared().await {
             Ok(path) => path,
             Err(err) => {
@@ -180,56 +247,25 @@ impl TunnelManager {
                 return;
             }
         };
+        let _lifecycle = self.lifecycle.lock().await;
         if !self.is_current_generation(generation) {
             return;
         }
-
-        let mut command = Command::new(cloudflared_path);
-        command
-            .arg("--protocol")
-            .arg("http2")
-            .arg("--metrics")
-            .arg(format!("127.0.0.1:{}", metrics_port))
-            .arg("--no-autoupdate")
-            .arg("tunnel")
-            .arg("run")
-            .arg("--token")
-            .arg(config.tunnel_token.trim())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-
-        let mut child = match command.spawn() {
-            Ok(child) => child,
+        let mut slot = self.child.lock().await;
+        slot.take();
+        match RunningCloudflared::spawn(&cloudflared_path, metrics_port, &dir, &config.tunnel_token)
+        {
+            Ok(running) => *slot = Some(running),
             Err(err) => {
-                let message = format!("Failed to start cloudflared: {}", err);
-                self.set_error_if_current(generation, message).await;
+                self.set_error_if_current(
+                    generation,
+                    format!("Failed to start cloudflared: {err}"),
+                )
+                .await;
                 return;
             }
-        };
-
-        if !self.is_current_generation(generation) {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            return;
         }
-
-        let pid = child.id();
-        if let Some(stdout) = child.stdout.take() {
-            spawn_pipe_logger(pid, "stdout", stdout);
-        }
-        if let Some(stderr) = child.stderr.take() {
-            spawn_pipe_logger(pid, "stderr", stderr);
-        }
-
-        {
-            let mut child_guard = self.child.lock().await;
-            if let Some(mut existing) = child_guard.take() {
-                let _ = existing.kill().await;
-                let _ = existing.wait().await;
-            }
-            *child_guard = Some(child);
-        }
+        drop(slot);
 
         *self.active_metrics_port.write().await = Some(metrics_port);
 
@@ -238,9 +274,9 @@ impl TunnelManager {
             if let Some(handle) = health_guard.take() {
                 handle.abort();
             }
-            let manager = Arc::clone(&self);
+            let manager = Arc::downgrade(&self);
             *health_guard = Some(tokio::spawn(async move {
-                TunnelManager::run_health_loop(manager, metrics_port).await;
+                TunnelManager::run_health_loop(manager, metrics_port, generation).await;
             }));
         }
     }
@@ -248,6 +284,7 @@ impl TunnelManager {
     pub async fn stop(self: &Arc<Self>) -> Result<(), String> {
         let _lifecycle = self.lifecycle.lock().await;
 
+        let running = self.child.lock().await.take();
         let start_task = {
             let mut start_task = self.start_task.lock().await;
             self.generation.fetch_add(1, Ordering::AcqRel);
@@ -262,15 +299,14 @@ impl TunnelManager {
             let mut health_guard = self.health_task.lock().await;
             if let Some(handle) = health_guard.take() {
                 handle.abort();
+                let _ = handle.await;
             }
         }
 
-        let child_opt = {
-            let mut child_guard = self.child.lock().await;
-            child_guard.take()
-        };
-
-        if let Some(mut child) = child_opt {
+        self.set_state(TunnelState::Stopped).await;
+        *self.active_metrics_port.write().await = None;
+        if let Some(mut running) = running {
+            let child = &mut running.child;
             #[cfg(unix)]
             if let Some(pid) = child.id() {
                 let _ = unsafe { libc::kill(pid as i32, libc::SIGTERM) };
@@ -284,8 +320,6 @@ impl TunnelManager {
             }
         }
 
-        self.set_state(TunnelState::Stopped).await;
-        *self.active_metrics_port.write().await = None;
         Ok(())
     }
 
@@ -331,6 +365,8 @@ impl TunnelManager {
 
     async fn set_state(&self, state: TunnelState) -> bool {
         let mut guard = self.state.write().await;
+        let became_connected =
+            !matches!(*guard, TunnelState::Connected) && matches!(state, TunnelState::Connected);
         let changed = !matches!(
             (&*guard, &state),
             (TunnelState::Connected, TunnelState::Connected)
@@ -338,10 +374,15 @@ impl TunnelManager {
                 | (TunnelState::Starting, TunnelState::Starting)
         );
         *guard = state;
+        drop(guard);
+        if became_connected {
+            self.connected_epoch
+                .send_modify(|epoch| *epoch = epoch.saturating_add(1));
+        }
         changed
     }
 
-    async fn run_health_loop(manager: Arc<Self>, metrics_port: i32) {
+    async fn run_health_loop(weak: Weak<Self>, metrics_port: i32, generation: u64) {
         let client = reqwest::Client::new();
         let ready_url = format!("http://127.0.0.1:{}/ready", metrics_port);
 
@@ -350,11 +391,14 @@ impl TunnelManager {
         const HEALTHY_INTERVAL: Duration = Duration::from_secs(60);
         let mut consecutive_probe_failures = 0_u32;
 
-        loop {
+        while let Some(manager) = weak.upgrade() {
+            if !manager.is_current_generation(generation) {
+                break;
+            }
             let child_state = {
                 let mut child_guard = manager.child.lock().await;
                 match child_guard.as_mut() {
-                    Some(child) => match child.try_wait() {
+                    Some(child) => match child.child.try_wait() {
                         Ok(Some(status)) => {
                             child_guard.take();
                             Some(Err(format!("cloudflared exited with status {}", status)))
@@ -372,13 +416,18 @@ impl TunnelManager {
             match child_state {
                 Some(Ok(())) => {}
                 Some(Err(message)) => {
+                    if !manager.is_current_generation(generation) {
+                        break;
+                    }
                     manager.set_state(TunnelState::Error(message)).await;
-                    manager.schedule_restart();
+                    *manager.active_metrics_port.write().await = None;
+                    manager.schedule_restart(generation);
                     break;
                 }
                 None => break,
             }
 
+            drop(manager);
             let is_ready = client
                 .get(&ready_url)
                 .send()
@@ -386,6 +435,12 @@ impl TunnelManager {
                 .map(|response| response.status().is_success())
                 .unwrap_or(false);
 
+            let Some(manager) = weak.upgrade() else {
+                return;
+            };
+            if !manager.is_current_generation(generation) {
+                return;
+            }
             let sleep_duration = if is_ready {
                 consecutive_probe_failures = 0;
                 manager.restart_attempts.store(0, Ordering::Release);
@@ -401,21 +456,22 @@ impl TunnelManager {
                 )
             };
 
+            drop(manager);
             tokio::time::sleep(sleep_duration).await;
         }
-
-        *manager.active_metrics_port.write().await = None;
     }
 
-    fn schedule_restart(self: &Arc<Self>) {
-        let generation = self.generation.load(Ordering::Acquire);
+    fn schedule_restart(self: &Arc<Self>, generation: u64) {
         let attempt = self.restart_attempts.fetch_add(1, Ordering::AcqRel) + 1;
         let Some(delay) = restart_delay(attempt) else {
             return;
         };
-        let manager = Arc::clone(self);
+        let weak = Arc::downgrade(self);
         tokio::spawn(async move {
             tokio::time::sleep(delay).await;
+            let Some(manager) = weak.upgrade() else {
+                return;
+            };
             let _ = manager.start_from_config(Some(generation)).await;
         });
     }
@@ -439,103 +495,4 @@ pub fn exponential_backoff_interval(
     let multiplier = 1_u32.checked_shl(exponent).unwrap_or(u32::MAX);
     let interval = base.saturating_mul(multiplier);
     if interval > max { max } else { interval }
-}
-
-pub async fn reap_orphaned_cloudflared(binary_path: &str) {
-    let Ok(output) = Command::new("ps")
-        .args(["-axo", "pid=,ppid=,command="])
-        .output()
-        .await
-    else {
-        return;
-    };
-    let listing = String::from_utf8_lossy(&output.stdout).into_owned();
-    for pid in orphaned_cloudflared_pids(&listing, binary_path) {
-        #[cfg(unix)]
-        unsafe {
-            let _ = libc::kill(pid, libc::SIGKILL);
-        }
-    }
-}
-
-pub fn orphaned_cloudflared_pids(listing: &str, binary_path: &str) -> Vec<i32> {
-    listing
-        .lines()
-        .filter_map(|line| {
-            let (pid, rest) = line.trim_start().split_once(char::is_whitespace)?;
-            let (ppid, command) = rest.trim_start().split_once(char::is_whitespace)?;
-            let pid: i32 = pid.parse().ok()?;
-            let ppid: i32 = ppid.parse().ok()?;
-            let command = command.trim_start();
-            let runs_our_binary = command == binary_path
-                || command
-                    .strip_prefix(binary_path)
-                    .is_some_and(|args| args.starts_with(' '));
-            (ppid == 1 && runs_our_binary).then_some(pid)
-        })
-        .collect()
-}
-
-pub fn select_metrics_port(preferred_port: i32) -> Result<i32, String> {
-    let preferred_port = u16::try_from(preferred_port).map_err(metrics_port_range_error)?;
-    if preferred_port == 0 {
-        return Err("Invalid cloudflared metrics port: port must be in 1...65535".to_string());
-    }
-
-    for offset in 0..=4_u16 {
-        let Some(candidate_port) = preferred_port.checked_add(offset) else {
-            break;
-        };
-        if let Ok(listener) = StdTcpListener::bind(("127.0.0.1", candidate_port)) {
-            drop(listener);
-            return Ok(i32::from(candidate_port));
-        }
-    }
-
-    let listener = StdTcpListener::bind(("127.0.0.1", 0)).map_err(|err| {
-        format!(
-            "Failed to reserve cloudflared metrics port near {}: {}",
-            preferred_port, err
-        )
-    })?;
-    let fallback_port = listener
-        .local_addr()
-        .map_err(|err| {
-            format!(
-                "Failed to read fallback cloudflared metrics port near {}: {}",
-                preferred_port, err
-            )
-        })?
-        .port();
-    drop(listener);
-    Ok(i32::from(fallback_port))
-}
-
-fn metrics_port_range_error(err: TryFromIntError) -> String {
-    format!("Invalid cloudflared metrics port: {}", err)
-}
-
-fn spawn_pipe_logger<R>(_pid: Option<u32>, _stream: &'static str, reader: R)
-where
-    R: AsyncRead + Unpin + Send + 'static,
-{
-    tokio::spawn(async move {
-        let mut lines = BufReader::new(reader).lines();
-        while let Ok(Some(_)) = lines.next_line().await {}
-    });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn select_metrics_port_skips_busy_preferred_port() {
-        let listener = StdTcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let preferred_port = listener.local_addr().unwrap().port();
-        let selected_port = select_metrics_port(i32::from(preferred_port)).unwrap();
-
-        assert_ne!(selected_port, i32::from(preferred_port));
-        assert!((1..=65_535).contains(&selected_port));
-    }
 }
