@@ -95,6 +95,10 @@ criterion = { version = "0.7", default-features = false, features = ["cargo_benc
 name = "adversarial_sync_security"
 required-features = ["node-host"]
 
+[[test]]
+name = "pass3_security_e2e"
+required-features = ["node-host"]
+
 [[bench]]
 name = "micro_ops"
 harness = false

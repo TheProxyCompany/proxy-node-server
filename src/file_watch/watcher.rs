@@ -114,7 +114,9 @@ impl Debouncer {
     }
 }
 
-pub use super::sink_core::{ImportSink, SyncOutcome, sync_target};
+pub use super::sink_core::{
+    ImportSink, ImportStatus, SyncOutcome, is_transient_sqlite_error, sync_target,
+};
 
 // MARK: watcher
 

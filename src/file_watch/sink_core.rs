@@ -1,12 +1,44 @@
-//! Core `ImportSink` trait, `SyncOutcome`, and hash-debounced `sync_target` step.
+//! Core `ImportSink` trait, `ImportStatus`, `SyncOutcome`, and hash-debounced `sync_target` step.
 
 use std::path::Path;
 use std::time::Duration;
 
 use super::{SyncTarget, TargetHash, target_hash};
 
+/// Whether a `SyncTarget` import settled cleanly enough to record its content
+/// hash, or hit a transient contention/I/O failure that must leave the hash
+/// unrecorded so the next sweep retries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportStatus {
+    /// Imported cleanly or skipped deterministic permanent conditions
+    /// (invalid syntax, untrusted/offline peer device, identity mismatch).
+    Settled,
+    /// Hit a transient database lock/busy or filesystem I/O failure; leave the
+    /// target hash unrecorded so the next cycle retries.
+    TransientFailure,
+}
+
+/// True when `err` represents transient SQLite lock contention, busy timeout,
+/// out-of-memory, or underlying I/O failure rather than a deterministic schema,
+/// constraint, or query error.
+pub fn is_transient_sqlite_error(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code: rusqlite::ErrorCode::DatabaseBusy
+                    | rusqlite::ErrorCode::DatabaseLocked
+                    | rusqlite::ErrorCode::SystemIoFailure
+                    | rusqlite::ErrorCode::OutOfMemory,
+                ..
+            },
+            _
+        )
+    )
+}
+
 pub trait ImportSink: Send + Sync {
-    fn import(&self, target: &SyncTarget) -> bool;
+    fn import(&self, target: &SyncTarget) -> ImportStatus;
 
     fn loadout_missing(&self, _path: &Path) -> bool {
         true
@@ -71,24 +103,8 @@ pub fn sync_target(
         tracing::debug!(?target, "definition files unchanged; skipping reimport");
         return SyncOutcome::Unchanged;
     }
-    if sink.import(target) {
-        SyncOutcome::Imported(hash)
-    } else {
-        SyncOutcome::Failed
+    match sink.import(target) {
+        ImportStatus::Settled => SyncOutcome::Imported(hash),
+        ImportStatus::TransientFailure => SyncOutcome::Failed,
     }
-}
-
-pub fn agent_scan_failed(report: &[String]) -> bool {
-    report.iter().any(|line| {
-        line.starts_with("skipped agent folder '")
-            || line.starts_with("skipped agent habits '")
-            || line.starts_with("orphaned agent scan failed")
-            || line.starts_with("skipped loadout '")
-            || line.starts_with("could not delete orphaned file loadout '")
-            || line.starts_with("skillset file read failed ")
-            || line.starts_with("skillset directory scan failed ")
-            || line.starts_with("skillset database import failed ")
-            || line.starts_with("skillset orphan scan failed:")
-            || line.starts_with("skillset orphan delete failed ")
-    })
 }
