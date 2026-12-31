@@ -254,6 +254,91 @@ pub(crate) fn matches_local_schema(
     })
 }
 
+/// Refuse a remote `sequences` upsert whose `parent_id` would create (or join)
+/// a `parent_id` cycle. The edge is written as NULL so the row becomes a root
+/// and the mesh converges without looping walks. Missing parent rows are
+/// tolerated (they may arrive later through the dependency queue).
+fn guard_sequence_parent_cycle(
+    conn: &rusqlite::Connection,
+    op: &ProxyDbOp,
+    columns: &mut [Column],
+) -> Result<(), SqliteError> {
+    let Some(pos) = columns.iter().position(|c| c.name == "parent_id") else {
+        return Ok(());
+    };
+    let parent_id = match &columns[pos].value {
+        Scalar::Text(parent_id) if !parent_id.is_empty() => parent_id.clone(),
+        _ => return Ok(()),
+    };
+    let row_id = op.row_pk();
+    if parent_id == row_id {
+        tracing::warn!(
+            child_id = %row_id,
+            rejected_parent_id = %parent_id,
+            "Refusing self-parented sequence row on mesh upsert"
+        );
+        columns[pos].value = Scalar::Null;
+        return Ok(());
+    }
+    let conversation_id = columns
+        .iter()
+        .find_map(|c| match (&c.name as &str, &c.value) {
+            ("conversation_id", Scalar::Text(v)) => Some(v.clone()),
+            _ => None,
+        })
+        .or_else(|| {
+            conn.query_row(
+                "SELECT conversation_id FROM sequences WHERE id = ?1",
+                params![row_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+        });
+    let Some(conversation_id) = conversation_id else {
+        return Ok(());
+    };
+    let (nodes, contains_child, reaches_root): (i64, bool, bool) = conn
+        .query_row(
+            "WITH RECURSIVE anc(id, parent_id) AS (
+                 SELECT id, parent_id FROM sequences
+                 WHERE conversation_id = ?1 AND id = ?2
+                 UNION
+                 SELECT p.id, p.parent_id FROM sequences p
+                 JOIN anc ON p.id = anc.parent_id
+                 WHERE p.conversation_id = ?1
+             )
+             SELECT
+                 (SELECT COUNT(*) FROM anc),
+                 EXISTS(SELECT 1 FROM anc WHERE id = ?3),
+                 EXISTS(
+                     SELECT 1 FROM anc a
+                     WHERE a.parent_id IS NULL
+                        OR NOT EXISTS (
+                            SELECT 1 FROM sequences p
+                            WHERE p.conversation_id = ?1 AND p.id = a.parent_id
+                        )
+                 )",
+            params![conversation_id, &parent_id, &row_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(|e| SqliteError::Other(format!("mesh sequences parent cycle probe: {e}")))?;
+    if nodes == 0 {
+        return Ok(());
+    }
+    if contains_child || !reaches_root {
+        tracing::warn!(
+            conversation_id = %conversation_id,
+            child_id = %row_id,
+            rejected_parent_id = %parent_id,
+            "Refusing cyclic sequence parent_id on mesh row upsert"
+        );
+        columns[pos].value = Scalar::Null;
+    }
+    Ok(())
+}
+
 pub fn write_row(
     conn: &rusqlite::Connection,
     op: &ProxyDbOp,
@@ -276,11 +361,16 @@ pub(crate) fn project_row(
     }
     match &op.mutation {
         Mutation::Upsert { columns } => {
-            let columns = columns
+            let mut columns = columns
                 .iter()
                 .filter(|c| schema.columns.contains(&c.name))
+                .cloned()
                 .collect::<Vec<_>>();
-            if upsert_matches_current_row(conn, op, &columns)? {
+            if op.table == "sequences" {
+                guard_sequence_parent_cycle(conn, op, &mut columns)?;
+            }
+            let column_refs = columns.iter().collect::<Vec<_>>();
+            if upsert_matches_current_row(conn, op, &column_refs)? {
                 return Ok(RowWrite::Unchanged);
             }
             let names = columns
