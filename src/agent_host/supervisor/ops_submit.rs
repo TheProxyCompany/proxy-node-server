@@ -73,6 +73,30 @@ impl AgentHost {
         if agent.log.lock().unwrap().stop_reason.as_deref() == Some("completed") {
             return Err(HostError::Stopped);
         }
+        // Re-check durable and pending state while holding the submission
+        // lock: another caller may have written this input while we waited
+        // for startup. Only the caller that inserts the pending id writes
+        // the prompt; duplicates register a waiter and await the real
+        // acknowledgement after releasing the lock.
+        let (already_started, settled) = {
+            let log = agent.log.lock().unwrap();
+            (
+                log.input_starts.contains_key(&input.id),
+                log.settled_inputs.contains(&input.id),
+            )
+        };
+        if already_started {
+            drop(submission);
+            if !settled {
+                self.ensure_started(id).await?;
+            }
+            return Ok(json!({
+                "type": "accepted",
+                "durable": true,
+                "id": input.id,
+                "event_id": input.id,
+            }));
+        }
         let (sender, response) = oneshot::channel();
         agent
             .acknowledgements
@@ -81,14 +105,21 @@ impl AgentHost {
             .entry(input.id.clone())
             .or_default()
             .push(sender);
-        let newly_pending = agent.inputs.lock().unwrap().insert(input.id.clone());
-        if newly_pending {
-            agent
-                .input_conversations
-                .lock()
-                .unwrap()
-                .push((input.id.clone(), input.conversation_id.clone()));
+        if !agent.inputs.lock().unwrap().insert(input.id.clone()) {
+            drop(submission);
+            let result = match tokio::time::timeout(Duration::from_secs(30), response).await {
+                Ok(Ok(Ok(ack))) => Ok(ack),
+                Ok(Ok(Err(error))) => Err(HostError::Rejected(error)),
+                _ => Err(HostError::AcceptanceUnknown),
+            };
+            prune_closed_waiters(&agent, &input.id);
+            return result;
         }
+        agent
+            .input_conversations
+            .lock()
+            .unwrap()
+            .push((input.id.clone(), input.conversation_id.clone()));
         let mut wire = serde_json::to_value(&input)?;
         {
             let spec = agent.spec.lock().unwrap();
@@ -102,15 +133,13 @@ impl AgentHost {
         if let Err(error) = agent.write(&wire).await {
             drop(response);
             prune_closed_waiters(&agent, &input.id);
-            if newly_pending && matches!(error, HostError::Stopped) {
+            if matches!(error, HostError::Stopped) {
                 agent.inputs.lock().unwrap().remove(&input.id);
                 agent
                     .input_conversations
                     .lock()
                     .unwrap()
                     .retain(|(id, _)| id != &input.id);
-            } else if matches!(error, HostError::Stopped) {
-                return Err(HostError::AcceptanceUnknown);
             }
             return Err(error);
         }
