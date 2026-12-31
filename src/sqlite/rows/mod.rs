@@ -7,7 +7,7 @@ pub use reconcile::*;
 use std::collections::HashSet;
 
 use rusqlite::types::{Value as SqlValue, ValueRef};
-use rusqlite::{OptionalExtension, params_from_iter};
+use rusqlite::{OptionalExtension, params, params_from_iter};
 
 use super::SqliteError;
 use super::oplog;
