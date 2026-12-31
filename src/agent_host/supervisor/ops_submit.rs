@@ -162,6 +162,15 @@ impl AgentHost {
                     .lock()
                     .unwrap()
                     .retain(|(id, _)| id != &input.id);
+                let stopped_is_transient = {
+                    let log = agent.log.lock().unwrap();
+                    log.stop_reason.is_none()
+                        && !log.work_stopped
+                        && !self.closing.load(Ordering::SeqCst)
+                };
+                if stopped_is_transient {
+                    return Err(HostError::AcceptanceUnknown);
+                }
             }
             return Err(error);
         }
