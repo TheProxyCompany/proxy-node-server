@@ -185,14 +185,15 @@ pub(super) fn publish(agent: &Agent, event: Value) -> Result<(), HostError> {
             && event.get("recovery").and_then(Value::as_bool) != Some(true);
         if is_authoritatively_idle {
             // An idle queue cannot prove unread pipe prompts were consumed,
-            // so keep ids without durable acceptance; clear accepted ids whose
-            // settlement line was missed so pending work cannot wedge.
+            // so keep ids without durable acceptance. Clear only accepted ids
+            // that already have a durable outcome in the event log, keeping
+            // the guard for admitted inputs with no settlement receipt.
             let accepted: Vec<String> = {
                 let log = agent.log.lock().unwrap();
                 let inputs = agent.inputs.lock().unwrap();
                 inputs
                     .iter()
-                    .filter(|id| log.input_starts.contains_key(*id))
+                    .filter(|id| log.input_outcomes.contains_key(*id))
                     .cloned()
                     .collect()
             };
