@@ -162,9 +162,10 @@ impl AgentHost {
                     .lock()
                     .unwrap()
                     .retain(|(id, _)| id != &input.id);
+                agent.check_active()?;
                 let stopped_is_transient = {
                     let log = agent.log.lock().unwrap();
-                    log.stop_reason.is_none()
+                    log.stop_reason.as_deref() != Some("completed")
                         && !log.work_stopped
                         && !self.closing.load(Ordering::SeqCst)
                 };
