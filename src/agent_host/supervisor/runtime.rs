@@ -142,6 +142,13 @@ pub(super) fn publish(agent: &Agent, event: Value) -> Result<(), HostError> {
     }
     agent.updates.send_replace(record.sequence);
     drop(log);
+    if matches!(
+        kind,
+        "host_process_exit" | "host_deadline_expired" | "host_cancelled" | "host_retired"
+    ) || (kind == "host_error" && event["work_stopped"] == true)
+    {
+        discard_unaccepted_inputs(&agent, "runtime stopped before accepting input");
+    }
     if kind == "child_stopped" {
         agent.hooks.on_child_stopped(&event);
     } else if settled_all_inputs
@@ -253,6 +260,33 @@ pub(super) fn publish(agent: &Agent, event: Value) -> Result<(), HostError> {
         }
     }
     Ok(())
+}
+
+fn discard_unaccepted_inputs(agent: &Agent, reason: &str) {
+    let unaccepted: Vec<String> = {
+        let log = agent.log.lock().unwrap();
+        let inputs = agent.inputs.lock().unwrap();
+        inputs
+            .iter()
+            .filter(|id| !log.input_starts.contains_key(*id))
+            .cloned()
+            .collect()
+    };
+    if unaccepted.is_empty() {
+        return;
+    }
+    let mut inputs = agent.inputs.lock().unwrap();
+    let mut conversations = agent.input_conversations.lock().unwrap();
+    let mut acknowledgements = agent.acknowledgements.lock().unwrap();
+    for id in unaccepted {
+        inputs.remove(&id);
+        conversations.retain(|(entry_id, _)| entry_id != &id);
+        if let Some(waiters) = acknowledgements.remove(&id) {
+            for waiter in waiters {
+                let _ = waiter.send(Err(reason.to_string()));
+            }
+        }
+    }
 }
 
 pub(super) fn reconcile_worker_inputs(agent: &Agent) -> Result<(), HostError> {
