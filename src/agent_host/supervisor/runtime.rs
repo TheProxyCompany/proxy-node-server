@@ -147,7 +147,7 @@ pub(super) fn publish(agent: &Agent, event: Value) -> Result<(), HostError> {
         "host_process_exit" | "host_deadline_expired" | "host_cancelled" | "host_retired"
     ) || (kind == "host_error" && event["work_stopped"] == true)
     {
-        discard_unaccepted_inputs(agent, "runtime stopped before accepting input");
+        discard_unaccepted_inputs(agent);
     }
     if kind == "child_stopped" {
         agent.hooks.on_child_stopped(&event);
@@ -178,9 +178,37 @@ pub(super) fn publish(agent: &Agent, event: Value) -> Result<(), HostError> {
         agent.hooks.on_harness_child_changed();
     }
     if kind == "root_state" {
-        // An idle runtime queue does not prove it read every unacknowledged
-        // prompt in its pipe. Keep pending reservations until acceptance,
-        // explicit rejection or runtime exit; never clear them on idle.
+        let is_authoritatively_idle = event.get("status").and_then(Value::as_str) == Some("idle")
+            && event.get("input_id").is_none_or(Value::is_null)
+            && event.get("pending").and_then(Value::as_u64) == Some(0)
+            && event.get("queue_depth").and_then(Value::as_u64) == Some(0)
+            && event.get("recovery").and_then(Value::as_bool) != Some(true);
+        if is_authoritatively_idle {
+            // An idle queue cannot prove unread pipe prompts were consumed,
+            // so keep ids without durable acceptance; clear accepted ids whose
+            // settlement line was missed so pending work cannot wedge.
+            let accepted: Vec<String> = {
+                let log = agent.log.lock().unwrap();
+                let inputs = agent.inputs.lock().unwrap();
+                inputs
+                    .iter()
+                    .filter(|id| log.input_starts.contains_key(*id))
+                    .cloned()
+                    .collect()
+            };
+            if !accepted.is_empty() {
+                agent
+                    .inputs
+                    .lock()
+                    .unwrap()
+                    .retain(|id| !accepted.contains(id));
+                agent
+                    .input_conversations
+                    .lock()
+                    .unwrap()
+                    .retain(|(id, _)| !accepted.contains(id));
+            }
+        }
         *agent.state.lock().unwrap() = event.clone();
     } else if kind == "root_readiness" {
         *agent.readiness.lock().unwrap() = serde_json::from_value(event.clone()).ok();
@@ -247,7 +275,7 @@ pub(super) fn publish(agent: &Agent, event: Value) -> Result<(), HostError> {
     Ok(())
 }
 
-fn discard_unaccepted_inputs(agent: &Agent, reason: &str) {
+fn discard_unaccepted_inputs(agent: &Agent) {
     let unaccepted: Vec<String> = {
         let log = agent.log.lock().unwrap();
         let inputs = agent.inputs.lock().unwrap();
@@ -266,11 +294,9 @@ fn discard_unaccepted_inputs(agent: &Agent, reason: &str) {
     for id in unaccepted {
         inputs.remove(&id);
         conversations.retain(|(entry_id, _)| entry_id != &id);
-        if let Some(waiters) = acknowledgements.remove(&id) {
-            for waiter in waiters {
-                let _ = waiter.send(Err(reason.to_string()));
-            }
-        }
+        // Dropping the waiters closes their channels so submit returns
+        // AcceptanceUnknown (504), not a definitive rejection.
+        acknowledgements.remove(&id);
     }
 }
 

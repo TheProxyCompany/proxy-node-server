@@ -318,6 +318,9 @@ async fn execute_request<D: DeviceBook>(
             error: None,
             payload: Some(value),
         },
+        // Still-working is transient: do not seal it into the replay store;
+        // release the claim and let the retry run the handler again.
+        Err(error @ PeerError::InProgress) => return Err(error),
         Err(error) => ReplyPayload {
             v: PROTOCOL_VERSION,
             request_id: envelope.id,
