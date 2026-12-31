@@ -141,15 +141,21 @@ impl AgentHost {
         let agent = self.agent(id)?;
         let updates = agent.updates.subscribe();
         let log = agent.log.lock().unwrap();
-        if after_sequence > log.sequence {
-            return Err(HostError::Invalid(
-                "event cursor is ahead of this agent".into(),
-            ));
-        }
+        let effective_after = if after_sequence > log.sequence {
+            tracing::warn!(
+                agent_id = id,
+                requested_after = after_sequence,
+                current_sequence = log.sequence,
+                "event cursor is ahead of this agent; clamping to current journal sequence"
+            );
+            log.sequence
+        } else {
+            after_sequence
+        };
         let mut reader = BufReader::new(File::open(&agent.log_path)?);
-        if after_sequence == log.sequence {
+        if effective_after == log.sequence {
             reader.seek(SeekFrom::End(0))?;
-        } else if let Some((_, offset)) = log.offsets.range(..=after_sequence + 1).next_back() {
+        } else if let Some((_, offset)) = log.offsets.range(..=effective_after + 1).next_back() {
             reader.seek(SeekFrom::Start(*offset))?;
         }
         drop(log);
@@ -157,7 +163,7 @@ impl AgentHost {
             agent,
             updates,
             reader,
-            after_sequence,
+            after_sequence: effective_after,
         })
     }
 
