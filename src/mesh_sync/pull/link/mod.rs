@@ -40,7 +40,13 @@ pub struct PeerLink {
     pull_unsupported_until: Option<Instant>,
     pub(in crate::mesh_sync::pull) skip_unattested_once: bool,
     pub(in crate::mesh_sync::pull) last_trellis_sweep: Option<Instant>,
+    last_push_wake: Option<Instant>,
 }
+
+/// Coalesce back-to-back push wakes within 250ms so rapid background peer ops
+/// (such as ~2 status/tool ops per second) batch into one pull page and one
+/// SQLite transaction while the first push after quiet wakes with zero delay.
+pub const WATCH_PUSH_COALESCE_WINDOW: Duration = Duration::from_millis(250);
 
 impl PeerLink {
     pub fn new(source: HttpPullSource, peer: DeviceId, cursor: OrderKey) -> Self {
@@ -61,6 +67,7 @@ impl PeerLink {
             pull_unsupported_until: None,
             skip_unattested_once: false,
             last_trellis_sweep: None,
+            last_push_wake: None,
         }
     }
 
@@ -392,7 +399,13 @@ impl PeerLink {
             .await;
             match bounded {
                 Err(_) => {}
-                Ok(Ok(page)) if page.reset || page.head > cursor.relay_seq => {}
+                Ok(Ok(page)) if page.reset || page.head > cursor.relay_seq => {
+                    if !page.reset {
+                        self.coalesce_rapid_push_wake().await;
+                    } else {
+                        self.last_push_wake = Some(Instant::now());
+                    }
+                }
                 Ok(Ok(_)) => tokio::time::sleep(WATCH_EMPTY_BACKOFF).await,
                 Ok(Err(error)) => {
                     tracing::debug!(
@@ -413,7 +426,9 @@ impl PeerLink {
         .await;
         match bounded {
             Err(_) => {}
-            Ok(Ok(head)) if head > self.cursor => {}
+            Ok(Ok(head)) if head > self.cursor => {
+                self.coalesce_rapid_push_wake().await;
+            }
             Ok(Ok(_)) => tokio::time::sleep(WATCH_EMPTY_BACKOFF).await,
             Ok(Err(error)) => {
                 tracing::debug!(
@@ -425,5 +440,14 @@ impl PeerLink {
                 tokio::time::sleep(fallback).await;
             }
         }
+    }
+
+    async fn coalesce_rapid_push_wake(&mut self) {
+        if let Some(previous) = self.last_push_wake
+            && let Some(remaining) = WATCH_PUSH_COALESCE_WINDOW.checked_sub(previous.elapsed())
+        {
+            tokio::time::sleep(remaining).await;
+        }
+        self.last_push_wake = Some(Instant::now());
     }
 }

@@ -10,17 +10,21 @@ use tokio::process::Command;
 use super::{InstallProgress, TunnelManager};
 
 pub fn managed_cloudflared_path() -> Result<PathBuf, String> {
+    Ok(application_dir()?.join("bin/cloudflared"))
+}
+
+pub(super) fn application_dir() -> Result<PathBuf, String> {
     if cfg!(target_os = "macos") {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .ok_or_else(|| "Could not resolve HOME directory".to_string())?;
-        Ok(home.join("Library/Application Support/com.TheProxyCompany.Eden/bin/cloudflared"))
+        Ok(home.join("Library/Application Support/com.TheProxyCompany.Eden"))
     } else {
         let base = std::env::var_os("XDG_DATA_HOME")
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
             .ok_or_else(|| "Could not resolve data directory".to_string())?;
-        Ok(base.join("proxy-node-server/bin/cloudflared"))
+        Ok(base.join("proxy-node-server"))
     }
 }
 

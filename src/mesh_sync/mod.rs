@@ -2,6 +2,7 @@
 //! byte-bounded replay, natural-key twin resolution, op emission, retention, and
 //! `.proxy.ing` presence probing.
 
+pub(crate) mod conversation_image;
 pub mod emit;
 pub mod natural_keys;
 pub mod op;
@@ -10,6 +11,7 @@ pub mod oplog_heads;
 pub mod presence;
 pub mod retention;
 pub mod store;
+pub mod subagent;
 
 pub use emit::{
     EXCLUDE_NONE, OpBatch, delete_covered_by_newest, device_local_columns, emit, image_matches,

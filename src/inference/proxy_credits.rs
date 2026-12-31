@@ -1,7 +1,7 @@
 //! Address-bound paid inference. The desktop signs requests; only the service
 //! resolves Stripe customers and holds the gateway credential.
 #![allow(unused_imports)]
-use crate::mesh_sync::host::{MeshDbHost as _, MeshPoolHost as _};
+use crate::mesh_sync::host::{MeshDbHost as _, MeshPoolHost, ProxyBillingIdentity};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::Client;
@@ -25,21 +25,47 @@ pub use paid_attempt_sink::PaidAttemptSink;
 #[path = "proxy_credits_models.rs"]
 mod models;
 pub use models::{
-    bypasses_proxy_credits_first, can_route_via_proxy_credits_flag, is_excluded_from_proxy_credits,
-    is_local_auth_provider, paid_api_format, paid_model, qualified_model,
-    strip_openrouter_tier_suffix, with_registry_openrouter_selection, with_registry_selection,
+    bypasses_proxy_credits_first, can_route_via_proxy_credits_flag, is_local_auth_provider,
+    paid_api_format, paid_model, qualified_model, strip_openrouter_tier_suffix,
+    with_registry_openrouter_selection, with_registry_selection,
 };
 
 pub struct ProxyCreditsSigner {
     identity: crate::device_identity::DeviceIdentityHandle,
     origin: String,
-    username: String,
-    device_id: String,
+    resolve: std::sync::Arc<dyn Fn() -> Result<ProxyBillingIdentity, InferenceError> + Send + Sync>,
     last_request_id: std::sync::Mutex<Option<String>>,
     sink: PaidAttemptSink,
 }
 
 impl ProxyCreditsSigner {
+    fn new(context: &RemoteOrchardContext<impl MeshPoolHost>, origin: &str) -> Self {
+        Self::new_with_sink(context, origin, PaidAttemptSink::default())
+    }
+
+    fn new_with_sink(
+        context: &RemoteOrchardContext<impl MeshPoolHost>,
+        origin: &str,
+        sink: PaidAttemptSink,
+    ) -> Self {
+        let pool = context.pool.clone();
+        let key = hex::encode(context.identity.public_key_sec1());
+        Self {
+            identity: context.identity.clone(),
+            origin: origin.to_owned(),
+            resolve: std::sync::Arc::new(move || billing_identity(pool.as_ref(), &key)),
+            last_request_id: Default::default(),
+            sink,
+        }
+    }
+
+    async fn billing_identity(&self) -> Result<ProxyBillingIdentity, InferenceError> {
+        let resolve = self.resolve.clone();
+        tokio::task::spawn_blocking(move || resolve())
+            .await
+            .map_err(|e| InferenceError::Internal(e.to_string()))?
+    }
+
     pub async fn post_json(
         &self,
         http: &Client,
@@ -49,21 +75,19 @@ impl ProxyCreditsSigner {
     ) -> Result<reqwest::Response, InferenceError> {
         let request_id = uuid::Uuid::new_v4().to_string();
         let body = serde_json::to_vec(payload)?;
-        self.sink.record(&request_id, &self.username);
+        let billing = self.billing_identity().await?;
+        self.sink.record(&request_id, &billing.username);
         *self
             .last_request_id
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(request_id.clone());
         send_signed_response(
             http,
-            &self.identity,
-            &self.origin,
+            self,
             reqwest::Method::POST,
             path_and_query,
             Some("application/json"),
             extra_headers,
-            &self.username,
-            &self.device_id,
             &request_id,
             body,
         )
@@ -121,19 +145,11 @@ fn chat_completions_request_body(request: &InferenceRequest) -> Result<Value, In
 pub fn has_billing_identity(
     context: &RemoteOrchardContext<impl crate::mesh_sync::host::MeshPoolHost>,
 ) -> bool {
-    let Ok(db) = context.pool.get() else {
-        return false;
-    };
-    let legacy_username = match db.stored_proxy_billing_identity() {
-        Ok(Some(Some(_))) => return true,
-        Ok(Some(None)) | Err(_) => return false,
-        Ok(None) => db.tunnel_username(),
-    };
-    drop(db);
-    if !legacy_username.is_some_and(|name| !name.trim().is_empty()) {
-        return false;
-    }
-    mesh_registry_device_id(context).ok().flatten().is_some()
+    billing_identity(
+        context.pool.as_ref(),
+        &hex::encode(context.identity.public_key_sec1()),
+    )
+    .is_ok()
 }
 
 pub async fn compact(
@@ -174,13 +190,9 @@ pub async fn compact_at_origin_with_sink(
     origin: &str,
     sink: &PaidAttemptSink,
 ) -> Result<super::cloud::responses::CompactedWindow, InferenceError> {
-    let identity = resolve_billing_identity(context).await?;
     compact_signed(
         http,
-        &context.identity,
-        origin,
-        &identity.username,
-        &identity.registry_device_id,
+        &ProxyCreditsSigner::new(context, origin),
         model,
         input,
         instructions,
@@ -232,15 +244,7 @@ pub async fn stream_at_origin_with_sink(
     request.model.name = qualified;
     request.model.api_format = native_format;
 
-    let identity = resolve_billing_identity(context).await?;
-    let signer = ProxyCreditsSigner {
-        identity: context.identity.clone(),
-        origin: origin.to_string(),
-        username: identity.username,
-        device_id: identity.registry_device_id,
-        last_request_id: Default::default(),
-        sink: sink.clone(),
-    };
+    let signer = ProxyCreditsSigner::new_with_sink(context, origin, sink.clone());
 
     let stream = match native_format {
         ApiFormat::Messages => messages::stream_proxy_credits(http, &signer, request).await,
@@ -264,71 +268,82 @@ pub async fn stream_at_origin_with_sink(
             Ok(chat_completions::stream_response(response, model).await)
         }
     }?;
-    if let Some(id) = signer
+    let last_request_id = signer
         .last_request_id
-        .into_inner()
+        .lock()
         .unwrap_or_else(|error| error.into_inner())
-    {
+        .clone();
+    if let Some(id) = last_request_id {
+        let username = signer.billing_identity().await?.username;
         stream
             .metadata_handle()
-            .set_billing_request(id, signer.username.to_ascii_lowercase());
+            .set_billing_request(id, username.to_ascii_lowercase());
     }
     Ok(stream)
 }
 
-fn mesh_registry_device_id(
-    context: &RemoteOrchardContext<impl crate::mesh_sync::host::MeshPoolHost>,
-) -> Result<Option<String>, InferenceError> {
-    let Some(mesh) = context.pool.mesh_context() else {
-        return Ok(None);
+fn billing_identity(
+    pool: &impl MeshPoolHost,
+    key: &str,
+) -> Result<ProxyBillingIdentity, InferenceError> {
+    let invalid = |e: crate::sqlite::SqliteError| InferenceError::InvalidRequest(e.to_string());
+    let db = pool.get().map_err(invalid)?;
+    let mut selected = match db.stored_proxy_billing_identity().map_err(invalid)? {
+        Some(None) => return Err(setup_required()),
+        Some(Some(identity)) => {
+            // A trial enrollment can belong to a different address than the roster.
+            if !db
+                .tunnel_username()
+                .is_some_and(|name| name.trim().eq_ignore_ascii_case(identity.username.trim()))
+            {
+                return Ok(identity);
+            }
+            identity
+        }
+        None => ProxyBillingIdentity {
+            username: db
+                .tunnel_username()
+                .unwrap_or_default()
+                .trim()
+                .to_lowercase(),
+            registry_device_id: String::new(),
+        },
     };
-    let our_key = hex::encode(context.identity.public_key_sec1());
-    let candidates = mesh
-        .candidates
-        .lock()
-        .map_err(|_| InferenceError::Internal("mesh candidate lock poisoned".into()))?;
-    Ok(candidates
-        .iter()
-        .find(|candidate| {
-            candidate
-                .mesh_public_key_hex
-                .as_deref()
-                .is_some_and(|key| key.eq_ignore_ascii_case(&our_key))
-                && !candidate.device_id.trim().is_empty()
-        })
-        .map(|candidate| candidate.device_id.clone()))
+    drop(db);
+    if selected.username.trim().is_empty() {
+        return Err(setup_required());
+    }
+    if let Some(mesh) = pool.mesh_context() {
+        let candidates = mesh
+            .candidates
+            .lock()
+            .map_err(|_| InferenceError::Internal("mesh candidate lock poisoned".into()))?;
+        if let Some(peer) = candidates
+            .iter()
+            .filter(|peer| {
+                !peer.device_id.trim().is_empty()
+                    && peer
+                        .mesh_public_key_hex
+                        .as_deref()
+                        .is_some_and(|k| k.eq_ignore_ascii_case(key))
+            })
+            .min_by_key(|peer| !peer.is_self)
+        {
+            selected.registry_device_id = peer.device_id.trim().to_string();
+        }
+    }
+    if selected.registry_device_id.trim().is_empty() {
+        return Err(setup_required());
+    }
+    Ok(selected)
 }
 
 async fn resolve_billing_identity(
-    context: &RemoteOrchardContext<impl crate::mesh_sync::host::MeshPoolHost>,
-) -> Result<crate::mesh_sync::host::ProxyBillingIdentity, InferenceError> {
-    let pool = context.pool.clone();
-    let (selected, legacy_username) = tokio::task::spawn_blocking(move || {
-        let db = pool.get()?;
-        let selected = db.stored_proxy_billing_identity()?;
-        // A cleared/changed explicit selection must never consult the old tunnel.
-        let username = if selected.is_none() {
-            Ok::<_, crate::sqlite::SqliteError>(db.tunnel_username())?
-        } else {
-            None
-        };
-        Ok::<_, crate::sqlite::SqliteError>((selected, username))
-    })
-    .await
-    .map_err(|error| InferenceError::Internal(error.to_string()))?
-    .map_err(|error| InferenceError::InvalidRequest(error.to_string()))?;
-    if let Some(selected) = selected {
-        return selected.ok_or_else(setup_required);
-    }
-    let username = legacy_username
-        .map(|name| name.trim().to_lowercase())
-        .filter(|name| !name.is_empty())
-        .ok_or_else(setup_required)?;
-    let registry_device_id = mesh_registry_device_id(context)?.ok_or_else(setup_required)?;
-    Ok(crate::mesh_sync::host::ProxyBillingIdentity {
-        username,
-        registry_device_id,
-    })
+    context: &RemoteOrchardContext<impl MeshPoolHost>,
+) -> Result<ProxyBillingIdentity, InferenceError> {
+    ProxyCreditsSigner::new(context, ORIGIN)
+        .billing_identity()
+        .await
 }
 
 fn setup_required() -> InferenceError {
@@ -337,8 +352,6 @@ fn setup_required() -> InferenceError {
 
 #[path = "proxy_credits_http.rs"]
 pub mod http_transport;
-#[cfg(test)]
-use http_transport::stream_signed;
 use http_transport::{compact_signed, send_signed_response};
 pub use http_transport::{
     post_raw_responses, post_raw_responses_at_origin, post_raw_responses_at_origin_with_sink,
