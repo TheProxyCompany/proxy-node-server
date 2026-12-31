@@ -178,24 +178,9 @@ pub(super) fn publish(agent: &Agent, event: Value) -> Result<(), HostError> {
         agent.hooks.on_harness_child_changed();
     }
     if kind == "root_state" {
-        let is_authoritatively_idle = event.get("status").and_then(Value::as_str) == Some("idle")
-            && event.get("input_id").is_none_or(Value::is_null)
-            && event.get("pending").and_then(Value::as_u64) == Some(0)
-            && event.get("queue_depth").and_then(Value::as_u64) == Some(0)
-            && event.get("recovery").and_then(Value::as_bool) != Some(true);
-        if is_authoritatively_idle {
-            let acks = agent.acknowledgements.lock().unwrap();
-            agent
-                .inputs
-                .lock()
-                .unwrap()
-                .retain(|id| acks.contains_key(id));
-            agent
-                .input_conversations
-                .lock()
-                .unwrap()
-                .retain(|(id, _)| acks.contains_key(id));
-        }
+        // An idle runtime queue does not prove it read every unacknowledged
+        // prompt in its pipe. Keep pending reservations until acceptance,
+        // explicit rejection or runtime exit; never clear them on idle.
         *agent.state.lock().unwrap() = event.clone();
     } else if kind == "root_readiness" {
         *agent.readiness.lock().unwrap() = serde_json::from_value(event.clone()).ok();
