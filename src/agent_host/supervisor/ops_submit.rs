@@ -49,30 +49,11 @@ fn register_waiter(agent: &Agent, input_id: &str) -> oneshot::Receiver<Result<Va
 
 fn pending_or_stale(agent: &Agent, input_id: &str) -> bool {
     prune_closed_waiters(agent, input_id);
-    if !agent.inputs.lock().unwrap().contains(input_id) {
-        return false;
-    }
-    let live = agent
-        .acknowledgements
-        .lock()
-        .unwrap()
-        .get(input_id)
-        .is_some_and(|waiters| !waiters.is_empty());
-    if live {
-        return true;
-    }
-    if accepted_state(agent, input_id).0 {
-        return true;
-    }
-    // No live waiter and no durable acceptance: a dead or timed-out submit
-    // left this id pending. Clear it so the retry can write the prompt again.
-    agent.inputs.lock().unwrap().remove(input_id);
-    agent
-        .input_conversations
-        .lock()
-        .unwrap()
-        .retain(|(entry_id, _)| entry_id != input_id);
-    false
+    // Keep the reservation while the runtime may still be handling the
+    // write. A closed waiter (caller timeout or cancel) does not prove the
+    // runtime stopped; only acceptance, rejection or a runtime exit event
+    // clears the pending input.
+    agent.inputs.lock().unwrap().contains(input_id)
 }
 
 async fn wait_for_ack(
