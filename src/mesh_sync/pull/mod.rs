@@ -9,6 +9,8 @@ pub mod quarantine;
 use std::sync::Arc;
 use std::time::Duration;
 
+use rusqlite::OptionalExtension;
+
 use crate::mesh_sync::MeshContext;
 use crate::mesh_sync::host::{MeshDbHost, MeshGraphApplier, MeshPoolHost, WalCheckpointSnapshot};
 use crate::mesh_sync::oplog;
@@ -273,6 +275,30 @@ impl<P: MeshPoolHost> crate::net::PullHandler for PullState<P> {
         let db = self.proxy_pool.get().map_err(|e| e.to_string())?;
         db.device_key_is_trusted(&peer.to_hex())
             .map_err(|e| e.to_string())
+    }
+
+    /// A suspended pairing sits at `trusted = 2`: not trusted today, not
+    /// revoked either. It is read here, not through the boolean trust check,
+    /// so the pull gate can offer the peer a retry instead of a dead end.
+    fn peer_trust_is_suspended(&self, peer: &DeviceId) -> Result<bool, String> {
+        let db = self.proxy_pool.get().map_err(|e| e.to_string())?;
+        db.sqlite_conn()
+            .query_row(
+                "SELECT trusted = ?2 FROM devices WHERE device_id = ?1",
+                rusqlite::params![peer.to_hex(), crate::sqlite::TRUST_SUSPENDED],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()
+            .map(|suspended| suspended.unwrap_or(false))
+            .map_err(|e| e.to_string())
+    }
+
+    /// The account feed clears this flag before each reconciliation pass and
+    /// sets it again once the roster is settled, which also bounds the boot
+    /// trust reset: a sibling demoted at startup is "priming", not "revoked",
+    /// until the first pass completes.
+    fn is_device_roster_primed(&self) -> Result<bool, String> {
+        Ok(self.mesh.is_account_feed_reconciled())
     }
 
     fn is_coverage_primed(&self) -> Result<bool, String> {

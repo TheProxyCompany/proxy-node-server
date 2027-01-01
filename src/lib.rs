@@ -172,6 +172,8 @@ pub mod inference_gateway;
 #[cfg(feature = "node-host")]
 pub mod mesh_sync;
 #[cfg(feature = "node-host")]
+pub use mesh_sync::TRUST_SUSPENDED;
+#[cfg(feature = "node-host")]
 pub mod pages;
 #[cfg(feature = "node-host")]
 pub mod worksite;

@@ -2,6 +2,8 @@
 //! acknowledgment admission, request authentication, and the Axum router.
 
 use std::future::Future;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use super::pull_budget::{Admission, admit_row, build_keyed_channel};
 use axum::extract::{DefaultBodyLimit, State};
@@ -260,6 +262,53 @@ pub fn classify_pull_request_error(message: &str) -> StatusCode {
     }
 }
 
+/// Wall-clock ceiling on the roster-priming refusal window.
+///
+/// The window opens on every boot: the startup trust reset clears the local
+/// account-feed roster before the first reconciliation can re-admit permanent
+/// siblings, so an untrusted verdict during that gap is the reset talking, not
+/// a revocation. It normally closes the moment that reconciliation completes
+/// (Root #641 shortens it further). The ceiling exists so a node whose account
+/// feed never reconciles still answers a genuinely revoked peer with `403`
+/// instead of `503` forever.
+pub const ROSTER_PRIMING_WINDOW: Duration = Duration::from_secs(60);
+
+/// Whether `now` is still inside the ceiling that began at `started`.
+pub fn roster_priming_ceiling_open(started: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(started) < ROSTER_PRIMING_WINDOW
+}
+
+/// Whether this process is still inside the roster-priming ceiling.
+pub fn roster_priming_window_open() -> bool {
+    static STARTED: OnceLock<Instant> = OnceLock::new();
+    let started = *STARTED.get_or_init(Instant::now);
+    roster_priming_ceiling_open(started, Instant::now())
+}
+
+/// Status and message returned to a peer that is not currently trusted to pull.
+///
+/// `roster_priming` is true when the local device roster has not finished its
+/// first account-feed reconciliation and the boot ceiling has not expired. Such
+/// a peer gets `503` "Device roster is still priming" so its pull driver treats
+/// the refusal as retryable (`PullOutcome::Warming`) instead of an error, which
+/// is what a permanently trusted sibling deserves while our trust reset is
+/// still in flight. A peer that is untrusted once the roster has settled gets
+/// `403`, which is a real revocation. No ops are served in either case, so this
+/// changes retry semantics only, never access.
+pub fn untrusted_pull_refusal(retryable: bool) -> (StatusCode, &'static str) {
+    if retryable {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Device roster is still priming",
+        )
+    } else {
+        (
+            StatusCode::FORBIDDEN,
+            "Pull requester is not a trusted device",
+        )
+    }
+}
+
 /// Verify a signed pull request envelope against `socket`'s key lookup,
 /// peer trust check, and coverage priming gate.
 pub fn authenticate_pull_request<S: MeshPullSocket + ?Sized>(
@@ -287,10 +336,24 @@ pub fn authenticate_pull_request<S: MeshPullSocket + ?Sized>(
     match socket.is_peer_trusted(&peer) {
         Ok(true) => {}
         Ok(false) => {
-            return Err((
-                StatusCode::FORBIDDEN,
-                "Pull requester is not a trusted device".to_string(),
-            ));
+            match socket.peer_trust_is_suspended(&peer) {
+                Ok(true) => {
+                    let (status, message) = untrusted_pull_refusal(true);
+                    return Err((status, message.to_string()));
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    return Err((StatusCode::INTERNAL_SERVER_ERROR, error.to_string()));
+                }
+            }
+            let priming = match socket.is_device_roster_primed() {
+                Ok(primed) => !primed && roster_priming_window_open(),
+                Err(error) => {
+                    return Err((StatusCode::INTERNAL_SERVER_ERROR, error.to_string()));
+                }
+            };
+            let (status, message) = untrusted_pull_refusal(priming);
+            return Err((status, message.to_string()));
         }
         Err(error) => return Err((StatusCode::INTERNAL_SERVER_ERROR, error.to_string())),
     }
@@ -328,6 +391,26 @@ pub trait PullHandler: Clone + Send + Sync + 'static {
     /// Whether `peer` is trusted to pull from this node (defaults to `true`
     /// once [`Self::lookup_peer_sec1`] returns a key).
     fn is_peer_trusted(&self, _peer: &DeviceId) -> Result<bool, String> {
+        Ok(true)
+    }
+
+    /// Whether `peer`'s stored trust is suspended rather than revoked
+    /// (defaults to `false`).
+    ///
+    /// A suspended pairing is not trusted today and not revoked either, so the
+    /// pull gate answers it with a retryable priming refusal instead of `403`.
+    fn peer_trust_is_suspended(&self, _peer: &DeviceId) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    /// Whether this node's device roster has finished its first account-feed
+    /// reconciliation (defaults to `true`).
+    ///
+    /// While `false`, a peer that is not trusted is answered `503` "Device
+    /// roster is still priming" instead of `403`, because the startup trust
+    /// reset clears the roster before the first reconciliation can re-admit
+    /// permanent siblings.
+    fn is_device_roster_primed(&self) -> Result<bool, String> {
         Ok(true)
     }
 
@@ -378,11 +461,24 @@ pub fn pull_router<H: PullHandler>(handler: H) -> axum::Router {
         match handler.is_peer_trusted(&peer) {
             Ok(true) => {}
             Ok(false) => {
-                return (
-                    StatusCode::FORBIDDEN,
-                    "Pull requester is not a trusted device",
-                )
-                    .into_response();
+                match handler.peer_trust_is_suspended(&peer) {
+                    Ok(true) => {
+                        let (status, message) = untrusted_pull_refusal(true);
+                        return (status, message).into_response();
+                    }
+                    Ok(false) => {}
+                    Err(message) => {
+                        return (StatusCode::INTERNAL_SERVER_ERROR, message).into_response();
+                    }
+                }
+                let priming = match handler.is_device_roster_primed() {
+                    Ok(primed) => !primed && roster_priming_window_open(),
+                    Err(message) => {
+                        return (StatusCode::INTERNAL_SERVER_ERROR, message).into_response();
+                    }
+                };
+                let (status, message) = untrusted_pull_refusal(priming);
+                return (status, message).into_response();
             }
             Err(message) => return (StatusCode::INTERNAL_SERVER_ERROR, message).into_response(),
         }

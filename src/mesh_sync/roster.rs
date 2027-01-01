@@ -47,11 +47,7 @@ pub fn apply_account_feed(
         .lock()
         .map_err(|_| SqliteError::Busy("database is locked".into()))?;
     let was_reconciled = mesh.is_account_feed_reconciled();
-    let before_trusted: HashSet<String> = pool
-        .get()?
-        .device_ids_for_trust_source("proxy.ing")?
-        .into_iter()
-        .collect();
+    let before_trusted = active_trusted_ids(pool, "proxy.ing")?;
     let before_always_on = always_on_device_ids(pool)?;
     mesh.set_account_feed_reconciled(false);
     let previous = mesh
@@ -91,17 +87,27 @@ pub fn apply_account_feed(
             "Removed proxy.ing authority from devices absent from the current account feed"
         );
     }
-    let after_trusted: HashSet<String> = pool
-        .get()?
-        .device_ids_for_trust_source("proxy.ing")?
-        .into_iter()
-        .collect();
+    let after_trusted = active_trusted_ids(pool, "proxy.ing")?;
     let after_always_on = always_on_device_ids(pool)?;
     mesh.set_account_feed_reconciled(true);
     Ok(!was_reconciled
         || !revoked.is_empty()
         || before_trusted != after_trusted
         || before_always_on != after_always_on)
+}
+
+fn active_trusted_ids(
+    pool: &impl MeshPoolHost,
+    source: &str,
+) -> Result<HashSet<String>, SqliteError> {
+    let db = pool.get()?;
+    let mut active = HashSet::new();
+    for id in db.device_ids_for_trust_source(source)? {
+        if db.device_key_is_trusted(&id)? {
+            active.insert(id);
+        }
+    }
+    Ok(active)
 }
 
 fn always_on_device_ids(pool: &impl MeshPoolHost) -> Result<HashSet<String>, SqliteError> {
