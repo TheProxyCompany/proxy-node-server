@@ -136,7 +136,9 @@ impl ProxyNetworkEnv {
             return Ok(());
         }
         let Some(host) = extract_url_host(url) else {
-            return Err(format!("staging/QA build refused malformed outbound URL: {url}"));
+            return Err(format!(
+                "staging/QA build refused malformed outbound URL: {url}"
+            ));
         };
         if matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]") {
             return Ok(());
@@ -248,29 +250,47 @@ mod tests {
     #[test]
     fn staging_fence_refuses_production_hosts_and_allows_staging_or_loopback() {
         let staging = ProxyNetworkEnv::Staging;
-        assert!(staging
-            .validate_outbound_url("https://api.theproxycompany.com/v1/proxy-ing/usernames/validate")
-            .is_err());
-        assert!(staging
-            .validate_outbound_url("https://jack.proxy.ing/client/v1/threads")
-            .is_err());
+        assert!(
+            staging
+                .validate_outbound_url(
+                    "https://api.theproxycompany.com/v1/proxy-ing/usernames/validate"
+                )
+                .is_err()
+        );
+        assert!(
+            staging
+                .validate_outbound_url("https://jack.proxy.ing/client/v1/threads")
+                .is_err()
+        );
         assert!(staging.validate_outbound_url("https://proxy.ing").is_err());
-        assert!(staging
-            .checked_api_base_url_with(Some("https://api.theproxycompany.com"), None)
-            .is_err());
+        assert!(
+            staging
+                .checked_api_base_url_with(Some("https://api.theproxycompany.com"), None)
+                .is_err()
+        );
 
-        assert!(staging
-            .validate_outbound_url("https://api.staging.theproxycompany.com/v1/proxy-ing/devices/authorize")
-            .is_ok());
-        assert!(staging
-            .validate_outbound_url("https://qa-host.staging.proxy.ing/client/v1/threads")
-            .is_ok());
-        assert!(staging
-            .validate_outbound_url("https://staging.proxy.ing")
-            .is_ok());
-        assert!(staging
-            .validate_outbound_url("http://127.0.0.1:51732/v1/health")
-            .is_ok());
+        assert!(
+            staging
+                .validate_outbound_url(
+                    "https://api.staging.theproxycompany.com/v1/proxy-ing/devices/authorize"
+                )
+                .is_ok()
+        );
+        assert!(
+            staging
+                .validate_outbound_url("https://qa-host.staging.proxy.ing/client/v1/threads")
+                .is_ok()
+        );
+        assert!(
+            staging
+                .validate_outbound_url("https://staging.proxy.ing")
+                .is_ok()
+        );
+        assert!(
+            staging
+                .validate_outbound_url("http://127.0.0.1:51732/v1/health")
+                .is_ok()
+        );
     }
 
     #[test]
@@ -290,7 +310,8 @@ mod tests {
         assert_eq!(explicit.user, "qa-peer");
         assert_eq!(explicit.agent.as_deref(), Some("claude"));
 
-        let prod_err = crate::address::AgentAddress::parse_in("jack.proxy.ing", staging).unwrap_err();
+        let prod_err =
+            crate::address::AgentAddress::parse_in("jack.proxy.ing", staging).unwrap_err();
         assert!(matches!(
             prod_err,
             crate::address::AddressError::ProductionAddressInStaging(_)

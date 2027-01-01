@@ -391,8 +391,18 @@ pub(crate) fn render_index_html(entries: &[PageIndexEntry], label_visibility: bo
     }
     let site = entries
         .first()
-        .map(|entry| format!("{}.{}", entry.username, crate::network_env::ProxyNetworkEnv::current().address_domain()))
-        .unwrap_or_else(|| crate::network_env::ProxyNetworkEnv::current().address_domain().to_string());
+        .map(|entry| {
+            format!(
+                "{}.{}",
+                entry.username,
+                crate::network_env::ProxyNetworkEnv::current().address_domain()
+            )
+        })
+        .unwrap_or_else(|| {
+            crate::network_env::ProxyNetworkEnv::current()
+                .address_domain()
+                .to_string()
+        });
     format!(
         "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\

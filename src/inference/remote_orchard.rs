@@ -88,7 +88,11 @@ pub async fn stream<P: MeshPoolHost>(
         http,
         &context.identity,
         bearer_token.as_deref(),
-        &format!("https://{}.{}", route.username, crate::network_env::ProxyNetworkEnv::current().address_domain()),
+        &format!(
+            "https://{}.{}",
+            route.username,
+            crate::network_env::ProxyNetworkEnv::current().address_domain()
+        ),
         &route.username,
         &route.local_registry_id,
         &route.target_registry_id,

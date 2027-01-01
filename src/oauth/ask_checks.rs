@@ -8,8 +8,8 @@ use crate::device_identity::DeviceIdentityHandle;
 use crate::mesh_sync::host::{MeshDbHost, MeshPoolHost};
 use crate::oauth::Ask;
 use crate::oauth::ask_proof::{
-    AskProof, AskRefusal, AskSender, KeyBook, PartyScope, Signed,
-    first_sighting_conn, now, sign_with_identity, verify_party_ask_signature,
+    AskProof, AskRefusal, AskSender, KeyBook, PartyScope, Signed, first_sighting_conn, now,
+    sign_with_identity, verify_party_ask_signature,
 };
 use crate::sqlite::SqliteError;
 
