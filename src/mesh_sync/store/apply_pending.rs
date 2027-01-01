@@ -111,7 +111,7 @@ pub(super) fn apply_remote_op_in_txn(
         return Ok((false, false, None));
     }
     let was_pending = pending_op_exists(conn, &op.id)?;
-    if !super::row::admits(db, signed_decoded)? {
+    if !super::row::admits(db, signed_decoded, &op.body.device)? {
         if was_pending {
             if oplog::contains(conn, &op.id)? {
                 super::classify::retract_logged_op(conn, &op.id)?;
