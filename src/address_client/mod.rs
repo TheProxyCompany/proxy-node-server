@@ -176,6 +176,7 @@ pub struct Asked {
     pub ask_id: String,
     pub verifier: String,
     pub state: String,
+    pub scope: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

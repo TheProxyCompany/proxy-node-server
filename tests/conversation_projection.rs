@@ -47,6 +47,11 @@ impl Peer {
 
 impl RowSyncHost for Peer {
     type CloseGuard = ();
+    fn admit_sharing_decision(&self, _: &SignedOp, _: &ProxyDbOp) -> Result<(), SqliteError> {
+        Err(SqliteError::InvalidArgument(
+            "Sharing decisions require a trusted account device".into(),
+        ))
+    }
     fn sqlite_conn(&self) -> &Connection {
         &self.db
     }

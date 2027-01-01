@@ -25,6 +25,11 @@ pub(crate) struct Database {
 
 impl RowSyncHost for Database {
     type CloseGuard = ();
+    fn admit_sharing_decision(&self, _: &SignedOp, _: &ProxyDbOp) -> Result<(), SqliteError> {
+        Err(SqliteError::InvalidArgument(
+            "Sharing decisions require a trusted account device".into(),
+        ))
+    }
     fn sqlite_conn(&self) -> &Connection {
         &self.conn
     }

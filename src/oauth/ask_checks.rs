@@ -98,6 +98,43 @@ impl Default for AskChecks {
 }
 
 impl AskChecks {
+    pub fn check_life_map_ask<P: MeshPoolHost>(
+        &self,
+        pool: &P,
+        ask: &Ask,
+        here: &str,
+        channel: &super::life_map::LifeMapScope<'_>,
+    ) -> Result<AskSender, AskRefusal> {
+        let now_secs = (self.now)();
+        let (sender, proof) = self.verify_life_map_ask(ask, here, channel, now_secs)?;
+        self.record_proof(pool, &proof, now_secs)?;
+        Ok(sender)
+    }
+
+    pub fn verify_life_map_ask(
+        &self,
+        ask: &Ask,
+        here: &str,
+        channel: &super::life_map::LifeMapScope<'_>,
+        now_secs: u64,
+    ) -> Result<(AskSender, AskProof), AskRefusal> {
+        if ask.redirect_uri != format!("https://{}/oauth/lifemap-callback", channel.host) {
+            return Err(AskRefusal::Malformed(
+                "the return address is not the host of the Life Map".into(),
+            ));
+        }
+        let recipient = super::ask_proof::recipient(here, "proxy");
+        let fields = Signed {
+            to: &recipient,
+            from: channel.host,
+            kind: super::ask_proof::KIND_LIFE_MAP,
+            scope: channel.word,
+            redirect_uri: &ask.redirect_uri,
+            code_challenge: &ask.code_challenge,
+        };
+        super::ask_proof::verify_ask_signature(now_secs, &*self.keys, ask.scope.as_deref(), &fields)
+    }
+
     pub fn check_party_ask<P: MeshPoolHost>(
         &self,
         pool: &P,
@@ -108,16 +145,26 @@ impl AskChecks {
         let now_secs = (self.now)();
         let (sender, proof) = verify_party_ask_signature(now_secs, &*self.keys, ask, here, party)?;
         if let Some(proof) = proof {
-            let db = pool
-                .get()
-                .map_err(|error| AskRefusal::Unchecked(error.to_string()))?;
-            if !first_sighting(&db, &proof.nonce, &proof.key_id, now_secs)
-                .map_err(|error| AskRefusal::Unchecked(error.to_string()))?
-            {
-                return Err(AskRefusal::Replayed);
-            }
+            self.record_proof(pool, &proof, now_secs)?;
         }
         Ok(sender)
+    }
+
+    fn record_proof<P: MeshPoolHost>(
+        &self,
+        pool: &P,
+        proof: &AskProof,
+        now_secs: u64,
+    ) -> Result<(), AskRefusal> {
+        let db = pool
+            .get()
+            .map_err(|error| AskRefusal::Unchecked(error.to_string()))?;
+        if !first_sighting(&db, &proof.nonce, &proof.key_id, now_secs)
+            .map_err(|error| AskRefusal::Unchecked(error.to_string()))?
+        {
+            return Err(AskRefusal::Replayed);
+        }
+        Ok(())
     }
 }
 

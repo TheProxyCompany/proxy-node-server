@@ -27,6 +27,7 @@ use thiserror::Error;
 use crate::identity::encode_hex;
 
 pub mod ask_proof;
+pub mod life_map;
 #[cfg(feature = "pull-http")]
 pub mod net;
 mod server;
@@ -92,6 +93,7 @@ pub fn family_words(family: &str) -> &'static str {
 /// scopes (`party:<id>;...`). Unknown scope tokens are rejected.
 pub fn normalize_scope(requested: Option<&str>) -> Result<String, String> {
     let requested = requested.map(str::trim).unwrap_or("");
+    life_map::LifeMapScope::read(Some(requested))?;
     if requested.is_empty() {
         return Ok(DEFAULT_SCOPE.to_string());
     }

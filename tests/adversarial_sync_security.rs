@@ -15,6 +15,11 @@ struct Database(Connection);
 impl RowSyncHost for Database {
     type CloseGuard = ();
 
+    fn admit_sharing_decision(&self, _: &SignedOp, _: &ProxyDbOp) -> Result<(), SqliteError> {
+        Err(SqliteError::InvalidArgument(
+            "Sharing decisions require a trusted account device".into(),
+        ))
+    }
     fn sqlite_conn(&self) -> &Connection {
         &self.0
     }
@@ -399,34 +404,26 @@ fn registry_tombstones_apply_without_opening_local_tables_to_replication() {
                 .unwrap()
         );
     }
-    for (table, definition, seed, key) in [
+    let obsolete_id = (
+        "id TEXT PRIMARY KEY",
+        "'obsolete'",
+        &[("id", "obsolete")][..],
+    );
+    for (table, (definition, seed, key)) in [
         (
             "model_catalog",
-            "model_version_id TEXT, provider_id TEXT, PRIMARY KEY(model_version_id,provider_id)",
-            "'obsolete','provider'",
-            &[
-                ("model_version_id", "obsolete"),
-                ("provider_id", "provider"),
-            ][..],
+            (
+                "model_version_id TEXT, provider_id TEXT, PRIMARY KEY(model_version_id,provider_id)",
+                "'obsolete','provider'",
+                &[
+                    ("model_version_id", "obsolete"),
+                    ("provider_id", "provider"),
+                ][..],
+            ),
         ),
-        (
-            "compute_providers",
-            "id TEXT PRIMARY KEY",
-            "'obsolete'",
-            &[("id", "obsolete")][..],
-        ),
-        (
-            "compute_access_modes",
-            "id TEXT PRIMARY KEY",
-            "'obsolete'",
-            &[("id", "obsolete")][..],
-        ),
-        (
-            "harness_transport_config",
-            "id TEXT PRIMARY KEY",
-            "'obsolete'",
-            &[("id", "obsolete")][..],
-        ),
+        ("compute_providers", obsolete_id),
+        ("compute_access_modes", obsolete_id),
+        ("harness_transport_config", obsolete_id),
     ] {
         assert!(!remote_write_allowed_kind(table, false));
         store

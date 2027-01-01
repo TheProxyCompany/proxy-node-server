@@ -15,6 +15,7 @@ pub mod harness;
 pub mod hlc;
 pub mod identity;
 pub mod kv;
+pub mod life_map_wire;
 pub mod log;
 #[cfg(feature = "pull-http")]
 pub mod net;
