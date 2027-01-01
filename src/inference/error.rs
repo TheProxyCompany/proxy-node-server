@@ -79,11 +79,7 @@ impl InferenceError {
     pub fn api_error_from_body(status: u16, body: String) -> Self {
         let (error_type, code, message) = parse_provider_error_body(&body);
         if status == 403
-            && !is_json_auth_error(
-                error_type.as_deref(),
-                code.as_deref(),
-                message.as_deref(),
-            )
+            && !is_json_auth_error(error_type.as_deref(), code.as_deref(), message.as_deref())
         {
             return Self::GatewayBlocked {
                 message: message.unwrap_or_else(|| summarize_fallback_error_body(&body)),
