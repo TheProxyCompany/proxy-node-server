@@ -111,6 +111,10 @@ fn main_db_file(conn: &Connection) -> rusqlite::Result<Option<PathBuf>> {
     Ok(None)
 }
 
+/// Cap WAL file retention at 64 MiB after a checkpoint resets the log so
+/// writers truncate oversized WAL files instead of holding multi-GB files open.
+pub const WAL_JOURNAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
+
 /// Attach `oplog.db` as `oplog_db` and mirror the main database's WAL and
 /// synchronous settings onto it (busy_timeout, foreign_keys, and
 /// wal_autocheckpoint are per-connection and already cover the attached file).
@@ -124,6 +128,9 @@ pub fn attach_oplog_db(conn: &Connection, path: &Path) -> rusqlite::Result<()> {
         &format!("ATTACH DATABASE ?1 AS {OPLOG_DB_SCHEMA}"),
         [target.as_ref()],
     )?;
+    if conn.is_readonly(OPLOG_DB_SCHEMA)? {
+        return Ok(());
+    }
     let is_fresh_empty = conn
         .query_row(&format!("PRAGMA {OPLOG_DB_SCHEMA}.page_count"), [], |row| {
             row.get::<_, i64>(0)
@@ -138,7 +145,8 @@ pub fn attach_oplog_db(conn: &Connection, path: &Path) -> rusqlite::Result<()> {
     if target.as_ref() != ":memory:" {
         conn.execute_batch(&format!(
             "PRAGMA {OPLOG_DB_SCHEMA}.journal_mode = WAL;
-             PRAGMA {OPLOG_DB_SCHEMA}.synchronous = NORMAL;"
+             PRAGMA {OPLOG_DB_SCHEMA}.synchronous = NORMAL;
+             PRAGMA {OPLOG_DB_SCHEMA}.journal_size_limit = {WAL_JOURNAL_SIZE_LIMIT_BYTES};"
         ))?;
     }
     Ok(())
@@ -207,6 +215,14 @@ pub fn ensure_oplog_db_schema(conn: &Connection) -> Result<(), SqliteError> {
             payload       BLOB NOT NULL,
             origin_device BLOB,
             PRIMARY KEY (store_id, table_name, row_pk)
+        );
+
+        CREATE TABLE IF NOT EXISTS {s}.conversation_images (
+            row_id TEXT PRIMARY KEY, registers BLOB NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS {s}.conversation_checkpoints (
+            row_id TEXT PRIMARY KEY, registers BLOB NOT NULL
         );
 
         CREATE TABLE IF NOT EXISTS {s}.sync_cursors (
@@ -283,7 +299,11 @@ pub fn ensure_oplog_db_schema(conn: &Connection) -> Result<(), SqliteError> {
         );
 
         CREATE TABLE IF NOT EXISTS {s}.external_row_pending_ops (
-            op_id      BLOB PRIMARY KEY REFERENCES oplog(op_id) ON DELETE CASCADE,
+            op_id      BLOB PRIMARY KEY,
+            envelope   BLOB,
+            origin     INTEGER NOT NULL DEFAULT 0,
+            verified_digest BLOB,
+            replay_floor INTEGER,
             queued_at  TEXT NOT NULL
         );
 
@@ -316,11 +336,15 @@ pub fn ensure_oplog_db_schema(conn: &Connection) -> Result<(), SqliteError> {
     .map_err(|error| SqliteError::Other(format!("Failed to init oplog.db schema: {error}")))?;
 
     ensure_external_row_pending_dependency_schema(conn)?;
-    validate_proxydb_projection_queue_schema(conn)?;
     ensure_oplog_query_indexes_if_empty(conn)?;
+    pending_schema::upgrade(conn)?;
+    conn.execute_batch("CREATE INDEX IF NOT EXISTS oplog_db.idx_pending_row_handoff ON external_row_pending_ops(op_id) WHERE replay_floor IS NOT NULL")?;
+    validate_proxydb_projection_queue_schema(conn)?;
     ensure_mesh_unverified_indexes(conn)
 }
 
+mod pending_schema;
+pub(crate) use pending_schema::retract_logged_op;
 mod schema_validation;
 use schema_validation::{
     ensure_external_row_pending_dependency_schema, validate_proxydb_projection_queue_schema,

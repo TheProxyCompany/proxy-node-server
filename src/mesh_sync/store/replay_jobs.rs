@@ -4,9 +4,7 @@ use super::projection::{
     byte_bounded_id_page, enqueue_pending_wakes, maintenance_deadline_for_page,
 };
 use super::replay::*;
-use super::row::{
-    FkSuspendGuard, stats_refresh_conversation_id, thread_conversation_id, write_row_if_newer,
-};
+use super::row::{FkSuspendGuard, notify_row_written, thread_conversation_id};
 use super::{
     ByteBoundedIdPage, Mutation, NodeRowStore, ORIGIN_REMOTE, PendingWakeBatch, ProxyDbOp,
     REPLAY_CLAIM_TTL, REPLAY_COMPLETION_CLAIM_TTL, REPLAY_MAX_COMMIT_RESERVE,
@@ -233,20 +231,18 @@ pub(super) fn retire_replayed_jobs(
                    FROM oplog_db.oplog AS oplog
                    WHERE oplog.op_id = ?2
                      AND oplog.envelope = ?3
-                     AND oplog.applied = ?6
+                     AND oplog.applied = 1
                )",
         )
         .map_err(|error| SqliteError::Other(format!("prepare replay retirement: {error}")))?;
     for job in jobs {
-        let expected_applied = if job.suppressed { 0_i64 } else { 1_i64 };
         let deleted = retire
             .execute(params![
                 job.replay_id,
                 &job.op_id,
                 &job.envelope,
                 job.claimed_until,
-                job.attempts,
-                expected_applied
+                job.attempts
             ])
             .map_err(|error| SqliteError::Other(format!("retire external-row replay: {error}")))?;
         if deleted == 0 {
@@ -260,6 +256,29 @@ pub(super) fn retire_replayed_jobs(
     Ok(())
 }
 
+pub(super) fn drop_refused_replay_job(
+    conn: &rusqlite::Connection,
+    job: &ReplayJob,
+    claimed_until: i64,
+) -> Result<(), SqliteError> {
+    conn.prepare_cached(
+        "DELETE FROM external_row_replay_queue
+         WHERE replay_id = ?1 AND op_id = ?2 AND envelope = ?3
+           AND state = 'pending' AND retry_at = ?4 AND attempts = ?5",
+    )
+    .and_then(|mut stmt| {
+        stmt.execute(params![
+            job.id,
+            &job.op_id,
+            &job.envelope,
+            claimed_until,
+            job.attempts
+        ])
+    })
+    .map_err(|error| SqliteError::Other(format!("drop refused external-row replay: {error}")))?;
+    Ok(())
+}
+
 pub(super) fn defer_replay_job(
     conn: &rusqlite::Connection,
     job: &ReplayJob,
@@ -268,6 +287,12 @@ pub(super) fn defer_replay_job(
     reason: &str,
 ) -> Result<bool, SqliteError> {
     let retry_at = unix_millis().saturating_add(delay.as_millis().min(i64::MAX as u128) as i64);
+    // retry_at doubles as the claim token. A completed defer must disarm it.
+    let retry_at = if retry_at == claimed_until {
+        retry_at.checked_add(1).unwrap_or(i64::MAX - 1)
+    } else {
+        retry_at
+    };
     conn.prepare_cached(
         "UPDATE external_row_replay_queue
          SET retry_at = ?2, last_error = ?3, updated_at = datetime('now')
@@ -319,7 +344,6 @@ pub(super) fn replay_projection_in_txn(
     db: &impl RowSyncHost,
     signed: &SignedOp,
     signed_decoded: &ProxyDbOp,
-    order_key: OrderKey,
     origin: i64,
 ) -> Result<ReplayProjection, SqliteError> {
     let conn = db.sqlite_conn();
@@ -339,48 +363,39 @@ pub(super) fn replay_projection_in_txn(
                 "queued replay does not match its durable oplog envelope".to_string(),
             ));
         }
-        Some(_) => {}
-        None => {
-            oplog::append(
-                conn,
-                signed,
-                &signed_decoded.table,
-                &signed_decoded.row_pk(),
-                origin,
-            )?;
+        _ if !super::row::admits(db, signed_decoded, &signed.body.device)? => {
+            if durable_envelope.is_some() {
+                super::classify::retract_logged_op(conn, &signed.id)?;
+            }
+            conn.prepare_cached("DELETE FROM oplog_db.proxydb_projection_queue WHERE op_id = ?1")?
+                .execute([signed.id.as_bytes().as_slice()])?;
+            delete_pending_op(conn, &signed.id)?;
+            return Ok(ReplayProjection::Refused);
         }
+        _ => {}
     }
 
-    let materialized = external_row_ids::canonicalize_remote_op(conn, signed_decoded)?
-        .map(|decoded| super::row::resolve_row(conn, decoded))
-        .transpose()?;
-    let Some(materialized) = materialized else {
-        queue_pending_op(conn, &signed.id, signed_decoded)?;
-        return Ok(ReplayProjection::Waiting);
-    };
-    let stats_conversation = stats_refresh_conversation_id(conn, &materialized)?;
-    let suppressed = super::row::incoming_cdn_suppressed(conn, &materialized)?;
-    let applied = if suppressed {
-        super::classify::mark_unapplied(conn, &signed.id)?;
-        false
-    } else {
-        conn.prepare_cached(
-            "UPDATE oplog_db.oplog
-         SET table_name = ?1, row_pk = ?2, applied = 1
-         WHERE op_id = ?3",
-        )
-        .and_then(|mut stmt| {
-            stmt.execute(params![
-                &materialized.table,
-                materialized.row_pk(),
-                signed.id.as_bytes().as_slice()
-            ])
-        })
-        .map_err(|error| SqliteError::Other(format!("restore replay oplog projection: {error}")))?;
-        oplog::upsert_head(conn, signed, &materialized.table, &materialized.row_pk())?;
-        write_row_if_newer(db, conn, &materialized, order_key)?
+    let candidate = super::row::project_candidate(
+        db,
+        signed,
+        signed_decoded,
+        origin,
+        durable_envelope.is_some(),
+        false,
+    )?;
+    let (materialized, result, sequence_owner) = match candidate {
+        super::row::Candidate::Waiting => {
+            queue_pending_op(conn, signed, signed_decoded, origin, None)?;
+            return Ok(ReplayProjection::Waiting);
+        }
+        super::row::Candidate::Covered => return Ok(ReplayProjection::Refused),
+        super::row::Candidate::Evaluated(row, result, owner) => (row, result, owner),
     };
     delete_pending_op(conn, &signed.id)?;
+    if result == crate::sqlite::rows::RowWrite::Refused {
+        return Ok(ReplayProjection::Refused);
+    }
+    let applied = result == crate::sqlite::rows::RowWrite::Changed;
     let mut identities = vec![
         (signed_decoded.table.clone(), signed_decoded.row_pk()),
         (materialized.table.clone(), materialized.row_pk()),
@@ -389,11 +404,10 @@ pub(super) fn replay_projection_in_txn(
     identities.dedup();
     enqueue_pending_wakes(conn, &identities)?;
     if applied {
-        db.on_row_written_in_txn(&materialized, stats_conversation.as_deref())?;
+        notify_row_written(db, &materialized, sequence_owner)?;
     }
     Ok(ReplayProjection::Projected {
         applied,
-        suppressed,
         materialized,
     })
 }

@@ -7,7 +7,7 @@ use rusqlite::{OptionalExtension, params};
 
 use super::SqliteError as GCError;
 use super::coverage;
-use super::retention_pins::{PinTables, store_head_op_ids};
+use super::retention_pins::{PinTables, deletion_anchors};
 
 pub use super::retention_ops::{
     CompactionProbeIndex, CompactionScan, OrphanOplogScan, compaction_candidates,
@@ -143,12 +143,10 @@ pub fn delete_row_below(
         return Ok(0);
     }
     let tables = PinTables::detect(conn)?;
-    let store_heads = store_head_op_ids(conn, &tables)?;
+    let anchors = deletion_anchors(conn, &tables)?;
     let filtered: Vec<Vec<u8>> = candidate_ids
         .into_iter()
-        .filter(|raw| {
-            <[u8; 32]>::try_from(raw.as_slice()).is_ok_and(|arr| !store_heads.contains(&arr))
-        })
+        .filter(|raw| <[u8; 32]>::try_from(raw.as_slice()).is_ok_and(|arr| !anchors.contains(&arr)))
         .collect();
     if filtered.is_empty() {
         return Ok(0);
