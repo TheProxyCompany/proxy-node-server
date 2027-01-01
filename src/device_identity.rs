@@ -27,8 +27,22 @@ pub const MESH_DEVICE_KEY_ACCOUNT: &str = "proxy-node-server.device-key";
 
 /// The proxy.ing device-key account for a username, matching Swift
 /// `devicePrivateKeyAccount(username:)`.
+pub fn proxy_ing_device_key_account_in(
+    username: &str,
+    env: crate::network_env::ProxyNetworkEnv,
+) -> String {
+    env.keychain_account(&format!(
+        "proxy.ing.device-key.{}",
+        normalize_username(username)
+    ))
+}
+
 pub fn proxy_ing_device_key_account(username: &str) -> String {
-    format!("proxy.ing.device-key.{}", normalize_username(username))
+    proxy_ing_device_key_account_in(username, crate::network_env::ProxyNetworkEnv::current())
+}
+
+pub fn mesh_device_key_account() -> String {
+    crate::network_env::ProxyNetworkEnv::current().keychain_account(MESH_DEVICE_KEY_ACCOUNT)
 }
 
 /// Trim + lowercase, matching Swift `ProxyIngRegistryService.normalizeUsername`.
@@ -133,7 +147,7 @@ pub fn load_or_create<S: DeviceKeyStore>(
         }
     }
 
-    if let Some(identity) = try_import(store, MESH_DEVICE_KEY_ACCOUNT) {
+    if let Some(identity) = try_import(store, &mesh_device_key_account()) {
         return identity.into();
     }
 
@@ -166,7 +180,7 @@ fn try_import<S: DeviceKeyStore>(store: &S, account: &str) -> Option<DeviceIdent
 }
 
 fn persist<S: DeviceKeyStore>(store: &S, options: &DeviceIdentityOptions<'_>, encoded: &str) {
-    if let Err(error) = store.set(MESH_DEVICE_KEY_ACCOUNT, encoded) {
+    if let Err(error) = store.set(&mesh_device_key_account(), encoded) {
         tracing::warn!(%error, "failed to persist mesh device key to the credential store");
         if let Some(path) = &options.key_file
             && let Err(error) = write_key_file(path, encoded)

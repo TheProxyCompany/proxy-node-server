@@ -27,9 +27,14 @@ fn request(
     path: &str,
 ) -> Result<reqwest::RequestBuilder, ClientError> {
     let base = base_url.trim_end_matches('/');
+    let env = crate::network_env::ProxyNetworkEnv::current();
+    env.validate_outbound_url(base)
+        .map_err(ClientError::Transport)?;
     let mut builder = http()?.request(method, format!("{base}{path}"));
     if is_loopback(base) {
         builder = builder.header("cf-connecting-ip", "127.0.0.1");
+    } else {
+        builder = env.apply_staging_access_headers(builder);
     }
     Ok(builder)
 }

@@ -224,9 +224,12 @@ pub async fn relay_codex_responses(
     inbound_headers: &[(String, String)],
     raw_body: &[u8],
 ) -> Result<CodexRawStream, String> {
+    let env = crate::network_env::ProxyNetworkEnv::current();
+    env.validate_outbound_url(target.origin)?;
     let canonical = format!(
-        "https://{}.proxy.ing",
-        target.username.trim().to_ascii_lowercase()
+        "https://{}.{}",
+        target.username.trim().to_ascii_lowercase(),
+        env.address_domain()
     );
     if target.origin.trim_end_matches('/') != canonical {
         return Err("Unapproved mesh relay origin".into());

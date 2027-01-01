@@ -8,10 +8,11 @@ pub async fn request_raw(
     content_type: Option<&str>,
     body: Vec<u8>,
 ) -> Result<reqwest::Response, InferenceError> {
+    let origin = default_origin()?;
     request_raw_at_origin(
         context,
         http,
-        ORIGIN,
+        &origin,
         method,
         path_and_query,
         content_type,
@@ -102,6 +103,9 @@ pub(super) async fn send_signed_response(
     body: Vec<u8>,
 ) -> Result<reqwest::Response, InferenceError> {
     let origin = signer.origin.trim_end_matches('/');
+    let env = crate::network_env::ProxyNetworkEnv::current();
+    env.validate_outbound_url(origin)
+        .map_err(InferenceError::InvalidRequest)?;
     let url = format!("{origin}{path_and_query}");
     let parsed_url = reqwest::Url::parse(&url)
         .map_err(|e| InferenceError::InvalidRequest(format!("Invalid Proxy Credits URL: {e}")))?;
@@ -133,6 +137,7 @@ pub(super) async fn send_signed_response(
             .header("x-proxy-device-auth-version", "2")
             .header("x-proxy-device-body-sha256", &hash)
             .header("x-proxy-device-signature", signature);
+        builder = env.apply_staging_access_headers(builder);
         for &(k, v) in extra_headers {
             builder = builder.header(k, v);
         }

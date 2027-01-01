@@ -88,7 +88,7 @@ pub async fn stream<P: MeshPoolHost>(
         http,
         &context.identity,
         bearer_token.as_deref(),
-        &format!("https://{}.proxy.ing", route.username),
+        &format!("https://{}.{}", route.username, crate::network_env::ProxyNetworkEnv::current().address_domain()),
         &route.username,
         &route.local_registry_id,
         &route.target_registry_id,
@@ -302,6 +302,9 @@ async fn attempt_stream_to_device(
     device_name: &str,
     request: &InferenceRequest,
 ) -> Result<DeviceAttempt, InferenceError> {
+    let env = crate::network_env::ProxyNetworkEnv::current();
+    env.validate_outbound_url(base_url)
+        .map_err(InferenceError::InvalidRequest)?;
     let path = device_inference_path(target_registry_id);
     let url = format!("{}{path}", base_url.trim_end_matches('/'));
     let timestamp = unix_timestamp_seconds();
@@ -326,6 +329,7 @@ async fn attempt_stream_to_device(
         .header(HEADER_DEVICE_AUTH_VERSION, "2")
         .header(HEADER_DEVICE_BODY_SHA256, &body_sha256)
         .header(HEADER_DEVICE_SIGNATURE, &signature);
+    builder = env.apply_staging_access_headers(builder);
     if let Some(token) = bearer_token {
         builder = builder.header("authorization", format!("Bearer {token}"));
     }

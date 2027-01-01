@@ -343,14 +343,26 @@ pub fn is_loopback(base_url: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "[::1]")
 }
 
-pub fn base_url_is_allowed(base_url: &str, address: &str) -> bool {
+pub fn base_url_is_allowed_in(
+    base_url: &str,
+    address: &str,
+    env: crate::network_env::ProxyNetworkEnv,
+) -> bool {
     if base_url.contains(char::is_whitespace) || base_url.contains('#') {
         return false;
     }
-    if base_url == format!("https://{address}.proxy.ing") {
+    if base_url == format!("https://{address}.{}", env.address_domain()) {
         return true;
     }
     is_loopback(base_url) && !base_url.trim_start_matches("http://").contains('/')
+}
+
+pub fn base_url_is_allowed(base_url: &str, address: &str) -> bool {
+    base_url_is_allowed_in(
+        base_url,
+        address,
+        crate::network_env::ProxyNetworkEnv::current(),
+    )
 }
 
 #[cfg(test)]

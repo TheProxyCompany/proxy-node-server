@@ -46,6 +46,7 @@ pub struct AgentAddress {
 pub enum AddressError {
     Empty,
     NotProxyIng,
+    ProductionAddressInStaging(String),
     BadName,
     NameLength,
     BadAgent,
@@ -58,6 +59,10 @@ impl fmt::Display for AddressError {
         match self {
             Self::Empty => f.write_str("an address starts with a name"),
             Self::NotProxyIng => f.write_str("an address is name or name.proxy.ing"),
+            Self::ProductionAddressInStaging(host) => write!(
+                f,
+                "staging/QA build refuses production address {host}; use <name>.staging.proxy.ing"
+            ),
             Self::BadName => f.write_str(
                 "letters, numbers and hyphens only, not starting or ending with a hyphen",
             ),
@@ -73,6 +78,13 @@ impl std::error::Error for AddressError {}
 
 impl AgentAddress {
     pub fn parse(text: &str) -> Result<Self, AddressError> {
+        Self::parse_in(text, crate::network_env::ProxyNetworkEnv::current())
+    }
+
+    pub fn parse_in(
+        text: &str,
+        env: crate::network_env::ProxyNetworkEnv,
+    ) -> Result<Self, AddressError> {
         let lowered = text.trim().to_ascii_lowercase();
         let mut rest = lowered.as_str();
         for scheme in ["https://", "http://"] {
@@ -82,8 +94,14 @@ impl AgentAddress {
             }
         }
         let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
-        let user = match host.strip_suffix(DOMAIN).and_then(|h| h.strip_suffix('.')) {
+        let domain = env.address_domain();
+        let user = match host.strip_suffix(domain).and_then(|h| h.strip_suffix('.')) {
             Some(user) => user,
+            None if env.is_staging()
+                && (host == DOMAIN || host.ends_with(&format!(".{DOMAIN}"))) =>
+            {
+                return Err(AddressError::ProductionAddressInStaging(host.to_string()));
+            }
             None if host.contains('.') => return Err(AddressError::NotProxyIng),
             None => host,
         };
@@ -101,18 +119,26 @@ impl AgentAddress {
         self.agent.as_deref().unwrap_or(PROXY_DIRECT_AGENT_ID)
     }
 
+    pub fn host_in(&self, env: crate::network_env::ProxyNetworkEnv) -> String {
+        format!("{}.{}", self.user, env.address_domain())
+    }
+
     pub fn host(&self) -> String {
-        format!("{}.{DOMAIN}", self.user)
+        self.host_in(crate::network_env::ProxyNetworkEnv::current())
+    }
+
+    pub fn origin_in(&self, env: crate::network_env::ProxyNetworkEnv) -> String {
+        format!("https://{}", self.host_in(env))
     }
 
     pub fn origin(&self) -> String {
-        format!("https://{}", self.host())
+        self.origin_in(crate::network_env::ProxyNetworkEnv::current())
     }
 }
 
 impl fmt::Display for AgentAddress {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}.{DOMAIN}", self.user)?;
+        write!(f, "{}", self.host())?;
         if let Some(agent) = &self.agent {
             write!(f, "/{agent}")?;
         }
@@ -173,8 +199,12 @@ fn is_agent_id(id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 
-pub fn host_of_user(user: &str) -> Option<String> {
+pub fn host_of_user_in(user: &str, env: crate::network_env::ProxyNetworkEnv) -> Option<String> {
     normalize_user(user)
         .ok()
-        .map(|user| format!("{user}.{DOMAIN}"))
+        .map(|user| format!("{user}.{}", env.address_domain()))
+}
+
+pub fn host_of_user(user: &str) -> Option<String> {
+    host_of_user_in(user, crate::network_env::ProxyNetworkEnv::current())
 }

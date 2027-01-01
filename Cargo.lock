@@ -4606,3 +4606,19 @@ checksum = "6eb1cee40a2340f6da285a47e41ff72a40a3a62b23ded56a1612683014489165"
 dependencies = [
  "zune-core",
 ]
+
+[[patch.unused]]
+name = "trellis"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "pane"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "grand-central"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "orchard-rs"
+version = "2026.6.2"

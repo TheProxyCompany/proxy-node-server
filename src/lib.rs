@@ -4,6 +4,7 @@
 //! replication engine with pluggable stores.
 
 pub mod address;
+pub mod network_env;
 pub mod chat_import;
 #[cfg(feature = "discovery")]
 pub mod discovery;
@@ -36,6 +37,7 @@ pub use error::{DurabilityError, HlcError, IdentityError, NodeError, OpError, Re
 pub use file_store::{FileMutation, FileStoreOp, RowAuthority, sha256_hex, should_emit_sweep_file};
 pub use hlc::{DEFAULT_MAX_DELTA, Hlc, NodeClock};
 pub use identity::{DeviceId, DeviceIdentity};
+pub use network_env::ProxyNetworkEnv;
 pub use kv::{KvOp, KvStore};
 pub use log::{
     LogSource, OpLog, RelayLogEntry, RelayLogPage, RelayStreamState, apply_range, replay,

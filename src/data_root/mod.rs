@@ -118,7 +118,7 @@ impl OnboardingConfig {
 }
 
 pub fn default_sync_base_url() -> String {
-    "https://api.theproxycompany.com".to_string()
+    crate::network_env::ProxyNetworkEnv::current().api_base_url()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
