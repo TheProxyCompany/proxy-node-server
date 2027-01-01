@@ -2,6 +2,8 @@
 //! resume pagination, reset validation, head-window preview, store sweeps, and
 //! [`MeshPullSocket`].
 
+mod catchup;
+
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 
