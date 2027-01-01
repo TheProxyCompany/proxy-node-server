@@ -9,6 +9,7 @@ pub struct WorktreeEntry {
 }
 
 pub fn list_worktrees(project_root: &Path) -> Result<Vec<WorktreeEntry>, String> {
+    super::super::access::check_root(project_root, "git")?;
     let output = git_output(project_root, &["worktree", "list", "--porcelain", "-z"])?;
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).into_owned());
@@ -65,22 +66,12 @@ pub fn remove_worktree(project_root: &Path, worktree_path: &Path) -> Result<(), 
 }
 
 pub fn free_disk_gb(path: &Path) -> Option<f64> {
-    let output = Command::new("df")
-        .arg("-Pk")
-        .arg(path)
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stats = std::mem::MaybeUninit::uninit();
+    if unsafe { libc::statvfs(name.as_ptr(), stats.as_mut_ptr()) } != 0 {
         return None;
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let available_kb: f64 = stdout
-        .lines()
-        .nth(1)?
-        .split_whitespace()
-        .nth(3)?
-        .parse()
-        .ok()?;
-    Some(available_kb / (1024.0 * 1024.0))
+    let stats = unsafe { stats.assume_init() };
+    Some(stats.f_bavail as f64 * stats.f_frsize as f64 / 1073741824.0)
 }

@@ -16,9 +16,10 @@ pub use probe::{
 };
 
 mod runner;
-pub use runner::with_deadline;
+pub use runner::{capture, with_deadline};
+pub(super) use runner::{capture_until, deadline};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::Duration;
 
 pub const REMOTE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -376,7 +377,7 @@ pub fn clear_stale_index_locks(path: &Path, min_age: Duration) {
             &format!("+{minutes}"),
             "-delete",
         ]);
-        let _ = runner::capture(find, Duration::from_secs(15));
+        let _ = capture(&mut find, Duration::from_secs(15));
     }
 }
 

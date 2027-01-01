@@ -19,6 +19,9 @@ pub struct RecycleOutcome {
 
 /// Cloud sync can duplicate a loose ref as `main 2`, breaking the next fetch.
 pub fn prune_invalid_worktree_refs(path: &Path) {
+    if super::access::check_root(path, "git").is_err() {
+        return;
+    }
     let Ok(output) = git::git_output(
         path,
         &[
@@ -38,6 +41,12 @@ pub fn prune_invalid_worktree_refs(path: &Path) {
         return;
     };
     if !output.status.success() {
+        return;
+    }
+    if [common, local]
+        .iter()
+        .any(|dir| super::access::check_root(Path::new(dir), "folder").is_err())
+    {
         return;
     }
     let mut pruned = prune_invalid_refs_in_git_dir(Path::new(local));
