@@ -323,9 +323,6 @@ impl AgentHost {
             return Err(HostError::Busy);
         }
         let spec = agent.spec.lock().unwrap().clone();
-        if agent.log.lock().unwrap().stop_reason.is_some() {
-            publish(agent, json!({"type":"host_resumed"}))?;
-        }
         *agent.readiness.lock().unwrap() = None;
         let child = match spawn(&spec) {
             Ok(child) => child,
@@ -337,7 +334,22 @@ impl AgentHost {
                 return Err(error);
             }
         };
-        self.supervise_instance(agent, child, &mut process, None);
+        let generation = agent.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let relaunch = {
+            let log = agent.log.lock().unwrap();
+            log.has_launched || log.stop_reason.is_some() || log.terminal_stop.is_some()
+        };
+        if relaunch
+            && let Err(error) = publish(
+                agent,
+                json!({"type":"host_resumed","generation":generation}),
+            )
+        {
+            let mut child = child;
+            let _ = child.start_kill();
+            return Err(error);
+        }
+        self.supervise_instance(agent, child, &mut process, None, generation);
         Ok(())
     }
 
@@ -347,8 +359,8 @@ impl AgentHost {
         child: Child,
         process: &mut ProcessState,
         shutdown: Option<ShutdownMode>,
+        generation: u64,
     ) {
-        let generation = agent.generation.fetch_add(1, Ordering::SeqCst) + 1;
         agent.mark_starting(child.id().unwrap_or(0));
         let (stop_tx, stopped) = watch::channel(None);
         if shutdown.is_some() {

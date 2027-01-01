@@ -139,8 +139,8 @@ impl AgentHost {
 
     pub fn subscribe(&self, id: &str, after_sequence: u64) -> Result<EventSubscription, HostError> {
         let agent = self.agent(id)?;
-        let updates = agent.updates.subscribe();
         let log = agent.log.lock().unwrap();
+        let updates = agent.updates.subscribe();
         let effective_after = if after_sequence > log.sequence {
             tracing::warn!(
                 agent_id = id,
@@ -152,6 +152,7 @@ impl AgentHost {
         } else {
             after_sequence
         };
+        let initial_stop = log.terminal_stop.clone();
         let mut reader = BufReader::new(File::open(&agent.log_path)?);
         if effective_after == log.sequence {
             reader.seek(SeekFrom::End(0))?;
@@ -164,6 +165,7 @@ impl AgentHost {
             updates,
             reader,
             after_sequence: effective_after,
+            initial_stop,
         })
     }
 
@@ -189,11 +191,11 @@ impl AgentHost {
         id: &str,
         base_input_id: &str,
     ) -> Result<String, HostError> {
-        self.agent(id)?
-            .log
-            .lock()
-            .unwrap()
-            .resolve_retryable_input_id(base_input_id)
+        let agent = self.agent(id)?;
+        let state_dir = agent.spec.lock().unwrap().state_dir.clone();
+        let log = agent.log.lock().unwrap();
+        input_state::check_dispatch_authority(&state_dir, base_input_id)?;
+        log.resolve_retryable_input_id(base_input_id)
     }
 
     pub fn resolve_spent_input_id(
@@ -203,12 +205,9 @@ impl AgentHost {
     ) -> Result<String, HostError> {
         let agent = self.agent(id)?;
         let state_dir = agent.spec.lock().unwrap().state_dir.clone();
-
-        agent
-            .log
-            .lock()
-            .unwrap()
-            .resolve_spent_input_id(base_input_id, &state_dir)
+        let log = agent.log.lock().unwrap();
+        input_state::check_dispatch_authority(&state_dir, base_input_id)?;
+        log.resolve_spent_input_id(base_input_id, &state_dir)
     }
 
     pub fn has_recorded_input_start(&self, id: &str, input_id: &str) -> Result<bool, HostError> {

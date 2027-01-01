@@ -169,6 +169,10 @@ pub(super) async fn supervise(
                     }
                     break;
                 }
+                let _ = publish(
+                    &agent,
+                    json!({"type":"host_resumed","generation":generation}),
+                );
                 agent.mark_starting(child.id().unwrap_or(0));
             }
             Err(_) => {
