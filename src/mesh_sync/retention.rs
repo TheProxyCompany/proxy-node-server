@@ -125,7 +125,7 @@ pub fn compact_oplog_cycle_step(
 
     const CHUNK_PAUSE: Duration = Duration::from_millis(10);
     const PASS_BUDGET: Duration = Duration::from_secs(30);
-    const INCREMENTAL_VACUUM_PAGES: usize = 4_096;
+    const INCREMENTAL_VACUUM_PAGES: usize = 512;
     let started = std::time::Instant::now();
     let deadline = started + PASS_BUDGET;
 
