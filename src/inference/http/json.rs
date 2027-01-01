@@ -120,11 +120,11 @@ pub fn stream_error_kind(error: &BackendError) -> &'static str {
         BackendError::Status(status, _) if *status == StatusCode::TOO_MANY_REQUESTS => {
             "rate_limit_error"
         }
-        BackendError::Status(status, _)
-            if *status == StatusCode::UNAUTHORIZED || *status == StatusCode::FORBIDDEN =>
-        {
+        BackendError::GatewayBlocked(_) => "gateway_blocked",
+        BackendError::Status(status, _) if *status == StatusCode::UNAUTHORIZED => {
             "authentication_error"
         }
+        BackendError::Status(status, _) if *status == StatusCode::FORBIDDEN => "permission_error",
         BackendError::InvalidModel(_) | BackendError::InvalidRequest(_) => "invalid_request_error",
         BackendError::Status(status, _) if status.is_client_error() => "invalid_request_error",
         BackendError::ModelFailed(_)

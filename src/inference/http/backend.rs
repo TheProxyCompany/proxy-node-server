@@ -61,6 +61,9 @@ pub enum BackendError {
     Internal(String),
     #[error("{1}")]
     Status(StatusCode, String),
+    /// A gateway or firewall blocked the request before it reached a provider.
+    #[error("Blocked by gateway firewall: {0}")]
+    GatewayBlocked(String),
     /// A route plan's last error, with every route that failed on the way in the order tried.
     #[error("{0}")]
     Routed(Box<BackendError>, Vec<RouteFailure>),
@@ -74,6 +77,7 @@ impl BackendError {
             Self::BackendUnavailable(_) => StatusCode::BAD_GATEWAY,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Self::Status(status, _) => *status,
+            Self::GatewayBlocked(_) => StatusCode::FORBIDDEN,
             Self::Routed(error, _) => error.status_code(),
         }
     }
@@ -106,6 +110,9 @@ impl From<RouteError> for BackendError {
 
 impl From<InferenceError> for BackendError {
     fn from(err: InferenceError) -> Self {
+        if let InferenceError::GatewayBlocked { message } = err {
+            return Self::GatewayBlocked(message);
+        }
         if let Some(status) = err
             .status_code()
             .and_then(|code| StatusCode::from_u16(code).ok())
