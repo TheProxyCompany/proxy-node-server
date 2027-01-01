@@ -2,6 +2,7 @@
 //! byte-bounded replay, natural-key twin resolution, op emission, retention, and
 //! `.proxy.ing` presence probing.
 
+pub(crate) mod conversation_image;
 pub mod emit;
 pub mod natural_keys;
 pub mod op;
