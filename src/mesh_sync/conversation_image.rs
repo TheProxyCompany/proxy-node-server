@@ -195,6 +195,9 @@ fn initial_images(
     let mut entries = history.query(params![id, exclude.as_bytes().as_slice()])?;
     while let Some(entry) = entries.next()? {
         let signed = crate::SignedOp::from_bytes(&entry.get::<_, Vec<u8>>(0)?)?;
+        if signed.body.payload.is_empty() {
+            continue;
+        }
         let decoded = ProxyDbOp::decode(&signed.body.payload)?;
         let resolved = if entry.get::<_, i64>(1)? == super::ORIGIN_REMOTE
             && matches!(decoded.mutation, Mutation::Upsert { .. })
@@ -208,7 +211,9 @@ fn initial_images(
             &resolved.as_ref().unwrap_or(&decoded).mutation,
         );
     }
-    if let Some((stamp, payload)) = head {
+    if let Some((stamp, payload)) = head
+        && !payload.is_empty()
+    {
         state.include(stamp, &ProxyDbOp::decode(&payload)?.mutation);
     }
     Ok(state)

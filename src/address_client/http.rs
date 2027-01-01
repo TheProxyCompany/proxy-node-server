@@ -13,8 +13,11 @@ use sha2::{Digest, Sha256};
 use super::*;
 use crate::identity::encode_hex;
 
+const ADDRESS_CLIENT_USER_AGENT: &str = "Proxy/1.0 (address-client)";
+
 fn http() -> Result<reqwest::Client, ClientError> {
     reqwest::Client::builder()
+        .user_agent(ADDRESS_CLIENT_USER_AGENT)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(60))
         .build()
@@ -43,10 +46,18 @@ fn no_answer(error: reqwest::Error) -> ClientError {
 }
 
 async fn send(builder: reqwest::RequestBuilder) -> Result<(u16, String), ClientError> {
+    let (status, _, body) = send_with_headers(builder).await?;
+    Ok((status, body))
+}
+
+async fn send_with_headers(
+    builder: reqwest::RequestBuilder,
+) -> Result<(u16, reqwest::header::HeaderMap, String), ClientError> {
     let response = builder.send().await.map_err(no_answer)?;
     let status = response.status().as_u16();
+    let headers = response.headers().clone();
     let body = response.text().await.map_err(no_answer)?;
-    Ok((status, body))
+    Ok((status, headers, body))
 }
 
 fn parse_json(body: &str) -> Result<Value, ClientError> {
@@ -59,6 +70,28 @@ fn refused(status: u16, body: &str) -> ClientError {
         status,
         body: body.chars().take(READ_AT_MOST).collect(),
     }
+}
+
+fn is_revoked_header(headers: &reqwest::header::HeaderMap) -> bool {
+    headers
+        .get(super::TOKEN_REVOKED_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim() == "1")
+}
+
+fn client_data_with_headers(
+    status: u16,
+    headers: &reqwest::header::HeaderMap,
+    body: &str,
+) -> Result<Value, ClientError> {
+    if status == 401 {
+        return Err(if is_revoked_header(headers) {
+            ClientError::Revoked
+        } else {
+            ClientError::Unauthorized
+        });
+    }
+    client_data(status, body)
 }
 
 fn client_data(status: u16, body: &str) -> Result<Value, ClientError> {
@@ -264,11 +297,13 @@ pub async fn revoke(base_url: &str, token: &str) -> Result<(), ClientError> {
 }
 
 mod messages;
-pub use messages::{create_thread, send_message, send_passive_message};
+pub use messages::{
+    PassiveMessageRequest, ThreadCreateRequest, create_thread, send_message, send_passive_message,
+};
 
 pub async fn queue_idle(base_url: &str, token: &str, thread_id: &str) -> Result<bool, ClientError> {
     let encoded = utf8_percent_encode(thread_id, UNRESERVED);
-    let (status, body) = send(bearer(
+    let (status, headers, body) = send_with_headers(bearer(
         request(
             reqwest::Method::GET,
             base_url,
@@ -277,7 +312,7 @@ pub async fn queue_idle(base_url: &str, token: &str, thread_id: &str) -> Result<
         token,
     ))
     .await?;
-    Ok(client_data(status, &body)?
+    Ok(client_data_with_headers(status, &headers, &body)?
         .get("idle")
         .and_then(Value::as_bool)
         .unwrap_or(false))
@@ -293,8 +328,9 @@ pub async fn messages_page_after(
     let encoded = utf8_percent_encode(thread_id, UNRESERVED);
     let path = format!("/client/v1/threads/{encoded}/messages?after={after}&limit=500");
     let builder = request(reqwest::Method::GET, base_url, &path)?;
-    let (status, body) = send(bearer(builder.query(&[("after_id", after_id)]), token)).await?;
-    serde_json::from_value(client_data(status, &body)?)
+    let (status, headers, body) =
+        send_with_headers(bearer(builder.query(&[("after_id", after_id)]), token)).await?;
+    serde_json::from_value(client_data_with_headers(status, &headers, &body)?)
         .map_err(|error| ClientError::Transport(format!("unreadable message page: {error}")))
 }
 
@@ -344,7 +380,11 @@ pub async fn agent_avatar(
     .map_err(no_answer)?;
     let status = response.status().as_u16();
     if status == 401 {
-        return Err(ClientError::Unauthorized);
+        return Err(if is_revoked_header(response.headers()) {
+            ClientError::Revoked
+        } else {
+            ClientError::Unauthorized
+        });
     }
     if matches!(status, 403 | 404) {
         return Ok(None);
