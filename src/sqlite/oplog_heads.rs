@@ -161,7 +161,7 @@ pub fn demote_head(conn: &rusqlite::Connection, op_id: &OpId) -> Result<(), GCEr
     let replacement: Option<(i64, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)> = conn
         .prepare_cached(
             "SELECT hlc, device_id, op_id, payload, envelope
-             FROM oplog_db.oplog INDEXED BY idx_oplog_lww
+             FROM oplog_db.oplog
              WHERE store_id = ?1 AND table_name = ?2 AND row_pk = ?3 AND applied = 1
              ORDER BY hlc DESC, device_id DESC, op_id DESC
              LIMIT 1",

@@ -1,7 +1,6 @@
 //! Git access for the worksite engine. This module (and its submodules) is the
 //! only place that names `worktrunk::`.
 
-mod command;
 mod external;
 mod locks;
 mod probe;
@@ -16,7 +15,8 @@ pub use probe::{
     submodule_branch, submodule_paths,
 };
 
-use command::run_git;
+mod runner;
+pub use runner::with_deadline;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -34,17 +34,34 @@ pub(crate) fn safe_relative_file(path: &str) -> bool {
             .all(|component| matches!(component, Component::Normal(_) | Component::CurDir))
 }
 
+fn git_subcommand<'a>(args: &'a [&str]) -> Option<&'a str> {
+    let mut index = 0;
+    while let Some(&arg) = args.get(index) {
+        if matches!(
+            arg,
+            "-c" | "-C" | "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix"
+        ) {
+            index += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            index += 1;
+            continue;
+        }
+        return Some(arg);
+    }
+    None
+}
+
 pub(crate) fn git_output(cwd: &Path, args: &[&str]) -> Result<std::process::Output, String> {
-    let timeout = match args.first().copied() {
-        Some("fetch") => REMOTE_TIMEOUT,
-        Some(
-            "config" | "status" | "rev-list" | "rev-parse" | "merge-base" | "log" | "symbolic-ref"
-            | "branch" | "cat-file" | "show-ref" | "for-each-ref",
-        ) => Duration::from_secs(15),
-        Some("submodule") if args.get(1) == Some(&"status") => Duration::from_secs(15),
-        _ => PUSH_TIMEOUT,
+    let timeout = match git_subcommand(args) {
+        Some("fetch" | "clone" | "submodule" | "push") => Duration::from_secs(180),
+        Some("status" | "rev-parse" | "config" | "symbolic-ref" | "rev-list" | "for-each-ref") => {
+            Duration::from_secs(15)
+        }
+        _ => Duration::from_secs(60),
     };
-    run_git(cwd, args, timeout, false, true).map_err(|e| format!("git {}: {e}", args.join(" ")))
+    runner::run(cwd, args, timeout, false).map_err(|e| format!("git {}: {e}", args.join(" ")))
 }
 
 pub fn git(cwd: &Path, args: &[&str]) -> Result<String, String> {
@@ -93,46 +110,42 @@ pub fn git_quiet(cwd: &Path, args: &[&str]) {
     let _ = git(cwd, args);
 }
 
-pub fn fetch_base_ref(cwd: &Path, base_ref: &str) {
-    git_quiet(cwd, &["fetch", "origin", "main"]);
+/// Prune invalid whitespace refs and reflogs in both Git stores before fetching.
+pub fn fetch_base_ref(cwd: &Path, base_ref: &str) -> bool {
     let trimmed = base_ref.trim();
-    if trimmed.is_empty() || trimmed == "origin/main" || trimmed == "main" || trimmed == "HEAD" {
-        return;
+    if trimmed == "origin/" {
+        return false;
     }
-    if let Some(branch) = trimmed.strip_prefix("origin/") {
-        if !branch.is_empty() {
-            git_quiet(
-                cwd,
-                &[
-                    "fetch",
-                    "--no-tags",
-                    "origin",
-                    &format!("+refs/heads/{branch}:refs/remotes/origin/{branch}"),
-                ],
-            );
-        }
-        return;
-    }
-    if trimmed.starts_with("refs/pull/") || trimmed.starts_with("refs/tags/") {
-        git_quiet(
-            cwd,
-            &[
-                "fetch",
-                "--no-tags",
-                "origin",
-                &format!("+{trimmed}:{trimmed}"),
-            ],
-        );
-        return;
-    }
-    if git(
+    super::recycle::prune_invalid_worktree_refs(cwd);
+    let main = git(
         cwd,
-        &["rev-parse", "--verify", &format!("{trimmed}^{{commit}}")],
+        &[
+            "fetch",
+            "origin",
+            "+refs/heads/main:refs/remotes/origin/main",
+        ],
     )
-    .is_err()
-    {
-        git_quiet(cwd, &["fetch", "--no-tags", "origin", trimmed]);
-    }
+    .is_ok();
+    let resolves = || {
+        git(
+            cwd,
+            &["rev-parse", "--verify", &format!("{trimmed}^{{commit}}")],
+        )
+        .is_ok()
+    };
+    let refspec = match trimmed {
+        "" | "origin/main" => return main,
+        "main" | "HEAD" => return main && resolves(),
+        name if name.starts_with("origin/") => {
+            format!("+refs/heads/{}:refs/remotes/{name}", &name[7..])
+        }
+        name if name.starts_with("refs/pull/") || name.starts_with("refs/tags/") => {
+            format!("+{name}:{name}")
+        }
+        _ if resolves() => return true,
+        name => name.to_owned(),
+    };
+    git(cwd, &["fetch", "--no-tags", "origin", &refspec]).is_ok() && resolves()
 }
 
 pub enum TimedGitOutcome {
@@ -147,7 +160,7 @@ pub fn git_timed(
     timeout: Duration,
     lower_priority: bool,
 ) -> TimedGitOutcome {
-    match run_git(cwd, args, timeout, lower_priority, false) {
+    match runner::run(cwd, args, timeout, lower_priority) {
         Ok(output) if output.status.success() => TimedGitOutcome::Success,
         Ok(output) => TimedGitOutcome::Failed(format!(
             "git {} failed: {}",
@@ -167,7 +180,7 @@ pub fn git_timed(
 }
 
 pub fn git_bounded(cwd: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
-    let output = run_git(cwd, args, timeout, false, true)
+    let output = runner::run(cwd, args, timeout, false)
         .map_err(|e| format!("git {}: {e}", args.join(" ")))?;
     checked_output(args, output)
 }
@@ -281,6 +294,7 @@ pub fn update_submodules(
                 tracing::warn!(path = %repo.display(), %error, "submodule update failed; retrying once");
             }
             TimedGitOutcome::TimedOut if attempt == 1 => {
+                clear_stale_index_locks(repo, timeout);
                 tracing::warn!(path = %repo.display(), "submodule update timed out; retrying once");
             }
             TimedGitOutcome::Failed(error) => return Err(error),
@@ -381,20 +395,17 @@ pub fn clear_stale_index_locks(path: &Path, min_age: Duration) {
     }
     let minutes = min_age.as_secs().div_ceil(60).max(1).to_string();
     for root in roots {
-        let _ = Command::new("find")
-            .arg(&root)
-            .args([
-                "-name",
-                "index.lock",
-                "-type",
-                "f",
-                "-mmin",
-                &format!("+{minutes}"),
-                "-delete",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let mut find = Command::new("find");
+        find.arg(&root).args([
+            "-name",
+            "index.lock",
+            "-type",
+            "f",
+            "-mmin",
+            &format!("+{minutes}"),
+            "-delete",
+        ]);
+        let _ = runner::capture(find, Duration::from_secs(15));
     }
 }
 

@@ -111,15 +111,25 @@ fn tunnel_grant(principal: Option<&TunnelPrincipal>) -> ToolGrant {
     }
 }
 
-fn requested_grant(requested_policy: Option<&str>) -> ToolGrant {
-    match requested_policy {
+pub(super) fn requested_grant_from_headers(headers: &HeaderMap) -> ToolGrant {
+    let mut values = headers.get_all(POLICY_HEADER).iter();
+    let Some(first) = values.next() else {
+        return ToolGrant::Full;
+    };
+    if values.next().is_some() {
+        tracing::warn!("Duplicate MCP tool policy header; denying tools");
+        return ToolGrant::Nothing;
+    }
+    match first.to_str().ok().map(str::trim) {
         Some(HARNESS_TOOL_POLICY_SEAT) => ToolGrant::Seat,
         Some(HARNESS_TOOL_POLICY_WRITER) => ToolGrant::Writer,
-        Some(policy) => {
-            tracing::debug!(policy, "MCP tool policy header not recognized; ignoring it");
-            ToolGrant::Full
+        other => {
+            tracing::warn!(
+                policy = ?other,
+                "MCP tool policy header not recognized; denying tools"
+            );
+            ToolGrant::Nothing
         }
-        None => ToolGrant::Full,
     }
 }
 
@@ -131,7 +141,7 @@ pub(super) async fn caller_grant(
     state: &Arc<McpServerState>,
     tunnel_principal: Option<&TunnelPrincipal>,
     participant_id: Option<&str>,
-    requested_policy: Option<&str>,
+    requested: ToolGrant,
 ) -> ToolGrant {
     let participant = match participant_id {
         Some(participant_id) => {
@@ -146,11 +156,7 @@ pub(super) async fn caller_grant(
         }
         None => ToolGrant::Full,
     };
-    combined_grant(
-        tunnel_grant(tunnel_principal),
-        participant,
-        requested_grant(requested_policy),
-    )
+    combined_grant(tunnel_grant(tunnel_principal), participant, requested)
 }
 
 pub(super) async fn resolve_participant_from_agent(
@@ -179,12 +185,24 @@ pub(super) async fn resolve_participant_from_agent(
     }
 }
 
-pub(super) fn tool_caller(address: Option<AddressCaller>, grant: ToolGrant) -> ToolCaller {
+pub(super) fn tool_caller(
+    address: Option<AddressCaller>,
+    grant: ToolGrant,
+    agent_id: Option<&str>,
+    participant_id: Option<&str>,
+    allows_unattributed_owner: bool,
+) -> ToolCaller {
     match address {
         Some(address) => ToolCaller::Address {
             owner_proven: address.owner_proven,
         },
-        None if grant != ToolGrant::Full => ToolCaller::Agent,
+        None if !allows_unattributed_owner
+            || grant != ToolGrant::Full
+            || agent_id.is_some()
+            || participant_id.is_some() =>
+        {
+            ToolCaller::Agent
+        }
         None => ToolCaller::Owner,
     }
 }

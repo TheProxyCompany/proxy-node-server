@@ -210,6 +210,18 @@ pub(super) struct ProcessState {
     pub(super) finished: Option<oneshot::Receiver<()>>,
 }
 
+impl ProcessState {
+    async fn wait_for_supervisor(&mut self) -> bool {
+        // Cancellation must leave the exit fence available to the next waiter.
+        let Some(finished) = self.finished.as_mut() else {
+            return false;
+        };
+        let _ = finished.await;
+        self.finished = None;
+        true
+    }
+}
+
 type Acknowledgements = HashMap<String, Vec<oneshot::Sender<Result<Value, String>>>>;
 
 pub use event_log::{CleanupReceiptState, clears_host_stop, host_stop_message};
@@ -229,6 +241,7 @@ pub(super) struct Agent {
     creator: Option<String>,
     pub(super) spec: Mutex<AgentSpec>,
     pub(super) process: AsyncMutex<ProcessState>,
+    pub(super) unreaped: AsyncMutex<Option<Child>>,
     pub(super) generation: AtomicU64,
     pub(super) retired: AtomicBool,
     pub(super) shutdown_confirmed: AtomicU8,

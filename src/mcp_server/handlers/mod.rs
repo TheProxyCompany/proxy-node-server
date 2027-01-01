@@ -21,9 +21,9 @@ use super::rpc::{
 };
 pub(super) use auth::store_session_participant;
 use auth::{
-    POLICY_HEADER, caller_grant, clamp_supported_protocol_version, header_string,
-    log_request_metadata, lookup_session_participant, mint_session_id,
-    request_session_id_from_headers, resolve_participant_from_agent, tool_caller,
+    caller_grant, clamp_supported_protocol_version, header_string, log_request_metadata,
+    lookup_session_participant, mint_session_id, request_session_id_from_headers,
+    requested_grant_from_headers, resolve_participant_from_agent, tool_caller,
 };
 pub use sse::{get_message_handler, sse_handler};
 
@@ -133,7 +133,7 @@ pub async fn message_handler(
 
     let agent_id_from_header = header_string(req.headers(), "X-Proxy-Agent-Id");
     let participant_id_from_header = header_string(req.headers(), "X-Proxy-Participant-Id");
-    let requested_policy = header_string(req.headers(), POLICY_HEADER);
+    let requested_grant = requested_grant_from_headers(req.headers());
     let tunnel_principal = req.extensions().get::<TunnelPrincipal>().cloned();
     let device_id = req
         .extensions()
@@ -282,10 +282,16 @@ pub async fn message_handler(
         &state,
         tunnel_principal.as_ref(),
         participant_id.as_deref(),
-        requested_policy.as_deref(),
+        requested_grant,
     )
     .await;
-    let caller = tool_caller(address_caller, grant);
+    let caller = tool_caller(
+        address_caller,
+        grant,
+        agent_id.as_deref(),
+        participant_id.as_deref(),
+        state.surface.allows_unattributed_owner(),
+    );
 
     let response = handle_request(
         &state,

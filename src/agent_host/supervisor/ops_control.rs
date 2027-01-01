@@ -141,6 +141,10 @@ pub struct EventSubscription {
 }
 
 impl EventSubscription {
+    pub fn after_sequence(&self) -> u64 {
+        self.after_sequence
+    }
+
     pub fn latest_sequence(&self) -> u64 {
         *self.updates.borrow()
     }
@@ -301,16 +305,46 @@ impl Agent {
     }
 
     pub(super) async fn write(&self, wire: &Value) -> Result<(), HostError> {
+        self.write_with_options(wire, true, None).await
+    }
+
+    pub(super) async fn write_to_running(
+        &self,
+        wire: &Value,
+        expected_generation: u64,
+        expected_pid: u32,
+    ) -> Result<(), HostError> {
+        self.write_with_options(wire, false, Some((expected_generation, expected_pid)))
+            .await
+    }
+
+    async fn write_with_options(
+        &self,
+        wire: &Value,
+        wait_for_pipe: bool,
+        expected_instance: Option<(u64, u32)>,
+    ) -> Result<(), HostError> {
         self.check_active()?;
         let bytes = format!("{wire}\n").into_bytes();
         let mut written = 0;
-        match tokio::time::timeout(Duration::from_secs(10), async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        match tokio::time::timeout_at(deadline, async {
             loop {
                 let mut stdin = self.stdin.lock().await;
                 if self.retired.load(Ordering::SeqCst) {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::BrokenPipe,
                         "agent handle is retired",
+                    ));
+                }
+                if let Some((expected_generation, expected_pid)) = expected_instance
+                    && (self.generation.load(Ordering::SeqCst) != expected_generation
+                        || self.pid.load(Ordering::SeqCst) != expected_pid
+                        || expected_pid == 0)
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "agent instance changed before write",
                     ));
                 }
                 if let Some(stdin) = stdin.as_mut() {
@@ -323,6 +357,12 @@ impl Agent {
                     }
                     stdin.flush().await?;
                     return Ok::<_, std::io::Error>(());
+                }
+                if !wait_for_pipe {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "agent stdin is not connected",
+                    ));
                 }
                 drop(stdin);
                 tokio::time::sleep(Duration::from_millis(10)).await;

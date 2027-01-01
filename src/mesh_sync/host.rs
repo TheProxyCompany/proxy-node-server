@@ -45,6 +45,14 @@ impl PartyTargetSpec for (String, String) {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceAdmissionState {
+    pub trusted: bool,
+    pub is_local: bool,
+    pub public_key: Option<Vec<u8>>,
+    pub trust_source: Option<String>,
+}
+
 pub trait MeshDbHost {
     fn sqlite_conn(&self) -> &rusqlite::Connection;
     fn data_dir(&self) -> &Path;
@@ -78,6 +86,11 @@ pub trait MeshDbHost {
         })
     }
 
+    /// Returns the current row only if the device has no retirement tombstone.
+    fn device_admission_state(
+        &self,
+        device_hex: &str,
+    ) -> Result<Option<DeviceAdmissionState>, SqliteError>;
     fn device_key_is_trusted(&self, device_hex: &str) -> Result<bool, SqliteError>;
     fn device_is_retired(&self, device_hex: &str) -> Result<bool, SqliteError>;
     fn agent_id_for_device(&self, device_hex: &str) -> Result<Option<String>, SqliteError>;
