@@ -1,4 +1,4 @@
-//! External worktree synchronization and safe deletion via Worktrunk.
+//! External worktree synchronization and safe deletion.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -64,72 +64,43 @@ const EXTERNAL_FETCH_TIMEOUT: Duration = Duration::from_secs(120);
 const EXTERNAL_SUBMODULE_TIMEOUT: Duration = Duration::from_secs(600);
 static EXTERNAL_LIFECYCLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn open_registered_worktree(
-    path: &Path,
-) -> Result<worktrunk::git::Repository, WorktreeLifecycleError> {
-    let repo = worktrunk::git::Repository::at(path).map_err(|error| {
-        WorktreeLifecycleError::unavailable(format!(
-            "Could not open the worktree repository: {error}"
-        ))
-    })?;
-    let registered = repo.worktree_at_path(path).map_err(|error| {
-        WorktreeLifecycleError::unavailable(format!(
-            "Could not read the worktree registry: {error}"
-        ))
-    })?;
-    if registered.is_none() {
+fn open_registered_worktree(path: &Path) -> Result<PathBuf, WorktreeLifecycleError> {
+    let trees = super::list_worktrees(path).map_err(WorktreeLifecycleError::unavailable)?;
+    if !trees
+        .iter()
+        .any(|tree| external_sync::same_path(&tree.path, path))
+    {
         return Err(WorktreeLifecycleError::conflict(
             "Git no longer recognizes this folder as a worktree.",
         ));
     }
-    Ok(repo)
+    Ok(trees.into_iter().next().unwrap().path)
 }
 
 pub fn registered_worktree(path: &Path) -> Result<bool, String> {
-    let repo = worktrunk::git::Repository::at(path)
-        .map_err(|error| format!("open repository {}: {error}", path.display()))?;
-    repo.worktree_at_path(path)
-        .map(|worktree| worktree.is_some())
-        .map_err(|error| format!("read worktree registry: {error}"))
+    Ok(super::list_worktrees(path)?
+        .iter()
+        .any(|tree| external_sync::same_path(&tree.path, path)))
 }
 
-fn run_wt_raw(
-    repo: &worktrunk::git::Repository,
-    path: &Path,
-    args: &[&str],
-) -> Result<String, WorktreeLifecycleError> {
-    repo.worktree_at(path).run_command(args).map_err(|error| {
-        WorktreeLifecycleError::unavailable(format!(
-            "Git {} failed in {}: {error}",
-            args.join(" "),
-            path.display()
-        ))
-    })
+fn run_wt_raw(path: &Path, args: &[&str]) -> Result<String, WorktreeLifecycleError> {
+    let output = super::git_output(path, args).map_err(WorktreeLifecycleError::unavailable)?;
+    if !output.status.success() {
+        return Err(WorktreeLifecycleError::unavailable(
+            String::from_utf8_lossy(&output.stderr),
+        ));
+    }
+    String::from_utf8(output.stdout).map_err(|e| WorktreeLifecycleError::unavailable(e.to_string()))
 }
 
-fn run_wt(
-    repo: &worktrunk::git::Repository,
-    path: &Path,
-    args: &[&str],
-) -> Result<String, WorktreeLifecycleError> {
-    run_wt_raw(repo, path, args).map(|output| output.trim().to_string())
+fn run_wt(path: &Path, args: &[&str]) -> Result<String, WorktreeLifecycleError> {
+    super::git(path, args).map_err(WorktreeLifecycleError::unavailable)
 }
 
-fn run_wt_ok(
-    repo: &worktrunk::git::Repository,
-    path: &Path,
-    args: &[&str],
-) -> Result<bool, WorktreeLifecycleError> {
-    repo.worktree_at(path)
-        .run_command_output(args)
-        .map(|output| output.status.success())
-        .map_err(|error| {
-            WorktreeLifecycleError::unavailable(format!(
-                "Git {} could not run in {}: {error}",
-                args.join(" "),
-                path.display()
-            ))
-        })
+fn run_wt_ok(path: &Path, args: &[&str]) -> Result<bool, WorktreeLifecycleError> {
+    super::git_output(path, args)
+        .map(|o| o.status.success())
+        .map_err(WorktreeLifecycleError::unavailable)
 }
 
 fn lifecycle_fetch(path: &Path, branch: &str) -> Result<(), WorktreeLifecycleError> {
@@ -156,34 +127,32 @@ fn lifecycle_fetch(path: &Path, branch: &str) -> Result<(), WorktreeLifecycleErr
     }
 }
 
-fn ensure_no_operation(
-    repo: &worktrunk::git::Repository,
-    path: &Path,
-    label: &str,
-) -> Result<(), WorktreeLifecycleError> {
-    let operation = repo
-        .worktree_at(path)
-        .operation_in_progress()
-        .map_err(|error| {
-            WorktreeLifecycleError::unavailable(format!(
-                "Could not inspect {label} for an unfinished Git operation: {error}"
-            ))
-        })?;
-    if let Some(operation) = operation {
-        let name: &'static str = operation.into();
-        return Err(WorktreeLifecycleError::conflict(format!(
-            "{label} has an unfinished {name} operation."
-        )));
+fn ensure_no_operation(path: &Path, label: &str) -> Result<(), WorktreeLifecycleError> {
+    let dir = PathBuf::from(run_wt(path, &["rev-parse", "--absolute-git-dir"])?);
+    for name in [
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "BISECT_LOG",
+        "rebase-merge",
+        "rebase-apply",
+        "sequencer",
+    ] {
+        if dir
+            .join(name)
+            .try_exists()
+            .map_err(|e| WorktreeLifecycleError::unavailable(e.to_string()))?
+        {
+            return Err(WorktreeLifecycleError::conflict(format!(
+                "{label} has an unfinished {name} operation."
+            )));
+        }
     }
     Ok(())
 }
 
-fn revision_count(
-    repo: &worktrunk::git::Repository,
-    path: &Path,
-    range: &str,
-) -> Result<i64, WorktreeLifecycleError> {
-    run_wt(repo, path, &["rev-list", "--count", range])?
+fn revision_count(path: &Path, range: &str) -> Result<i64, WorktreeLifecycleError> {
+    run_wt(path, &["rev-list", "--count", range])?
         .parse()
         .map_err(|error| {
             WorktreeLifecycleError::unavailable(format!(
@@ -200,12 +169,8 @@ fn nul_paths(output: &str) -> Vec<String> {
         .collect()
 }
 
-fn root_change_paths(
-    repo: &worktrunk::git::Repository,
-    path: &Path,
-) -> Result<Vec<String>, WorktreeLifecycleError> {
+fn root_change_paths(path: &Path) -> Result<Vec<String>, WorktreeLifecycleError> {
     let status = run_wt_raw(
-        repo,
         path,
         &[
             "status",
@@ -235,18 +200,9 @@ fn root_change_paths(
     Ok(paths)
 }
 
-fn stash_sha(
-    repo: &worktrunk::git::Repository,
-    path: &Path,
-) -> Result<Option<String>, WorktreeLifecycleError> {
-    let output = repo
-        .worktree_at(path)
-        .run_command_output(&["rev-parse", "-q", "--verify", "refs/stash"])
-        .map_err(|error| {
-            WorktreeLifecycleError::unavailable(format!(
-                "Could not inspect the root stash: {error}"
-            ))
-        })?;
+fn stash_sha(path: &Path) -> Result<Option<String>, WorktreeLifecycleError> {
+    let output = super::git_output(path, &["rev-parse", "-q", "--verify", "refs/stash"])
+        .map_err(WorktreeLifecycleError::unavailable)?;
     Ok(output
         .status
         .success()
@@ -255,14 +211,13 @@ fn stash_sha(
 }
 
 fn stash_root_changes(
-    repo: &worktrunk::git::Repository,
     path: &Path,
     paths: &[String],
 ) -> Result<Option<String>, WorktreeLifecycleError> {
     if paths.is_empty() {
         return Ok(None);
     }
-    let before = stash_sha(repo, path)?;
+    let before = stash_sha(path)?;
     let mut owned = vec![
         "stash".to_string(),
         "push".to_string(),
@@ -273,8 +228,8 @@ fn stash_root_changes(
     ];
     owned.extend(paths.iter().cloned());
     let args = owned.iter().map(String::as_str).collect::<Vec<_>>();
-    run_wt(repo, path, &args)?;
-    let after = stash_sha(repo, path)?;
+    run_wt(path, &args)?;
+    let after = stash_sha(path)?;
     if after.is_none() || after == before {
         return Err(WorktreeLifecycleError::conflict(
             "The root has local files that could not be protected for sync.",
@@ -283,40 +238,32 @@ fn stash_root_changes(
     Ok(after)
 }
 
-fn restore_root_stash(
-    repo: &worktrunk::git::Repository,
-    path: &Path,
-    stash: &str,
-) -> Result<(), WorktreeLifecycleError> {
-    if !run_wt_ok(repo, path, &["stash", "apply", "--index", stash])? {
+fn restore_root_stash(path: &Path, stash: &str) -> Result<(), WorktreeLifecycleError> {
+    if !run_wt_ok(path, &["stash", "apply", "--index", stash])? {
         return Err(WorktreeLifecycleError::conflict(format!(
             "The root updated, but its local files need manual conflict resolution. They remain protected in stash {stash}."
         )));
     }
-    if stash_sha(repo, path)?.as_deref() == Some(stash) {
-        run_wt(repo, path, &["stash", "drop", "stash@{0}"])?;
+    if stash_sha(path)?.as_deref() == Some(stash) {
+        run_wt(path, &["stash", "drop", "stash@{0}"])?;
     }
     Ok(())
 }
 
-fn align_external_root(
-    repo: &worktrunk::git::Repository,
-    path: &Path,
-) -> Result<bool, WorktreeLifecycleError> {
-    ensure_no_operation(repo, path, "The worktree root")?;
-    let remote = run_wt(repo, path, &["rev-parse", "origin/main^{commit}"])?;
-    let current = run_wt(repo, path, &["rev-parse", "HEAD"])?;
-    let ahead = revision_count(repo, path, "origin/main..HEAD")?;
+fn align_external_root(path: &Path) -> Result<bool, WorktreeLifecycleError> {
+    ensure_no_operation(path, "The worktree root")?;
+    let remote = run_wt(path, &["rev-parse", "origin/main^{commit}"])?;
+    let current = run_wt(path, &["rev-parse", "HEAD"])?;
+    let ahead = revision_count(path, "origin/main..HEAD")?;
     if ahead > 0 {
         return Err(WorktreeLifecycleError::conflict(format!(
             "The worktree root has {ahead} commit(s) that are not on origin/main."
         )));
     }
 
-    let changed = root_change_paths(repo, path)?;
-    let stash = stash_root_changes(repo, path, &changed)?;
+    let changed = root_change_paths(path)?;
+    let stash = stash_root_changes(path, &changed)?;
     let checkout = run_wt(
-        repo,
         path,
         &[
             "-c",
@@ -329,12 +276,12 @@ fn align_external_root(
     );
     if let Err(error) = checkout {
         if let Some(stash) = stash.as_deref() {
-            restore_root_stash(repo, path, stash)?;
+            restore_root_stash(path, stash)?;
         }
         return Err(error);
     }
     if let Some(stash) = stash.as_deref() {
-        restore_root_stash(repo, path, stash)?;
+        restore_root_stash(path, stash)?;
     }
     Ok(current != remote)
 }

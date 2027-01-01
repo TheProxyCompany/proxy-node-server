@@ -128,12 +128,16 @@ impl ProxyDbOp {
     }
 }
 
-/// SQLite identifiers are interpolated into statements (table + column names
-/// come from ops), so they must be validated: ASCII alphanumeric plus
-/// underscore, non-empty.
+/// Returns true if `ident` is a canonical lowercase ASCII SQL identifier
+/// (`[a-z_][a-z0-9_]*`, max 64 bytes). Rejecting uppercase letters prevents
+/// SQLite's case-insensitive table resolution from splitting LWW `oplog_heads`
+/// keys (for example `"PARTY_FILES"` vs `"party_files"`).
 pub fn is_valid_ident(ident: &str) -> bool {
-    !ident.is_empty()
-        && ident
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    let bytes = ident.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && (bytes[0].is_ascii_lowercase() || bytes[0] == b'_')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
 }
