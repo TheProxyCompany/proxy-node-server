@@ -96,8 +96,22 @@ impl InferenceError {
         match self {
             Self::NoCredentials(_) | Self::NoApiKeyOrCreditsAvailable(_) => "auth",
             Self::BackendUnavailable(_) => "backend_unavailable",
-            Self::ApiError { status, .. } => match status {
-                401 | 403 => "auth",
+            Self::ApiError {
+                status,
+                error_type,
+                code,
+                ..
+            } => match status {
+                401 => "auth",
+                403 => {
+                    if matches!(code.as_deref(), Some("model_not_eligible"))
+                        || matches!(error_type.as_deref(), Some("proxy_billing_error"))
+                    {
+                        "model_not_eligible"
+                    } else {
+                        "auth"
+                    }
+                }
                 402 => "insufficient_quota",
                 408 | 504 => "timeout",
                 429 => "rate_limit",
