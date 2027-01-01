@@ -111,6 +111,7 @@ fn signed_websocket_request(
     );
     let headers = request.headers_mut();
     for (name, value) in [
+        ("user-agent", "Proxy/1.0 (proxy-credits-live)"),
         ("x-proxy-username", username),
         ("x-proxy-request-id", request_id.as_str()),
         ("x-proxy-device-id", device_id),

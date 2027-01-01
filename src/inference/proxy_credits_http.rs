@@ -1,4 +1,8 @@
 use super::*;
+use rand_core::{OsRng, RngCore};
+
+const PROXY_CREDITS_USER_AGENT: &str = "Proxy/1.0 (proxy-credits)";
+const MAX_EDGE_RETRIES: u8 = 3;
 
 pub async fn request_raw(
     context: &RemoteOrchardContext<impl crate::mesh_sync::host::MeshPoolHost>,
@@ -114,6 +118,7 @@ pub(super) async fn send_signed_response(
     let body = bytes::Bytes::from(body);
     let mut billing = signer.billing_identity().await?;
     let mut refreshed = false;
+    let mut edge_retries: u8 = 0;
     for attempt in 0..8 {
         let username = &billing.username;
         let device_id = &billing.registry_device_id;
@@ -130,6 +135,7 @@ pub(super) async fn send_signed_response(
         );
         let mut builder = http
             .request(method.clone(), parsed_url.clone())
+            .header("user-agent", PROXY_CREDITS_USER_AGENT)
             .header("x-proxy-username", username)
             .header("x-proxy-request-id", request_id)
             .header("x-proxy-device-id", device_id)
@@ -153,7 +159,8 @@ pub(super) async fn send_signed_response(
             builder = builder.body(body.clone());
         }
         let response = builder.send().await?;
-        if response.status().as_u16() == 401 && !refreshed && attempt < 7 {
+        let status = response.status().as_u16();
+        if status == 401 && !refreshed && attempt < 7 {
             const LIMIT: usize = 64 * 1024;
             if response
                 .content_length()
@@ -202,7 +209,7 @@ pub(super) async fn send_signed_response(
             refreshed = true;
             continue;
         }
-        if response.status().as_u16() == 409 && attempt < 7 {
+        if status == 409 && attempt < 7 {
             let text = response.text().await.unwrap_or_default();
             // This exact response is issued before admission or dispatch. Reuse the
             // same request ID, and never retry a network error or an ambiguous paid
@@ -215,6 +222,23 @@ pub(super) async fn send_signed_response(
                 continue;
             }
             return Err(InferenceError::api_error_from_body(409, text));
+        }
+        if is_retryable_edge_status(status)
+            && edge_retries < MAX_EDGE_RETRIES
+            && attempt < 7
+            && is_cloudflare_mitigated_header(response.headers())
+        {
+            let delay_ms = edge_retry_delay_ms(edge_retries);
+            edge_retries += 1;
+            tracing::warn!(
+                status,
+                edge_retries,
+                request_id,
+                delay_ms,
+                "Retrying pre-origin Cloudflare challenge response"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            continue;
         }
         return Ok(response);
     }
@@ -265,4 +289,28 @@ fn retryable_admission_rejection(status: u16, body: &str) -> bool {
                         && error.get("code").and_then(Value::as_str)
                             == Some("billing_operation_in_progress"))
             })
+}
+
+/// Only status codes that Cloudflare emits before dispatching to the origin Worker:
+/// WAF/challenge blocks (403, 429) and pre-origin TCP/TLS/DNS failures (521-523,
+/// 525, 526, 530). Post-dispatch statuses (502, 503, 504, 520, 524) are excluded
+/// so an already-admitted paid request is never retried into a 409 conflict.
+/// A retry also requires the Cloudflare `cf-mitigated: challenge` header, which
+/// the gateway never copies from an upstream provider, so an origin response
+/// that relays an upstream 403 or 429 HTML page fails fast on the first try.
+fn is_retryable_edge_status(status: u16) -> bool {
+    matches!(status, 403 | 429 | 521 | 522 | 523 | 525 | 526 | 530)
+}
+
+fn is_cloudflare_mitigated_header(headers: &reqwest::header::HeaderMap) -> bool {
+    headers
+        .get("cf-mitigated")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.to_ascii_lowercase().contains("challenge"))
+}
+
+fn edge_retry_delay_ms(retry: u8) -> u64 {
+    let base = (250u64 << retry).min(2_000);
+    let jitter = u64::from(OsRng.next_u32()) % (base / 2 + 1);
+    base + jitter
 }
