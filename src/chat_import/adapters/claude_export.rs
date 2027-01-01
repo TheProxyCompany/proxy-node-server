@@ -1,4 +1,4 @@
-//! Anthropic Claude web and desktop export (`conversations.json`, `projects.json`, / `.zip`) adapter.
+//! Anthropic Claude web and desktop export (`conversations.json`, `projects.json`, `projects/*.json`, `.zip`) adapter.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use super::read_zip_entries;
 use crate::chat_import::{
     CLAUDE_EXPORT_ADAPTER_ID, ChatImportAdapter, ChatImportAdapterDescriptor, ChatImportSourceKind,
-    ImportedConversation, ImportedTurn, extract_value_text, file_mtime_secs, normalize_role,
+    ImportedConversation, ImportedTurn, SNIFF_HEAD_BYTES, extract_value_text, normalize_role,
     parse_timestamp_secs, read_sniff_head,
 };
 
@@ -34,136 +34,172 @@ impl ChatImportAdapter for ClaudeExportAdapter {
     }
 
     fn sniff(&self, path: &Path, head: &[u8]) -> u8 {
-        if path.is_dir() {
-            return export_files(path)
+        if path.is_dir() || head.starts_with(b"PK\x03\x04") {
+            return bundle_entries(path, true)
                 .unwrap_or_default()
                 .iter()
-                .filter_map(|file| {
-                    read_sniff_head(file)
-                        .ok()
-                        .map(|head| Self::sniff_json(&file.to_string_lossy(), &head))
-                })
+                .map(|(name, bytes)| sniff_json(name, bytes))
                 .max()
                 .unwrap_or(0);
         }
-        if head.starts_with(b"PK\x03\x04") {
-            let Ok(bytes) = fs::read(path) else {
-                return 0;
-            };
-            let Ok(entries) = read_zip_entries(&bytes, is_export_name) else {
-                return 0;
-            };
-            return entries
-                .iter()
-                .map(|(name, bytes)| Self::sniff_json(name, bytes))
-                .max()
-                .unwrap_or(0);
-        }
-        Self::sniff_json(&path.to_string_lossy(), head)
+        sniff_json(&path.to_string_lossy(), head)
     }
 
     fn parse_conversations(&self, path: &Path) -> Result<Vec<ImportedConversation>, String> {
-        let fallback_ts = file_mtime_secs(path);
-        let mut out = Vec::new();
-        if path.is_dir() {
-            let files =
-                export_files(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
-            if files.is_empty() {
-                return Err(format!(
-                    "reading {}: no conversations or projects found",
-                    path.display()
-                ));
-            }
-            for file in files {
-                let raw =
-                    fs::read(&file).map_err(|e| format!("reading {}: {e}", file.display()))?;
-                out.extend(parse_part(&file.to_string_lossy(), &raw, fallback_ts)?);
-            }
-        } else {
-            let raw = fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
-            if raw.starts_with(b"PK\x03\x04") {
-                for (name, payload) in read_zip_entries(&raw, is_export_name)? {
-                    out.extend(parse_part(&name, &payload, fallback_ts)?);
-                }
-            } else {
-                out = parse_part(&path.to_string_lossy(), &raw, fallback_ts)?;
-            }
+        let mut records = Vec::new();
+        for (name, bytes) in bundle_entries(path, false)? {
+            records.extend(parse_part(&name, &bytes)?);
         }
-        Ok(disambiguate_source_ids(out))
+        Ok(disambiguate_source_ids(records))
     }
 }
 
-impl ClaudeExportAdapter {
-    fn sniff_json(name: &str, head: &[u8]) -> u8 {
-        if looks_like_claude_conversations(head) {
-            95
-        } else if looks_like_claude_projects(head)
-            || (is_projects_name(name) && {
-                let text = String::from_utf8_lossy(head);
-                text.contains("\"name\"") || text.contains("\"title\"")
-            })
-        {
-            94
-        } else {
-            0
-        }
-    }
-}
-
-fn export_files(path: &Path) -> std::io::Result<Vec<PathBuf>> {
-    let mut files = Vec::new();
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        if is_export_name(&entry.file_name().to_string_lossy()) && entry.file_type()?.is_file() {
-            files.push(entry.path());
-        }
-    }
-    files.sort_unstable();
-    Ok(files)
-}
-
-fn parse_part(
-    name: &str,
-    raw: &[u8],
-    timestamp: u64,
-) -> Result<Vec<(ImportedConversation, String)>, String> {
-    let root: Value =
-        serde_json::from_slice(raw).map_err(|e| format!("parsing Claude export JSON: {e}"))?;
-    let conversations = export_items(&root, "conversations");
-    if conversations
-        .iter()
-        .any(|item| item["chat_messages"].is_array())
+fn sniff_json(name: &str, head: &[u8]) -> u8 {
+    let text = String::from_utf8_lossy(&head[..head.len().min(SNIFF_HEAD_BYTES)]);
+    if text.contains("\"chat_messages\"") && text.contains("\"sender\"") {
+        95
+    } else if text.contains("\"prompt_template\"")
+        || text.contains("\"is_starter_project\"")
+        || ((text.contains("\"docs\"") || text.contains("\"files\""))
+            && ["\"is_private\"", "\"creator\"", "\"uuid\""]
+                .iter()
+                .any(|k| text.contains(k)))
+        || (is_projects_name(name) && (text.contains("\"name\"") || text.contains("\"title\"")))
     {
-        Ok(parse_conversations(conversations, timestamp))
-    } else if is_projects_name(name) || looks_like_claude_projects(raw) {
-        Ok(parse_projects(export_items(&root, "projects"), timestamp))
+        94
     } else {
-        Ok(Vec::new())
+        0
     }
 }
 
-fn is_export_name(name: &str) -> bool {
-    let file = name.rsplit('/').next().unwrap_or_default();
-    (file.starts_with("conversations") && file.ends_with(".json")) || is_projects_name(file)
+fn normalized(name: &str) -> String {
+    let name = name.replace('\\', "/");
+    let mut rest = name.trim_start_matches('/');
+    while let Some(next) = rest.strip_prefix("./") {
+        rest = next.trim_start_matches('/');
+    }
+    rest.to_owned()
+}
+
+fn ignored(part: &str) -> bool {
+    part.starts_with('.') || part.eq_ignore_ascii_case("__MACOSX")
 }
 
 fn is_projects_name(name: &str) -> bool {
-    let file = name.rsplit('/').next().unwrap_or_default();
-    file.starts_with("projects") && file.ends_with(".json")
+    let mut parts = name.rsplit(['/', '\\']);
+    let file = parts.next().unwrap_or_default().to_ascii_lowercase();
+    file.ends_with(".json")
+        && (file.starts_with("projects")
+            || parts
+                .next()
+                .is_some_and(|p| p.eq_ignore_ascii_case("projects")))
 }
 
-fn looks_like_claude_conversations(bytes: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(&bytes[..bytes.len().min(16_384)]);
-    text.contains("\"chat_messages\"") && text.contains("\"sender\"")
+fn is_export_entry(name: &str) -> bool {
+    let file = name
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    !name.split('/').any(ignored)
+        && name.split('/').count() <= 16
+        && (is_projects_name(name)
+            || (file.starts_with("conversations") && file.ends_with(".json")))
 }
 
-fn looks_like_claude_projects(bytes: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(&bytes[..bytes.len().min(16_384)]);
-    text.contains("\"prompt_template\"")
-        || (text.contains("\"docs\"")
-            && (text.contains("\"is_private\"")
-                || text.contains("\"creator\"")
-                || text.contains("\"uuid\"")))
+fn export_files(root: &Path) -> std::io::Result<Vec<(String, PathBuf)>> {
+    let mut files = Vec::new();
+    let mut dirs = vec![(String::new(), root.to_owned(), 1)];
+    while let Some((prefix, dir, depth)) = dirs.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = normalized(&format!("{prefix}{}", entry.file_name().to_string_lossy()));
+            if name.split('/').any(ignored) {
+                continue;
+            }
+            let ty = entry.file_type()?;
+            if ty.is_dir() && depth < 16 {
+                dirs.push((format!("{name}/"), entry.path(), depth + 1));
+            } else if ty.is_file() && is_export_entry(&name) {
+                files.push((name, entry.path()));
+            }
+        }
+    }
+    Ok(files)
+}
+
+fn bundle_entries(path: &Path, sniff: bool) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let read = |p: &Path| fs::read(p).map_err(|e| format!("reading {}: {e}", p.display()));
+    let mut entries = if path.is_dir() {
+        let read_file = if sniff { read_sniff_head } else { read };
+        export_files(path)
+            .map_err(|e| format!("reading {}: {e}", path.display()))?
+            .into_iter()
+            .map(|(name, file)| Ok((name, read_file(&file)?)))
+            .collect::<Result<Vec<_>, String>>()?
+    } else {
+        let raw = read(path)?;
+        if raw.starts_with(b"PK\x03\x04") {
+            let mut entries = read_zip_entries(&raw, |name| is_export_entry(&normalized(name)))?;
+            for (name, _) in &mut entries {
+                *name = normalized(name);
+            }
+            entries
+        } else if raw.starts_with(b"PK\x05\x06")
+            && raw.len() >= 22
+            && raw[4..20] == [0; 16]
+            && raw.len() == 22 + u16::from_le_bytes([raw[20], raw[21]]) as usize
+        {
+            Vec::new()
+        } else {
+            vec![(path.to_string_lossy().into_owned(), raw)]
+        }
+    };
+    entries.sort_unstable();
+    Ok(entries)
+}
+
+fn parse_part(name: &str, raw: &[u8]) -> Result<Vec<(ImportedConversation, String)>, String> {
+    let root: Value =
+        serde_json::from_slice(raw).map_err(|e| format!("parsing Claude export JSON: {e}"))?;
+    let items = root
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_else(|| std::slice::from_ref(&root));
+    if root["projects"].is_array() || root["conversations"].is_array() {
+        let records = |key: &str| {
+            root.get(key)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+        };
+        return Ok(records("conversations")
+            .filter_map(conversation)
+            .chain(records("projects").filter_map(project))
+            .collect());
+    }
+    Ok(items
+        .iter()
+        .filter_map(|item| {
+            if item["chat_messages"].is_array() {
+                conversation(item)
+            } else if is_projects_name(name)
+                || [
+                    "prompt_template",
+                    "docs",
+                    "files",
+                    "is_starter_project",
+                    "is_private",
+                ]
+                .iter()
+                .any(|k| item.get(*k).is_some())
+            {
+                project(item)
+            } else {
+                None
+            }
+        })
+        .collect())
 }
 
 fn first_non_empty_str<'a>(obj: &'a Value, keys: &[&str]) -> Option<&'a str> {
@@ -175,41 +211,124 @@ fn first_non_empty_str<'a>(obj: &'a Value, keys: &[&str]) -> Option<&'a str> {
     })
 }
 
-fn export_items<'a>(root: &'a Value, key: &str) -> &'a [Value] {
-    match root {
-        Value::Array(items) => items,
-        Value::Object(map) => map
-            .get(key)
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or_else(|| std::slice::from_ref(root)),
-        _ => &[],
+#[derive(Clone, Copy, Default)]
+struct Dates<'a> {
+    created: Option<&'a Value>,
+    updated: Option<&'a Value>,
+}
+impl<'a> Dates<'a> {
+    fn of(v: &'a Value) -> Self {
+        Self {
+            created: v.get("created_at"),
+            updated: v.get("updated_at"),
+        }
+    }
+    fn start(self) -> Option<u64> {
+        parse_timestamp_secs(self.created)
+    }
+    fn end(self) -> Option<u64> {
+        parse_timestamp_secs(self.updated)
+    }
+    fn fill(&mut self, other: Self) {
+        if self.start().is_none() {
+            self.created = other.created;
+        }
+        if self.end().is_none() {
+            self.updated = other.updated;
+        }
+    }
+    fn hash(self, hash: &mut Sha256) {
+        for date in [self.created, self.updated] {
+            hash_field(
+                hash,
+                &date
+                    .filter(|v| !v.is_null())
+                    .map(Value::to_string)
+                    .unwrap_or_default(),
+            );
+        }
     }
 }
-
-fn source_id(
-    prefix: &str,
+fn hash_field(hash: &mut Sha256, field: &str) {
+    hash.update((field.len() as u64).to_be_bytes());
+    hash.update(field.as_bytes());
+}
+struct Turn<'a> {
+    role: String,
+    content: String,
+    dates: Dates<'a>,
+}
+fn record(
     obj: &Value,
-    created: Option<u64>,
-    updated: Option<u64>,
-    raw_name: Option<&str>,
-    turns: &[ImportedTurn],
-) -> (String, String) {
-    // File modification time belongs to the export, not the record.
+    project: bool,
+    turns: Vec<Turn<'_>>,
+    overview: Option<String>,
+) -> (ImportedConversation, String) {
+    let dates = Dates::of(obj);
+    let time = |t: &Turn<'_>| {
+        if project {
+            t.dates.end().or_else(|| t.dates.start())
+        } else {
+            t.dates.start().or_else(|| t.dates.end())
+        }
+    };
+    let times = turns.iter().filter_map(time);
+    let start = dates.start().or_else(|| times.clone().min()).unwrap_or(0);
+    let end = dates
+        .end()
+        .or_else(|| times.max())
+        .unwrap_or(start)
+        .max(start);
+    let prefix = if project {
+        "claude_export:project"
+    } else {
+        "claude_export"
+    };
+    let name = first_non_empty_str(obj, &["name", "title"]);
     let mut hash = Sha256::new();
-    hash.update(created.unwrap_or_default().to_be_bytes());
-    hash.update(updated.or(created).unwrap_or_default().to_be_bytes());
-    for field in std::iter::once(raw_name.unwrap_or_default()).chain(
-        turns
-            .iter()
-            .flat_map(|turn| [turn.role.as_str(), turn.content.as_str()]),
-    ) {
-        hash.update((field.len() as u64).to_be_bytes());
-        hash.update(field.as_bytes());
+    hash_field(&mut hash, prefix);
+    dates.hash(&mut hash);
+    hash_field(&mut hash, name.unwrap_or_default());
+    let mut imported = Vec::new();
+    let mut push = |role: String, content: String, timestamp: u64, dates: Dates| {
+        hash_field(&mut hash, &role);
+        hash_field(&mut hash, &content);
+        hash.update(timestamp.to_be_bytes());
+        dates.hash(&mut hash);
+        imported.push(ImportedTurn {
+            role,
+            content,
+            timestamp,
+        });
+    };
+    if let Some(content) = overview {
+        push("user".into(), content, start, Dates::default());
+    }
+    for t in turns {
+        let ts = time(&t).unwrap_or(if project { end } else { start });
+        push(t.role, t.content, ts, t.dates);
     }
     let digest = format!("{:x}", hash.finalize());
     let id = first_non_empty_str(obj, &["uuid", "id"]).unwrap_or(&digest[..24]);
-    (format!("{prefix}:{id}"), digest)
+    let project_title = name.filter(|_| project).map(|n| format!("Project: {n}"));
+    (
+        ImportedConversation::from_turns(
+            format!("{prefix}:{id}"),
+            CLAUDE_EXPORT_ADAPTER_ID,
+            project_title.as_deref().or(name),
+            if project {
+                "Claude Project"
+            } else {
+                "Claude Conversation"
+            },
+            "owner".into(),
+            start,
+            end,
+            vec!["user".into(), "Claude".into()],
+            imported,
+        ),
+        digest,
+    )
 }
 
 fn disambiguate_source_ids(
@@ -240,150 +359,117 @@ fn disambiguate_source_ids(
         .collect()
 }
 
-fn parse_conversations(items: &[Value], fallback_ts: u64) -> Vec<(ImportedConversation, String)> {
-    let mut out = Vec::new();
-    for conv in items {
-        let Some(msgs) = conv.get("chat_messages").and_then(Value::as_array) else {
-            continue;
-        };
-        let created = parse_timestamp_secs(conv.get("created_at"));
-        let updated = parse_timestamp_secs(conv.get("updated_at"));
-        let created_at = created.unwrap_or(fallback_ts);
-        let updated_at = updated.unwrap_or(created_at);
-        let turns: Vec<ImportedTurn> = msgs
-            .iter()
-            .filter_map(|m| {
-                let role =
-                    normalize_role(first_non_empty_str(m, &["sender", "role"]).unwrap_or("human"));
-                if role == "system" {
-                    return None;
-                }
-                let content = extract_claude_msg_text(m);
-                let ts = parse_timestamp_secs(m.get("created_at"))
-                    .or_else(|| parse_timestamp_secs(m.get("updated_at")))
-                    .unwrap_or(created_at);
-                (!content.trim().is_empty()).then_some(ImportedTurn {
-                    role,
-                    content,
-                    timestamp: ts,
-                })
+fn conversation(obj: &Value) -> Option<(ImportedConversation, String)> {
+    let turns: Vec<_> = obj
+        .get("chat_messages")?
+        .as_array()?
+        .iter()
+        .filter_map(|m| {
+            let role =
+                normalize_role(first_non_empty_str(m, &["sender", "role"]).unwrap_or("human"));
+            if role == "system" {
+                return None;
+            }
+            let content = extract_claude_msg_text(m);
+            (!content.trim().is_empty()).then(|| Turn {
+                role,
+                content,
+                dates: Dates::of(m),
             })
-            .collect();
-        if turns.is_empty() {
-            continue;
-        }
-        let raw_name = first_non_empty_str(conv, &["name", "title"]);
-        let (source_id, digest) =
-            source_id("claude_export", conv, created, updated, raw_name, &turns);
-        out.push((
-            ImportedConversation::from_turns(
-                source_id,
-                CLAUDE_EXPORT_ADAPTER_ID,
-                raw_name,
-                "Claude Conversation",
-                "owner".to_string(),
-                created_at,
-                updated_at,
-                vec!["user".to_string(), "Claude".to_string()],
-                turns,
-            ),
-            digest,
-        ));
-    }
-    out
+        })
+        .collect();
+    (!turns.is_empty()).then(|| record(obj, false, turns, None))
 }
 
-fn parse_projects(items: &[Value], fallback_ts: u64) -> Vec<(ImportedConversation, String)> {
-    let mut out = Vec::new();
-    for obj in items {
-        let raw_name = first_non_empty_str(obj, &["name", "title"]);
-        let description = first_non_empty_str(obj, &["description"]);
-        let prompt_template = first_non_empty_str(obj, &["prompt_template"]);
-        let created = parse_timestamp_secs(obj.get("created_at"));
-        let updated = parse_timestamp_secs(obj.get("updated_at"));
-        let created_at = created.unwrap_or(fallback_ts);
-        let updated_at = updated.unwrap_or(created_at);
-
-        let mut turns = Vec::new();
-        let mut overview_sections = Vec::new();
-        if let Some(name) = raw_name {
-            overview_sections.push(format!("Claude Project: {name}"));
-        }
-        if let Some(desc) = description {
-            overview_sections.push(format!("Description:\n{desc}"));
-        }
-        if let Some(prompt) = prompt_template {
-            overview_sections.push(format!("Custom Instructions:\n{prompt}"));
-        }
-        if !overview_sections.is_empty() {
-            turns.push(ImportedTurn {
-                role: "user".to_string(),
-                content: overview_sections.join("\n\n"),
-                timestamp: created_at,
-            });
-        }
-
-        let mut seen = HashSet::new();
-        for doc in ["docs", "files"]
-            .into_iter()
-            .filter_map(|key| obj.get(key)?.as_array())
-            .flatten()
-        {
-            let doc_name = first_non_empty_str(doc, &["filename", "title", "name"]);
-            let Some(doc_body) = ["content", "text"]
-                .iter()
-                .filter_map(|key| doc.get(*key).map(extract_value_text))
-                .find(|text| !text.trim().is_empty())
-            else {
-                continue;
-            };
-            let doc_body = doc_body.trim();
-            if !seen.insert((doc_name, doc_body.to_owned())) {
-                continue;
-            }
-            let content = match doc_name {
-                Some(name) => format!("Project Document: {name}\n\n{doc_body}"),
-                None => doc_body.to_string(),
-            };
-            let doc_ts = parse_timestamp_secs(doc.get("updated_at"))
-                .or_else(|| parse_timestamp_secs(doc.get("created_at")))
-                .unwrap_or(updated_at);
-            turns.push(ImportedTurn {
-                role: "user".to_string(),
-                content,
-                timestamp: doc_ts,
-            });
-        }
-
-        if turns.is_empty() {
-            continue;
-        }
-
-        let (source_id, digest) = source_id(
-            "claude_export:project",
-            obj,
-            created,
-            updated,
-            raw_name,
-            &turns,
-        );
-        let title = raw_name.map(|n| format!("Project: {n}"));
-        out.push((
-            ImportedConversation::from_turns(
-                source_id,
-                CLAUDE_EXPORT_ADAPTER_ID,
-                title.as_deref(),
-                "Claude Project",
-                "owner".to_string(),
-                created_at,
-                updated_at,
-                vec!["user".to_string(), "Claude".to_string()],
-                turns,
-            ),
-            digest,
-        ));
+fn project(obj: &Value) -> Option<(ImportedConversation, String)> {
+    if obj["is_starter_project"].as_bool() == Some(true) {
+        return None;
     }
-    out
+    let description = first_non_empty_str(obj, &["description"]);
+    let prompt = first_non_empty_str(obj, &["prompt_template"]);
+    let mut docs: Vec<Option<(Option<&str>, String, Dates)>> = Vec::new();
+    let mut ids = HashMap::new();
+    let mut contents = HashMap::new();
+    for doc in ["docs", "files"]
+        .into_iter()
+        .filter_map(|k| obj[k].as_array())
+        .flatten()
+    {
+        let Some(body) = ["content", "extracted_content", "text"]
+            .into_iter()
+            .filter_map(|k| doc.get(k).map(extract_value_text))
+            .find(|s| !s.trim().is_empty())
+        else {
+            continue;
+        };
+        let body = body.trim().to_owned();
+        let name = first_non_empty_str(doc, &["filename", "file_name", "title", "name"]);
+        let dates = Dates::of(doc);
+        let id = first_non_empty_str(doc, &["uuid"]);
+        let key = (name, body.clone());
+        let by_id = id.and_then(|id| ids.get(id).copied());
+        let by_content = contents.get(&key).copied();
+        let mut index = by_id.or(by_content).unwrap_or(docs.len());
+        if index == docs.len() {
+            docs.push(Some((name, body, dates)));
+        }
+        let mut other = by_content;
+        loop {
+            if let Some(second) = other.filter(|&i| i != index) {
+                let drop = index.max(second);
+                index = index.min(second);
+                let (alias, _, alias_dates) = docs[drop].take().unwrap();
+                let (saved, _, saved_dates) = docs[index].as_mut().unwrap();
+                *saved = saved.or(alias);
+                saved_dates.fill(alias_dates);
+                for slot in ids.values_mut().chain(contents.values_mut()) {
+                    if *slot == drop {
+                        *slot = index;
+                    }
+                }
+            }
+            let (saved, text, saved_dates) = docs[index].as_mut().unwrap();
+            *saved = saved.or(name);
+            saved_dates.fill(dates);
+            other = contents.insert((*saved, text.clone()), index);
+            if other.is_none_or(|i| i == index) {
+                break;
+            }
+        }
+        if let Some(id) = id {
+            ids.insert(id, index);
+        }
+        contents.insert(key, index);
+    }
+    if description.is_none() && prompt.is_none() && docs.is_empty() {
+        return None;
+    }
+    let sections: Vec<_> = [
+        first_non_empty_str(obj, &["name", "title"]).map(|s| format!("Claude Project: {s}")),
+        description.map(|s| format!("Description:\n{s}")),
+        prompt.map(|s| format!("Custom Instructions:\n{s}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let turns = docs
+        .into_iter()
+        .flatten()
+        .map(|(name, body, dates)| Turn {
+            role: "user".into(),
+            content: match name {
+                Some(n) => format!("Project Document: {n}\n\n{body}"),
+                None => body,
+            },
+            dates,
+        })
+        .collect();
+    Some(record(
+        obj,
+        true,
+        turns,
+        (!sections.is_empty()).then(|| sections.join("\n\n")),
+    ))
 }
 
 pub(crate) fn extract_claude_msg_text(msg: &Value) -> String {
