@@ -27,6 +27,33 @@ pub fn submodule_init_timeout(ewma_ms: Option<i64>) -> Duration {
     from_ewma.max(SUBMODULE_INIT_FLOOR)
 }
 
+// A stable-looking checkout can itself be a linked worktree whose registration
+// or shared object store disappears on the next runner cleanup.
+fn require_durable_checkout(root: &Path) -> Result<(), String> {
+    fn check(path: &Path) -> Result<(), String> {
+        let resolved = path
+            .canonicalize()
+            .map_err(|e| format!("cannot resolve worksite source {}: {e}", path.display()))?;
+        if resolved
+            .ancestors()
+            .any(|p| p.ends_with("actions-runner/_work"))
+        {
+            return Err(format!(
+                "worksite depends on disposable CI storage at {}; select a persistent clone",
+                resolved.display()
+            ));
+        }
+        Ok(())
+    }
+
+    check(root)?;
+    for arg in ["--git-dir", "--git-common-dir"] {
+        let dir = git::git(root, &["rev-parse", "--path-format=absolute", arg])?;
+        check(Path::new(&dir))?;
+    }
+    Ok(())
+}
+
 /// Create the worktree at `path` and initialize it. The caller has already
 /// inserted the `warming` row (row-first crash safety) and holds the warm
 /// permit. On failure the tree is left for the caller to demolish; every
@@ -39,6 +66,7 @@ pub fn provision(
     submodule_timeout: Duration,
     lower_priority: bool,
 ) -> Result<ProvisionTimings, String> {
+    require_durable_checkout(project_root)?;
     let base_ref = base_ref.trim();
     let started = Instant::now();
 
@@ -67,6 +95,9 @@ pub fn provision(
             TimedGitOutcome::TimedOut => return Err("git worktree add timed out".to_string()),
         }
     }
+
+    // Check the actual registration too, including resumed worktrees.
+    require_durable_checkout(path)?;
 
     // Borrow objects from the main checkout's submodule stores; a broken
     // alternate falls back to a full clone (info, not error) - the pool's
