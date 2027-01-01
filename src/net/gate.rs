@@ -315,13 +315,93 @@ pub fn is_allowed_browser_origin(origin: &str) -> bool {
     let Some(rest) = origin.strip_prefix("http://") else {
         return false;
     };
-    let Some((host, port)) = rest.split_once(':') else {
+    let (host, port) = if let Some(after) = rest.strip_prefix("[::1]:") {
+        ("[::1]", after)
+    } else if let Some((host, port)) = rest.split_once(':') {
+        (host, port)
+    } else {
         return false;
     };
-    if host != "localhost" && host != "127.0.0.1" {
+    if host != "localhost" && host != "127.0.0.1" && host != "[::1]" {
         return false;
     }
     !port.is_empty() && port.chars().all(|ch| ch.is_ascii_digit())
+}
+
+pub fn is_allowed_cors_origin(origin: &str, allowed_proxy_ing_host: Option<&str>) -> bool {
+    if is_allowed_browser_origin(origin) {
+        return true;
+    }
+    if let Some(expected_host) = allowed_proxy_ing_host
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+    {
+        if let Some(https_host) = origin.strip_prefix("https://") {
+            return https_host.eq_ignore_ascii_case(expected_host);
+        }
+    }
+    false
+}
+
+pub fn is_allowed_host_header(
+    host: &str,
+    allowed_port: Option<u16>,
+    allowed_proxy_ing_host: Option<&str>,
+) -> bool {
+    let trimmed = host.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+        return false;
+    }
+    let (hostname, port_str) = if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((ipv6, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        let port = match tail {
+            "" => None,
+            _ => match tail.strip_prefix(':') {
+                Some(p) if !p.is_empty() => Some(p),
+                _ => return false,
+            },
+        };
+        (format!("[{ipv6}]"), port)
+    } else if let Some((h, p)) = trimmed.split_once(':') {
+        if p.is_empty() {
+            return false;
+        }
+        (h.to_string(), Some(p))
+    } else {
+        (trimmed.to_string(), None)
+    };
+
+    let parsed_port = match port_str {
+        Some(p) => match p.parse::<u16>() {
+            Ok(port) if port > 0 => Some(port),
+            _ => return false,
+        },
+        None => None,
+    };
+
+    let lower = hostname.to_ascii_lowercase();
+    if lower == "localhost" || lower == "127.0.0.1" || lower == "[::1]" {
+        return match (allowed_port.filter(|&p| p != 0), parsed_port) {
+            (Some(expected), Some(actual)) => actual == expected,
+            _ => true,
+        };
+    }
+
+    if let Some(expected_host) = allowed_proxy_ing_host
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+    {
+        if lower == expected_host.to_ascii_lowercase() {
+            return match parsed_port {
+                None | Some(443) => true,
+                Some(actual) => allowed_port.is_some_and(|p| p != 0 && actual == p),
+            };
+        }
+    }
+
+    false
 }
 
 pub fn normalize_token(token: Option<String>) -> Option<String> {
