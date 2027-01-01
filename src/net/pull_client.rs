@@ -34,7 +34,9 @@ pub const WATCH_REPROBE_INTERVAL: Duration = Duration::from_secs(60);
 pub const DISCOVERY_RESCAN_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Arrival gap beyond which a v3 drain runs a newest-first preview of the head window.
-pub const NEWEST_FIRST_PREVIEW_GAP: u64 = PULL_PAGE_LIMIT_MAX as u64;
+/// Set to `0` so any multi-page catch-up lands the newest head window first before
+/// backfilling older history.
+pub const NEWEST_FIRST_PREVIEW_GAP: u64 = 0;
 
 /// Consecutive non-advancing v3 pages before failing the exchange.
 pub const PULL_NO_PROGRESS_LIMIT: u32 = 2;
@@ -593,10 +595,9 @@ where
             continue;
         }
 
-        total += apply_pull_page(socket, peer, relay_cursor, &page, skip_unattested).await?;
-        pages += 1;
-        socket.on_pull_page_applied(peer, &page, pages, total);
-
+        // Land the newest head window BEFORE applying the oldest backfill page
+        // whenever catch-up spans more than one page, so waking Macs see the
+        // latest messages immediately while older history backfills behind them.
         if preview_due(&last_preview) && !page.complete {
             last_preview = Some(Instant::now());
             let behind = page
@@ -604,14 +605,19 @@ where
                 .saturating_sub(relay_cursor.map(|c| c.after).unwrap_or(0));
             if behind > NEWEST_FIRST_PREVIEW_GAP {
                 let after_seq = preview_resume_after(preview_after, page.head_seq);
-                if let Ok((_applied, next_seq)) =
+                if let Ok((preview_applied, next_seq)) =
                     preview_head_window(socket, source, peer, peer_sec1, *relay_cursor, after_seq)
                         .await
                 {
+                    total += preview_applied;
                     preview_after = Some(next_seq);
                 }
             }
         }
+
+        total += apply_pull_page(socket, peer, relay_cursor, &page, skip_unattested).await?;
+        pages += 1;
+        socket.on_pull_page_applied(peer, &page, pages, total);
 
         if page.complete {
             if !resumed {
