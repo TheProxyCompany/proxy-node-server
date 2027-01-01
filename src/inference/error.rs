@@ -74,15 +74,15 @@ pub enum InferenceError {
 
 impl InferenceError {
     /// Build an API error from a provider response body while preserving the structured error code.
-    /// A 403 that is not a structured JSON authentication error (an HTML gateway block page,
-    /// plain text, or a JSON eligibility or billing error) is a gateway block, never an auth error.
+    /// A 403 without a structured JSON error body (an HTML gateway block page or plain text) is a
+    /// gateway block, never an auth error. A structured JSON 403 keeps its own type, code, message
+    /// and status so callers can tell an eligibility or billing answer from a firewall block.
     pub fn api_error_from_body(status: u16, body: String) -> Self {
         let (error_type, code, message) = parse_provider_error_body(&body);
-        if status == 403
-            && !is_json_auth_error(error_type.as_deref(), code.as_deref(), message.as_deref())
-        {
+        let structured = error_type.is_some() || code.is_some() || message.is_some();
+        if status == 403 && !structured {
             return Self::GatewayBlocked {
-                message: message.unwrap_or_else(|| summarize_fallback_error_body(&body)),
+                message: summarize_fallback_error_body(&body),
             };
         }
         Self::ApiError {
