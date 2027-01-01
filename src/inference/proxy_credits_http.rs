@@ -2,8 +2,7 @@ use super::*;
 use rand_core::{OsRng, RngCore};
 
 const PROXY_CREDITS_USER_AGENT: &str = "Proxy/1.0 (proxy-credits)";
-const MAX_EDGE_HTML_RETRIES: u8 = 3;
-const EDGE_HTML_BODY_LIMIT: usize = 64 * 1024;
+const MAX_EDGE_RETRIES: u8 = 3;
 
 pub async fn request_raw(
     context: &RemoteOrchardContext<impl crate::mesh_sync::host::MeshPoolHost>,
@@ -220,56 +219,21 @@ pub(super) async fn send_signed_response(
             return Err(InferenceError::api_error_from_body(409, text));
         }
         if is_retryable_edge_status(status)
-            && edge_retries < MAX_EDGE_HTML_RETRIES
+            && edge_retries < MAX_EDGE_RETRIES
             && attempt < 7
-            && !has_proxy_origin_header(response.headers())
+            && is_cloudflare_mitigated_header(response.headers())
         {
-            if is_cloudflare_mitigated_header(response.headers()) {
-                let delay_ms = edge_retry_delay_ms(edge_retries);
-                edge_retries += 1;
-                tracing::warn!(
-                    status,
-                    edge_retries,
-                    request_id,
-                    delay_ms,
-                    "Retrying pre-origin Cloudflare mitigated response"
-                );
-                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-                continue;
-            }
-            if is_html_content_type(response.headers()) {
-                if response
-                    .content_length()
-                    .is_some_and(|len| len > EDGE_HTML_BODY_LIMIT as u64)
-                {
-                    return Ok(response);
-                }
-                let (parts, resp_body) =
-                    axum::http::Response::<reqwest::Body>::from(response).into_parts();
-                let bytes =
-                    axum::body::to_bytes(axum::body::Body::new(resp_body), EDGE_HTML_BODY_LIMIT)
-                        .await
-                        .map_err(|e| {
-                            InferenceError::api_error_from_body(
-                                status,
-                                format!("Could not read the edge error response: {e}"),
-                            )
-                        })?;
-                if has_cloudflare_edge_marker(&String::from_utf8_lossy(&bytes)) {
-                    let delay_ms = edge_retry_delay_ms(edge_retries);
-                    edge_retries += 1;
-                    tracing::warn!(
-                        status,
-                        edge_retries,
-                        request_id,
-                        delay_ms,
-                        "Retrying pre-origin Cloudflare HTML response"
-                    );
-                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-                    continue;
-                }
-                return Ok(axum::http::Response::from_parts(parts, bytes).into());
-            }
+            let delay_ms = edge_retry_delay_ms(edge_retries);
+            edge_retries += 1;
+            tracing::warn!(
+                status,
+                edge_retries,
+                request_id,
+                delay_ms,
+                "Retrying pre-origin Cloudflare challenge response"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            continue;
         }
         return Ok(response);
     }
@@ -326,21 +290,11 @@ fn retryable_admission_rejection(status: u16, body: &str) -> bool {
 /// WAF/challenge blocks (403, 429) and pre-origin TCP/TLS/DNS failures (521-523,
 /// 525, 526, 530). Post-dispatch statuses (502, 503, 504, 520, 524) are excluded
 /// so an already-admitted paid request is never retried into a 409 conflict.
+/// A retry also requires the Cloudflare `cf-mitigated: challenge` header, which
+/// the gateway never copies from an upstream provider, so an origin response
+/// that relays an upstream 403 or 429 HTML page fails fast on the first try.
 fn is_retryable_edge_status(status: u16) -> bool {
     matches!(status, 403 | 429 | 521 | 522 | 523 | 525 | 526 | 530)
-}
-
-fn has_proxy_origin_header(headers: &reqwest::header::HeaderMap) -> bool {
-    headers
-        .keys()
-        .any(|name| name.as_str().starts_with("x-proxy-"))
-}
-
-fn is_html_content_type(headers: &reqwest::header::HeaderMap) -> bool {
-    headers
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.to_ascii_lowercase().contains("text/html"))
 }
 
 fn is_cloudflare_mitigated_header(headers: &reqwest::header::HeaderMap) -> bool {
@@ -348,17 +302,6 @@ fn is_cloudflare_mitigated_header(headers: &reqwest::header::HeaderMap) -> bool 
         .get("cf-mitigated")
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.to_ascii_lowercase().contains("challenge"))
-}
-
-/// Matches Cloudflare-specific challenge/block DOM markers rather than generic
-/// prose ("attention required!", "cloudflare") or universal request metadata
-/// ("cf-ray"), which can appear on origin-generated HTML responses.
-fn has_cloudflare_edge_marker(body: &str) -> bool {
-    let lower = body.to_ascii_lowercase();
-    lower.contains("__cf_chl_")
-        || lower.contains("/cdn-cgi/challenge-platform")
-        || lower.contains("cf-error-details")
-        || lower.contains("id=\"cf-wrapper\"")
 }
 
 fn edge_retry_delay_ms(retry: u8) -> u64 {
