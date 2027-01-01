@@ -207,6 +207,7 @@ pub fn canonicalize_remote_op(
         }
         CONVERSATIONS => {
             map_optional_column(conn, columns, "parent_id", CONVERSATIONS)?;
+            map_optional_column(conn, columns, "group_parent_id", CONVERSATIONS)?;
             map_optional_column(conn, columns, "anchor_item_id", ITEMS)?;
             map_optional_column(conn, columns, "owner_participant_id", PARTICIPANTS)?;
             map_optional_column(conn, columns, "source_endpoint_id", ENDPOINTS)?;

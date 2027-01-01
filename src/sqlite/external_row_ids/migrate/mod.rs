@@ -244,6 +244,7 @@ pub fn migrate_legacy_external_ids(conn: &Connection) -> Result<usize, SqliteErr
         for (referenced, table, column) in [
             (ENDPOINTS, CONVERSATIONS, "source_endpoint_id"),
             (CONVERSATIONS, CONVERSATIONS, "parent_id"),
+            (CONVERSATIONS, CONVERSATIONS, "group_parent_id"),
             (CONVERSATIONS, PARTICIPANTS, "conversation_id"),
             (CONVERSATIONS, "participant_loaded_tools", "conversation_id"),
             (CONVERSATIONS, ITEMS, "conversation_id"),
