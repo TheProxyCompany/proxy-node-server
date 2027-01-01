@@ -348,6 +348,7 @@ pub(crate) fn gemini_code_and_status_for_backend(
         BackendError::BackendUnavailable(_) => (StatusCode::BAD_GATEWAY, "UNAVAILABLE"),
         BackendError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL"),
         BackendError::Status(status, _) => (*status, grpc_status_for_http(*status)),
+        BackendError::GatewayBlocked(_) => (StatusCode::FORBIDDEN, "PERMISSION_DENIED"),
         BackendError::Routed(error, _) => gemini_code_and_status_for_backend(error),
     }
 }
