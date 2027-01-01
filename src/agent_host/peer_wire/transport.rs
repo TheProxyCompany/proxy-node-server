@@ -231,6 +231,7 @@ impl<D: DeviceBook> PeerClient<D> {
     pub async fn command(&self, command: PeerCommand) -> Result<serde_json::Value, PeerError> {
         command.validate()?;
         let read_only = command.is_read_only();
+        let submitting = matches!(command, PeerCommand::Submit { .. });
         let request = RequestPayload {
             v: PROTOCOL_VERSION,
             target: self.target,
@@ -247,7 +248,7 @@ impl<D: DeviceBook> PeerClient<D> {
             .send()
             .await
             .map_err(|e| {
-                if e.is_timeout() && !read_only {
+                if (e.is_timeout() && !read_only) || (submitting && !e.is_connect()) {
                     PeerError::OutcomeUnknown
                 } else if e.is_timeout() || e.is_connect() {
                     PeerError::Connection(e)
@@ -269,11 +270,13 @@ impl<D: DeviceBook> PeerClient<D> {
             return Err(PeerError::Invalid("response body too large".into()));
         }
         let mut bytes = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|e| PeerError::Transport(e.to_string()))?
-        {
+        while let Some(chunk) = response.chunk().await.map_err(|e| {
+            if submitting {
+                PeerError::OutcomeUnknown
+            } else {
+                PeerError::Transport(e.to_string())
+            }
+        })? {
             if bytes.len() as u64 + chunk.len() as u64 > MAX_RESPONSE_BYTES {
                 return Err(PeerError::Invalid("response body too large".into()));
             }
