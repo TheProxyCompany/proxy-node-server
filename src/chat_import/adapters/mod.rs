@@ -6,18 +6,18 @@ pub mod claude_code;
 pub mod claude_export;
 pub mod codex;
 pub mod hermes;
+mod json;
 pub mod markdown_jsonl;
 pub mod proxy_threads;
+mod zip;
 
 use std::collections::HashSet;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-
-use flate2::read::DeflateDecoder;
+use std::time::Duration;
 
 use crate::chat_import::{
-    CLAUDE_CODE_ADAPTER_ID, CODEX_ADAPTER_ID, ConversationManifest, HERMES_ADAPTER_ID,
-    ImportedConversation, PROXY_THREADS_ADAPTER_ID,
+    CLAUDE_CODE_ADAPTER_ID, CODEX_ADAPTER_ID, HERMES_ADAPTER_ID, ImportedConversation,
+    ImportedTurn, PROXY_THREADS_ADAPTER_ID, util::file_mtime,
 };
 
 #[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
@@ -126,115 +126,147 @@ pub(crate) const CODEX_MESH_SPEC: ProxyDbAdapterSpec = ProxyDbAdapterSpec {
     make_source_id: codex_proxy_source_id,
 };
 
-/// Extract matching entries from a standard PKZIP archive (`Store` = 0, `Deflate` = 8)
-/// by walking the Central Directory.
-pub fn read_zip_entries<F>(
-    bytes: &[u8],
-    mut accept_name: F,
-) -> Result<Vec<(String, Vec<u8>)>, String>
-where
-    F: FnMut(&str) -> bool,
-{
-    const EOCD_SIG: u32 = 0x0605_4b50;
-    const CEN_SIG: u32 = 0x0201_4b50;
-    const LOC_SIG: u32 = 0x0403_4b50;
-
-    if bytes.len() < 22 || &bytes[..4] != b"PK\x03\x04" {
-        return Err("not a valid PKZIP archive".to_string());
-    }
-    let min_eocd = bytes.len().saturating_sub(65_557);
-    let mut eocd_pos = None;
-    for pos in (min_eocd..=bytes.len() - 22).rev() {
-        if u32_le(bytes, pos) == EOCD_SIG {
-            eocd_pos = Some(pos);
-            break;
-        }
-    }
-    let eocd = eocd_pos.ok_or_else(|| "ZIP central directory footer not found".to_string())?;
-    let total_entries = u16_le(bytes, eocd + 10) as usize;
-    let cd_size = u32_le(bytes, eocd + 12) as usize;
-    let cd_offset = u32_le(bytes, eocd + 16) as usize;
-    if cd_offset.saturating_add(cd_size) > bytes.len() {
-        return Err("ZIP central directory out of bounds".to_string());
-    }
-
-    let mut out = Vec::new();
-    let mut cursor = cd_offset;
-    for _ in 0..total_entries {
-        if cursor + 46 > bytes.len() || u32_le(bytes, cursor) != CEN_SIG {
-            break;
-        }
-        let method = u16_le(bytes, cursor + 10);
-        let comp_size = u32_le(bytes, cursor + 20) as usize;
-        let uncomp_size = u32_le(bytes, cursor + 24) as usize;
-        let name_len = u16_le(bytes, cursor + 28) as usize;
-        let extra_len = u16_le(bytes, cursor + 30) as usize;
-        let comment_len = u16_le(bytes, cursor + 32) as usize;
-        let local_offset = u32_le(bytes, cursor + 42) as usize;
-
-        let name_end = cursor + 46 + name_len;
-        if name_end > bytes.len() {
-            break;
-        }
-        let name = String::from_utf8_lossy(&bytes[cursor + 46..name_end]).into_owned();
-        cursor = name_end + extra_len + comment_len;
-
-        if name.ends_with('/') || !accept_name(&name) {
-            continue;
-        }
-        if local_offset + 30 > bytes.len() || u32_le(bytes, local_offset) != LOC_SIG {
-            return Err(format!("invalid ZIP local header for {name}"));
-        }
-        let loc_name_len = u16_le(bytes, local_offset + 26) as usize;
-        let loc_extra_len = u16_le(bytes, local_offset + 28) as usize;
-        let data_start = local_offset + 30 + loc_name_len + loc_extra_len;
-        let data_end = data_start.saturating_add(comp_size);
-        if data_end > bytes.len() {
-            return Err(format!("ZIP entry payload out of bounds for {name}"));
-        }
-        let slice = &bytes[data_start..data_end];
-        let decoded = match method {
-            0 => slice.to_vec(),
-            8 => {
-                let mut decoder = DeflateDecoder::new(slice);
-                let mut buf = Vec::with_capacity(uncomp_size.min(64 * 1024 * 1024));
-                decoder
-                    .read_to_end(&mut buf)
-                    .map_err(|e| format!("decompressing {name}: {e}"))?;
-                buf
-            }
-            other => {
-                return Err(format!(
-                    "unsupported ZIP compression method {other} for {name}"
-                ));
-            }
-        };
-        out.push((name, decoded));
-    }
-    Ok(out)
+#[derive(Default)]
+struct SourceTurns {
+    turns: Vec<ImportedTurn>,
+    source_dates: Option<Vec<super::SourceTurnDates>>,
+    earliest: Option<Duration>,
+    latest: Option<Duration>,
+    undated: Vec<usize>,
 }
 
-fn u16_le(bytes: &[u8], offset: usize) -> u16 {
-    u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
-}
+impl SourceTurns {
+    fn for_export(anonymous: bool) -> Self {
+        Self {
+            source_dates: anonymous.then(Vec::new),
+            ..Self::default()
+        }
+    }
 
-fn u32_le(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes([
-        bytes[offset],
-        bytes[offset + 1],
-        bytes[offset + 2],
-        bytes[offset + 3],
-    ])
+    fn push(
+        &mut self,
+        role: String,
+        content: String,
+        created: Option<Duration>,
+        updated: Option<Duration>,
+    ) {
+        let timestamp = created.max(updated);
+        if let Some(dates) = &mut self.source_dates {
+            dates.push(created.or(updated).zip(timestamp).map(|(origin, latest)| {
+                [origin, latest].map(|date| (date.as_secs(), date.subsec_nanos()))
+            }));
+        }
+        if let Some(start) = created.or(updated) {
+            self.earliest = Some(self.earliest.map_or(start, |prev| prev.min(start)));
+            self.latest = self.latest.max(timestamp);
+        } else {
+            self.undated.push(self.turns.len());
+        }
+        self.turns.push(ImportedTurn {
+            role,
+            content,
+            timestamp: timestamp.unwrap_or_default().as_secs(),
+        });
+    }
+
+    fn resolve(
+        mut self,
+        created: Option<Duration>,
+        updated: Option<Duration>,
+        fallback: Duration,
+    ) -> ((u64, Duration), Vec<ImportedTurn>) {
+        let start = created.or(self.earliest).or(updated).unwrap_or(fallback);
+        let end = created.max(updated).max(self.latest).unwrap_or(start);
+        for index in self.undated {
+            self.turns[index].timestamp = start.as_secs();
+        }
+        ((start.as_secs(), end), self.turns)
+    }
 }
 
 #[cfg(feature = "sqlite")]
-pub(crate) fn has_sqlite_table(conn: &rusqlite::Connection, name: &str) -> bool {
+fn sql_date(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Option<Duration>> {
+    use super::util::{epoch_duration, parse_date};
+    use rusqlite::types::ValueRef;
+    Ok(match row.get_ref(column)? {
+        ValueRef::Integer(value) => u64::try_from(value)
+            .ok()
+            .map(|whole| epoch_duration(whole, 0)),
+        ValueRef::Real(value) => parse_date(&value.to_string()),
+        ValueRef::Text(text) => std::str::from_utf8(text).ok().and_then(parse_date),
+        _ => None,
+    })
+}
+
+#[cfg(feature = "sqlite")]
+fn query_source_turns(stmt: &mut rusqlite::Statement<'_>, id: &str) -> Result<SourceTurns, String> {
+    stmt.query([id])
+        .and_then(|mut rows| {
+            let mut turns = SourceTurns::default();
+            while let Some(row) = rows.next()? {
+                let role = crate::chat_import::normalize_role(&row.get::<_, String>(0)?);
+                let content: String = row.get(1)?;
+                if role != "system" && !content.trim().is_empty() {
+                    let timestamp = sql_date(row, 3)?;
+                    turns.push(
+                        role,
+                        content.trim().to_string(),
+                        sql_date(row, 2)?.or(timestamp),
+                        timestamp.max(sql_date(row, 4)?),
+                    );
+                }
+            }
+            Ok(turns)
+        })
+        .map_err(|err| format!("reading turns for {id}: {err}"))
+}
+
+#[derive(Default)]
+struct TurnTimestamps {
+    earliest: Option<Duration>,
+    last_explicit: Duration,
+    latest: Duration,
+}
+
+impl TurnTimestamps {
+    fn inherit(&mut self, timestamp: Option<Duration>) -> u64 {
+        if let Some(date) = timestamp {
+            self.earliest = Some(self.earliest.map_or(date, |start| start.min(date)));
+            self.latest = self.latest.max(date);
+            self.last_explicit = date;
+        }
+        self.last_explicit.as_secs()
+    }
+
+    fn dates(
+        self,
+        turns: &mut [ImportedTurn],
+        path: &Path,
+        created: Option<Duration>,
+    ) -> (u64, Duration) {
+        if let Some(start) = created.or(self.earliest) {
+            (start.as_secs(), self.latest.max(start))
+        } else {
+            let date = file_mtime(path);
+            for turn in turns {
+                turn.timestamp = date.as_secs();
+            }
+            (date.as_secs(), date)
+        }
+    }
+}
+
+#[cfg(feature = "sqlite")]
+fn has_sqlite_table(conn: &rusqlite::Connection, path: &Path, name: &str) -> Result<bool, String> {
+    use rusqlite::OptionalExtension;
     conn.query_row(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
         [name],
-        |_| Ok(true),
+        |_| Ok(()),
     )
-    .unwrap_or(false)
+    .optional()
+    .map(|row| row.is_some())
+    .map_err(|err| format!("reading SQLite schema {}: {err}", path.display()))
 }
 
 #[cfg(feature = "sqlite")]
@@ -254,13 +286,7 @@ pub(crate) fn sqlite_opt_col(cols: &[String], candidates: &[&str], prefix: &str)
     candidates
         .iter()
         .find(|&&c| cols.iter().any(|existing| existing == c))
-        .map(|c| {
-            if prefix.is_empty() {
-                format!("CAST(\"{c}\" AS TEXT)")
-            } else {
-                format!("CAST({prefix}\"{c}\" AS TEXT)")
-            }
-        })
+        .map(|column| format!("{prefix}\"{column}\""))
         .unwrap_or_else(|| "NULL".to_string())
 }
 
@@ -302,67 +328,6 @@ fn is_auto_or_default_target(
 ) -> bool {
     custom_path.is_none()
         || (custom_path.is_some() && (custom_path == local_default || custom_path == proxy_db))
-}
-
-pub(crate) fn mesh_scan_manifests<F>(
-    custom_path: Option<&Path>,
-    local_default: Option<PathBuf>,
-    data_root: Option<&Path>,
-    providers: &'static [&'static str],
-    spec: &ProxyDbAdapterSpec,
-    scan_local: F,
-) -> Result<Vec<ConversationManifest>, String>
-where
-    F: FnOnce(&Path) -> Result<Vec<ConversationManifest>, String>,
-{
-    let proxy_db = proxy_threads::resolve_proxy_db_path(data_root);
-    if !is_auto_or_default_target(custom_path, local_default.as_deref(), proxy_db.as_deref()) {
-        let explicit = custom_path.expect("checked non-none custom_path");
-        if !explicit.exists() {
-            return Err(format!(
-                "import path does not exist: {}",
-                explicit.display()
-            ));
-        }
-        if proxy_threads::is_proxy_db_file(explicit) {
-            return Ok(
-                proxy_threads::parse_proxy_db_for_spec(explicit, spec, None)?
-                    .iter()
-                    .map(ImportedConversation::summary)
-                    .collect(),
-            );
-        }
-        return scan_local(explicit);
-    }
-
-    let local_existing = local_default.as_deref().filter(|p| p.exists());
-    let has_mesh = proxy_threads::proxy_db_has_provider(data_root, providers);
-    if local_existing.is_none() && !has_mesh {
-        return match local_default {
-            Some(p) => Err(format!("import path does not exist: {}", p.display())),
-            None => Err(format!(
-                "adapter '{}' requires an explicit file path",
-                spec.adapter_id
-            )),
-        };
-    }
-
-    let (mut seen, mut out) = (HashSet::new(), Vec::new());
-    if let Some(local_dir) = local_existing {
-        for m in scan_local(local_dir)? {
-            if seen.insert(m.source_id.clone()) {
-                out.push(m);
-            }
-        }
-    }
-    if has_mesh {
-        for c in proxy_threads::parse_optional_mesh_proxy_db(data_root, spec, None)? {
-            if seen.insert(c.source_id.clone()) {
-                out.push(c.summary());
-            }
-        }
-    }
-    Ok(out)
 }
 
 pub(crate) fn mesh_load_conversations<F>(

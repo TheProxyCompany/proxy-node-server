@@ -12,13 +12,13 @@ use rusqlite::{Connection, OpenFlags, Statement, params};
 use super::ProviderFilter;
 use super::{PROXY_NATIVE_SPEC, ProxyDbAdapterSpec};
 #[cfg(feature = "sqlite")]
-use super::{has_sqlite_table, sqlite_opt_col, sqlite_table_columns};
+use super::{has_sqlite_table, query_source_turns, sql_date, sqlite_opt_col, sqlite_table_columns};
+#[cfg(feature = "sqlite")]
+use crate::chat_import::util::file_mtime;
 use crate::chat_import::{
     ChatImportAdapter, ChatImportAdapterDescriptor, ChatImportSourceKind, ImportedConversation,
     PROXY_THREADS_ADAPTER_ID,
 };
-#[cfg(feature = "sqlite")]
-use crate::chat_import::{ImportedTurn, file_mtime_secs, normalize_role, parse_timestamp_str};
 
 pub struct ProxyThreadsAdapter;
 
@@ -145,8 +145,8 @@ type ConvRow = (
     Option<String>,
     Option<String>,
     Option<String>,
-    Option<String>,
-    Option<String>,
+    Option<std::time::Duration>,
+    Option<std::time::Duration>,
 );
 
 #[cfg(feature = "sqlite")]
@@ -163,10 +163,8 @@ fn sniff_proxy_db(path: &Path) -> u8 {
     let Ok(conn) = open_proxy_ro(path) else {
         return 0;
     };
-    u8::from(
-        has_sqlite_table(&conn, "conversations")
-            && (has_sqlite_table(&conn, "items") || has_sqlite_table(&conn, "messages")),
-    ) * 98
+    let has_table = |name| matches!(has_sqlite_table(&conn, path, name), Ok(true));
+    u8::from(has_table("conversations") && (has_table("items") || has_table("messages"))) * 98
 }
 
 #[cfg(feature = "sqlite")]
@@ -210,7 +208,7 @@ pub(crate) fn proxy_db_has_provider(
     let Ok(conn) = open_proxy_ro(&db_path) else {
         return false;
     };
-    if !has_sqlite_table(&conn, "conversations") {
+    if !matches!(has_sqlite_table(&conn, &db_path, "conversations"), Ok(true)) {
         return false;
     }
     let cols = sqlite_table_columns(&conn, "conversations");
@@ -252,9 +250,9 @@ pub(crate) fn parse_proxy_db_for_spec(
     } else {
         path.to_path_buf()
     };
-    let fallback_ts = file_mtime_secs(&db_path);
+    let fallback_ts = file_mtime(&db_path);
     let conn = open_proxy_ro(&db_path)?;
-    if !has_sqlite_table(&conn, "conversations") {
+    if !has_sqlite_table(&conn, &db_path, "conversations")? {
         return Ok(Vec::new());
     }
 
@@ -273,7 +271,7 @@ pub(crate) fn parse_proxy_db_for_spec(
         "'direct'"
     };
     let sql = format!(
-        "SELECT CAST(c.id AS TEXT), {}, {}, {kind_expr}, {}, {}
+        "SELECT CAST(c.id AS TEXT), CAST({} AS TEXT), CAST({} AS TEXT), {kind_expr}, {}, {}
          FROM conversations c WHERE {arch_pred}{provider_pred} ORDER BY c.rowid ASC",
         sqlite_opt_col(
             &cols,
@@ -294,35 +292,27 @@ pub(crate) fn parse_proxy_db_for_spec(
                 r.get(1)?,
                 r.get(2)?,
                 r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
+                sql_date(r, 4)?,
+                sql_date(r, 5)?,
             ))
         })
         .map_err(|e| format!("querying conversations: {e}"))?
         .filter_map(Result::ok)
         .collect();
 
-    let mut part_stmt = prepare_participants_stmt(&conn);
-    let mut items_stmt = prepare_turns_stmt(&conn, "items")?;
-    let mut msgs_stmt = prepare_turns_stmt(&conn, "messages")?;
+    let mut part_stmt = prepare_participants_stmt(&conn, &db_path)?;
+    let mut items_stmt = prepare_turns_stmt(&conn, &db_path, "items")?;
+    let mut msgs_stmt = prepare_turns_stmt(&conn, &db_path, "messages")?;
 
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-    for (cid, ext_sid, raw_title, kind_opt, created_raw, updated_raw) in convs {
+    for (cid, ext_sid, raw_title, kind_opt, created, updated) in convs {
         let source_id = (spec.make_source_id)(&cid, ext_sid.as_deref());
         if selected.is_some_and(|ids| !ids.contains(&source_id)) || !seen.insert(source_id.clone())
         {
             continue;
         }
         let kind = kind_opt.unwrap_or_else(|| "direct".to_string());
-        let created_at = created_raw
-            .as_deref()
-            .and_then(parse_timestamp_str)
-            .unwrap_or(fallback_ts);
-        let updated_at = updated_raw
-            .as_deref()
-            .and_then(parse_timestamp_str)
-            .unwrap_or(created_at);
         let participants = part_stmt
             .as_mut()
             .map(|st| query_participants(st, &cid))
@@ -333,15 +323,16 @@ pub(crate) fn parse_proxy_db_for_spec(
             resolve_scope(&cid, &kind, &participants)
         };
 
-        let mut turns = match items_stmt.as_mut() {
-            Some(st) => query_turns(st, &cid, created_at)?,
-            None => Vec::new(),
+        let mut source = match items_stmt.as_mut() {
+            Some(stmt) => query_source_turns(stmt, &cid)?,
+            None => Default::default(),
         };
-        if turns.is_empty()
+        if source.turns.is_empty()
             && let Some(st) = msgs_stmt.as_mut()
         {
-            turns = query_turns(st, &cid, created_at)?;
+            source = query_source_turns(st, &cid)?;
         }
+        let (dates, turns) = source.resolve(created, updated, fallback_ts);
         if turns.is_empty() {
             continue;
         }
@@ -358,14 +349,13 @@ pub(crate) fn parse_proxy_db_for_spec(
         } else {
             participants
         };
-        out.push(ImportedConversation::from_turns(
+        out.push(ImportedConversation::from_dated_turns(
             source_id,
             spec.adapter_id,
             raw_title.as_deref(),
             default_title,
             scope,
-            created_at,
-            updated_at,
+            dates,
             resolved_participants,
             turns,
         ));
@@ -389,9 +379,12 @@ fn resolve_scope(cid: &str, kind: &str, participants: &[String]) -> String {
 }
 
 #[cfg(feature = "sqlite")]
-fn prepare_participants_stmt(conn: &Connection) -> Option<Statement<'_>> {
-    if !has_sqlite_table(conn, "conversation_participants") {
-        return None;
+fn prepare_participants_stmt<'a>(
+    conn: &'a Connection,
+    path: &Path,
+) -> Result<Option<Statement<'a>>, String> {
+    if !has_sqlite_table(conn, path, "conversation_participants")? {
+        return Ok(None);
     }
     let cols = sqlite_table_columns(conn, "conversation_participants");
     let expr =
@@ -407,7 +400,7 @@ fn prepare_participants_stmt(conn: &Connection) -> Option<Statement<'_>> {
     let sql = format!(
         "SELECT CAST({expr} AS TEXT) FROM conversation_participants WHERE conversation_id = ?1 ORDER BY rowid ASC"
     );
-    conn.prepare(&sql).ok()
+    Ok(conn.prepare(&sql).ok())
 }
 
 #[cfg(feature = "sqlite")]
@@ -427,9 +420,10 @@ fn query_participants(stmt: &mut Statement<'_>, cid: &str) -> Vec<String> {
 #[cfg(feature = "sqlite")]
 fn prepare_turns_stmt<'a>(
     conn: &'a Connection,
+    path: &Path,
     table: &str,
 ) -> Result<Option<Statement<'a>>, String> {
-    if !has_sqlite_table(conn, table) {
+    if !has_sqlite_table(conn, path, table)? {
         return Ok(None);
     }
     let cols = sqlite_table_columns(conn, table);
@@ -444,43 +438,13 @@ fn prepare_turns_stmt<'a>(
         ""
     };
     let sql = format!(
-        "SELECT CAST(COALESCE(role, 'user') AS TEXT), CAST(COALESCE(content, '') AS TEXT), {}
+        "SELECT CAST(COALESCE(role, 'user') AS TEXT), CAST(COALESCE(content, '') AS TEXT), {}, {}, {}
          FROM \"{table}\" WHERE \"{fk}\" = ?1 {type_filter} ORDER BY rowid ASC",
-        sqlite_opt_col(&cols, &["created_at", "timestamp"], ""),
+        sqlite_opt_col(&cols, &["created_at"], ""),
+        sqlite_opt_col(&cols, &["timestamp"], ""),
+        sqlite_opt_col(&cols, &["updated_at"], ""),
     );
     conn.prepare(&sql)
         .map(Some)
         .map_err(|e| format!("preparing {table} turns query: {e}"))
-}
-
-#[cfg(feature = "sqlite")]
-fn query_turns(
-    stmt: &mut Statement<'_>,
-    cid: &str,
-    default_ts: u64,
-) -> Result<Vec<ImportedTurn>, String> {
-    let rows = stmt
-        .query_map(params![cid], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-            ))
-        })
-        .map_err(|e| format!("querying turns for {cid}: {e}"))?;
-    let mut turns = Vec::new();
-    for (role_raw, content, ts_raw) in rows.flatten() {
-        let role = normalize_role(&role_raw);
-        if role != "system" && !content.trim().is_empty() {
-            turns.push(ImportedTurn {
-                role,
-                content: content.trim().to_string(),
-                timestamp: ts_raw
-                    .as_deref()
-                    .and_then(parse_timestamp_str)
-                    .unwrap_or(default_ts),
-            });
-        }
-    }
-    Ok(turns)
 }
