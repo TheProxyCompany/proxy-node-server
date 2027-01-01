@@ -140,6 +140,10 @@ pub struct EventSubscription {
 }
 
 impl EventSubscription {
+    pub fn after_sequence(&self) -> u64 {
+        self.after_sequence
+    }
+
     pub async fn recv(&mut self) -> Result<HostEvent, HostError> {
         loop {
             {
