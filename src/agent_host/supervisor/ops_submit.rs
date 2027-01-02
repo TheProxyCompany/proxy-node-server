@@ -4,6 +4,68 @@ use std::time::Duration;
 use super::ops_control::prune_closed_waiters;
 use super::*;
 
+fn accepted_state(agent: &Agent, input_id: &str) -> (bool, bool) {
+    let log = agent.log.lock().unwrap();
+    (
+        log.input_starts.contains_key(input_id),
+        log.settled_inputs.contains(input_id),
+    )
+}
+
+fn accepted_json(input_id: &str) -> Value {
+    json!({
+        "type": "accepted",
+        "durable": true,
+        "id": input_id,
+        "event_id": input_id,
+    })
+}
+
+fn drain_accepted_waiters(agent: &Agent, input_id: &str) {
+    if let Some(waiters) = agent.acknowledgements.lock().unwrap().remove(input_id) {
+        let ack = accepted_json(input_id);
+        for waiter in waiters {
+            let _ = waiter.send(Ok(ack.clone()));
+        }
+    }
+}
+
+fn register_waiter(agent: &Agent, input_id: &str) -> oneshot::Receiver<Result<Value, String>> {
+    let (sender, response) = oneshot::channel();
+    agent
+        .acknowledgements
+        .lock()
+        .unwrap()
+        .entry(input_id.to_string())
+        .or_default()
+        .push(sender);
+    // An acceptance drained between the caller's check and this push would
+    // never notify the new waiter, so re-check durable state after pushing.
+    if accepted_state(agent, input_id).0 {
+        drain_accepted_waiters(agent, input_id);
+    }
+    response
+}
+
+fn pending_or_stale(agent: &Agent, input_id: &str) -> bool {
+    prune_closed_waiters(agent, input_id);
+    // Keep the reservation while the runtime may still be handling the
+    // write. A closed waiter (caller timeout or cancel) does not prove the
+    // runtime stopped; only acceptance, rejection or a runtime exit event
+    // clears the pending input.
+    agent.inputs.lock().unwrap().contains(input_id)
+}
+
+async fn wait_for_ack(
+    response: oneshot::Receiver<Result<Value, String>>,
+) -> Result<Value, HostError> {
+    match tokio::time::timeout(Duration::from_secs(30), response).await {
+        Ok(Ok(Ok(ack))) => Ok(ack),
+        Ok(Ok(Err(error))) => Err(HostError::Rejected(error)),
+        _ => Err(HostError::AcceptanceUnknown),
+    }
+}
+
 impl AgentHost {
     pub async fn submit(&self, id: &str, input: AgentInput) -> Result<Value, HostError> {
         if input.id.is_empty()
@@ -20,6 +82,26 @@ impl AgentHost {
             return Err(HostError::Busy);
         }
         let agent = self.agent(id)?;
+        if agent.log.lock().unwrap().stop_reason.as_deref() == Some("completed") {
+            return Err(HostError::Stopped);
+        }
+        // A peer request reconciled after a crash or dropped connection may
+        // re-deliver the same stable input id. Only a durable log entry
+        // (input_starts) proves the runtime accepted it: answer with that
+        // acceptance and boot a runtime when the turn is not settled yet.
+        let (already_started, settled) = accepted_state(&agent, &input.id);
+        if already_started {
+            if !settled {
+                self.ensure_started(id).await?;
+            }
+            return Ok(accepted_json(&input.id));
+        }
+        if pending_or_stale(&agent, &input.id) {
+            let response = register_waiter(&agent, &input.id);
+            let result = wait_for_ack(response).await;
+            prune_closed_waiters(&agent, &input.id);
+            return result;
+        }
         self.ensure_started(id).await?;
         let submission = agent.submission.lock().await;
         if self.is_handoff_fenced(id) {
@@ -28,22 +110,38 @@ impl AgentHost {
         if agent.log.lock().unwrap().stop_reason.as_deref() == Some("completed") {
             return Err(HostError::Stopped);
         }
-        let (sender, response) = oneshot::channel();
+        // Re-check durable and pending state while holding the submission
+        // lock: another caller may have written this input while we waited
+        // for startup. Only the caller that inserts the pending id writes
+        // the prompt; duplicates register a waiter and await the real
+        // acknowledgement after releasing the lock.
+        let (already_started, settled) = accepted_state(&agent, &input.id);
+        if already_started {
+            drop(submission);
+            if !settled {
+                self.ensure_started(id).await?;
+            }
+            return Ok(accepted_json(&input.id));
+        }
+        if pending_or_stale(&agent, &input.id) {
+            let response = register_waiter(&agent, &input.id);
+            drop(submission);
+            let result = wait_for_ack(response).await;
+            prune_closed_waiters(&agent, &input.id);
+            return result;
+        }
+        let response = register_waiter(&agent, &input.id);
+        if !agent.inputs.lock().unwrap().insert(input.id.clone()) {
+            drop(submission);
+            let result = wait_for_ack(response).await;
+            prune_closed_waiters(&agent, &input.id);
+            return result;
+        }
         agent
-            .acknowledgements
+            .input_conversations
             .lock()
             .unwrap()
-            .entry(input.id.clone())
-            .or_default()
-            .push(sender);
-        let newly_pending = agent.inputs.lock().unwrap().insert(input.id.clone());
-        if newly_pending {
-            agent
-                .input_conversations
-                .lock()
-                .unwrap()
-                .push((input.id.clone(), input.conversation_id.clone()));
-        }
+            .push((input.id.clone(), input.conversation_id.clone()));
         let mut wire = serde_json::to_value(&input)?;
         {
             let spec = agent.spec.lock().unwrap();
@@ -57,24 +155,28 @@ impl AgentHost {
         if let Err(error) = agent.write(&wire).await {
             drop(response);
             prune_closed_waiters(&agent, &input.id);
-            if newly_pending && matches!(error, HostError::Stopped) {
+            if matches!(error, HostError::Stopped) {
                 agent.inputs.lock().unwrap().remove(&input.id);
                 agent
                     .input_conversations
                     .lock()
                     .unwrap()
                     .retain(|(id, _)| id != &input.id);
-            } else if matches!(error, HostError::Stopped) {
-                return Err(HostError::AcceptanceUnknown);
+                agent.check_active()?;
+                let stopped_is_transient = {
+                    let log = agent.log.lock().unwrap();
+                    log.stop_reason.as_deref() != Some("completed")
+                        && !log.work_stopped
+                        && !self.closing.load(Ordering::SeqCst)
+                };
+                if stopped_is_transient {
+                    return Err(HostError::AcceptanceUnknown);
+                }
             }
             return Err(error);
         }
         drop(submission);
-        let result = match tokio::time::timeout(Duration::from_secs(30), response).await {
-            Ok(Ok(Ok(ack))) => Ok(ack),
-            Ok(Ok(Err(error))) => Err(HostError::Rejected(error)),
-            _ => Err(HostError::AcceptanceUnknown),
-        };
+        let result = wait_for_ack(response).await;
         prune_closed_waiters(&agent, &input.id);
         result
     }

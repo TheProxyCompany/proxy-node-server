@@ -4,11 +4,13 @@
 //! ([`REQUEST_STORE`]/[`REPLY_STORE`]) verified against the injected [`DeviceBook`]
 //! and guarded against replay by [`ReplayStore`].
 
+mod replay;
 mod server;
 mod transport;
 pub use self::server::*;
 
-pub use transport::{PeerClient, PeerEndpoint, ReplayClaim, ReplayState, ReplayStore};
+pub use replay::{ReplayClaim, ReplayResolution, ReplayState, ReplayStore};
+pub use transport::{PeerClient, PeerEndpoint};
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -29,7 +31,6 @@ const PAYLOAD_CONTEXT: &[u8] = b"proxy-node-server/agent-peer/payload/v1\0";
 
 pub const PROTOCOL_VERSION: u8 = 1;
 pub const ROUTE_PATH: &str = "/peer/agents";
-pub const OUTCOME_UNKNOWN_STATUS: StatusCode = StatusCode::CONFLICT;
 pub const DEFAULT_MAX_SKEW: Duration = Duration::from_secs(120);
 
 pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
@@ -44,6 +45,16 @@ pub const MAX_BUNDLE_FILE_BYTES: usize = 256 * 1024;
 pub const MAX_BUNDLE_TOTAL_BYTES: usize = 1024 * 1024;
 pub const MAX_EVENTS: u32 = 256;
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(75);
+/// How long a duplicate of an in-flight request waits for the original handler
+/// to finish before answering "still working" so the client retries again.
+pub const PENDING_REPLAY_WAIT: Duration = Duration::from_secs(10);
+/// How long a client keeps reconciling a request whose outcome is unknown
+/// (timeout, dropped connection, gateway blip) before reporting the peer down.
+pub const RECONCILE_WINDOW: Duration = Duration::from_secs(30);
+/// Cap on any single reconciliation attempt.
+pub const RECONCILE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(20);
+pub const RECONCILE_BASE_DELAY: Duration = Duration::from_millis(250);
+pub const RECONCILE_MAX_DELAY: Duration = Duration::from_secs(4);
 
 #[derive(Debug, thiserror::Error)]
 pub enum PeerError {
@@ -51,8 +62,10 @@ pub enum PeerError {
     Invalid(String),
     #[error("request is not authenticated as a trusted device")]
     Unauthenticated,
-    #[error("request is a replay whose outcome is unknown; not retried")]
-    OutcomeUnknown,
+    #[error("the peer is still working on the request; retry the same request")]
+    InProgress,
+    #[error("peer {peer} is offline or unreachable: {reason}")]
+    Unavailable { peer: String, reason: String },
     #[error("definition bundle digest does not match its contents")]
     DigestMismatch,
     #[error("definition bundle conflicts with divergent receiver state")]
@@ -80,7 +93,8 @@ impl IntoResponse for PeerError {
         let status = match self {
             Self::Invalid(_) => StatusCode::BAD_REQUEST,
             Self::Unauthenticated => StatusCode::UNAUTHORIZED,
-            Self::OutcomeUnknown => OUTCOME_UNKNOWN_STATUS,
+            Self::InProgress => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Unavailable { .. } => StatusCode::BAD_GATEWAY,
             Self::DigestMismatch | Self::Divergent => StatusCode::CONFLICT,
             Self::Unsupported => StatusCode::NOT_IMPLEMENTED,
             Self::Handler(_) => StatusCode::UNPROCESSABLE_ENTITY,

@@ -1,146 +1,16 @@
-use std::collections::HashSet;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use crate::{DeviceBook, DeviceId, DeviceIdentity, OpId, SignedOp};
+use crate::{DeviceBook, DeviceId, DeviceIdentity, SignedOp};
 use axum::http::header;
 
 use super::{
-    MAX_RESPONSE_BYTES, OUTCOME_UNKNOWN_STATUS, PROTOCOL_VERSION, PeerCommand, PeerError,
-    REPLY_STORE, REQUEST_STORE, REQUEST_TIMEOUT, ROUTE_PATH, ReplyPayload, RequestPayload,
-    decode_frame, frame_envelope, now_ms, seal_payload, verified_device_key, verify_envelope,
+    MAX_RESPONSE_BYTES, PROTOCOL_VERSION, PeerCommand, PeerError, RECONCILE_ATTEMPT_TIMEOUT,
+    RECONCILE_BASE_DELAY, RECONCILE_MAX_DELAY, RECONCILE_WINDOW, REPLY_STORE, REQUEST_STORE,
+    REQUEST_TIMEOUT, ROUTE_PATH, ReplyPayload, RequestPayload, decode_frame, frame_envelope,
+    now_ms, seal_payload, verified_device_key, verify_envelope,
 };
 
-/// Recorded state of one admitted request id.
-pub enum ReplayState {
-    Pending,
-    Completed(Vec<u8>),
-}
-
-impl ReplayState {
-    fn encode(&self) -> Vec<u8> {
-        match self {
-            Self::Pending => vec![0],
-            Self::Completed(bytes) => {
-                let mut out = Vec::with_capacity(1 + bytes.len());
-                out.push(1);
-                out.extend_from_slice(bytes);
-                out
-            }
-        }
-    }
-
-    fn decode(bytes: &[u8]) -> Result<Self, PeerError> {
-        match bytes.split_first() {
-            Some((&0, &[])) => Ok(Self::Pending),
-            Some((&1, reply)) => Ok(Self::Completed(reply.to_vec())),
-            _ => Err(PeerError::Invalid("corrupt replay record".into())),
-        }
-    }
-}
-
-/// In-process claim on one request id, held while admitting or handling it.
-#[derive(Debug)]
-pub struct ReplayClaim<'a> {
-    in_flight: &'a Mutex<HashSet<OpId>>,
-    id: OpId,
-}
-
-impl Drop for ReplayClaim<'_> {
-    fn drop(&mut self) {
-        self.in_flight
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&self.id);
-    }
-}
-
-/// Durable replay state: one file per request id under a private, fsynced directory.
-#[derive(Debug)]
-pub struct ReplayStore {
-    dir: PathBuf,
-    _lease: std::fs::File,
-    in_flight: Mutex<HashSet<OpId>>,
-}
-
-impl ReplayStore {
-    pub fn open(dir: impl AsRef<Path>) -> Result<Self, PeerError> {
-        let dir = dir.as_ref().to_path_buf();
-        std::fs::create_dir_all(&dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-        }
-        let mut options = std::fs::OpenOptions::new();
-        options.create(true).read(true).write(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let lease = options.open(dir.join("replay.lock"))?;
-        lease
-            .try_lock()
-            .map_err(|_| PeerError::Invalid("replay store is held by another server".into()))?;
-        Ok(Self {
-            dir,
-            _lease: lease,
-            in_flight: Mutex::new(HashSet::new()),
-        })
-    }
-
-    fn path(&self, id: &OpId) -> PathBuf {
-        self.dir.join(format!("{}.replay", id.to_hex()))
-    }
-
-    pub fn get(&self, id: &OpId) -> Result<Option<ReplayState>, PeerError> {
-        match std::fs::read(self.path(id)) {
-            Ok(bytes) => Ok(Some(ReplayState::decode(&bytes)?)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error.into()),
-        }
-    }
-
-    pub fn claim(&self, id: &OpId) -> Result<Option<ReplayClaim<'_>>, PeerError> {
-        let mut in_flight = self
-            .in_flight
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if in_flight.insert(*id) {
-            Ok(Some(ReplayClaim {
-                in_flight: &self.in_flight,
-                id: *id,
-            }))
-        } else {
-            Ok(None)
-        }
-    }
-
-    pub fn admit(&self, id: &OpId) -> Result<(), PeerError> {
-        self.write_state(id, &ReplayState::Pending)
-    }
-
-    pub fn complete(&self, id: &OpId, reply: Vec<u8>) -> Result<(), PeerError> {
-        self.write_state(id, &ReplayState::Completed(reply))
-    }
-
-    fn write_state(&self, id: &OpId, state: &ReplayState) -> Result<(), PeerError> {
-        use std::io::Write;
-        let mut options = std::fs::OpenOptions::new();
-        options.create(true).write(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(self.path(id))?;
-        file.write_all(&state.encode())?;
-        file.sync_all()?;
-        std::fs::File::open(&self.dir)?.sync_all()?;
-        Ok(())
-    }
-}
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Verified mesh endpoint (HTTPS, loopback HTTP, or encrypted Tailscale CGNAT/ULA).
 #[derive(Clone, Debug)]
@@ -199,6 +69,9 @@ pub struct PeerClient<D: DeviceBook> {
     target: DeviceId,
     endpoint: PeerEndpoint,
     http: reqwest::Client,
+    request_timeout: Duration,
+    reconcile_window: Duration,
+    reconcile_attempt_timeout: Duration,
 }
 
 impl<D: DeviceBook> PeerClient<D> {
@@ -225,7 +98,28 @@ impl<D: DeviceBook> PeerClient<D> {
             target,
             endpoint,
             http,
+            request_timeout: REQUEST_TIMEOUT,
+            reconcile_window: RECONCILE_WINDOW,
+            reconcile_attempt_timeout: RECONCILE_ATTEMPT_TIMEOUT,
         })
+    }
+
+    /// Override the per-attempt request deadline (tests and channel tuning).
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
+        self
+    }
+
+    /// Override how long an uncertain outcome is reconciled before giving up.
+    pub fn with_reconcile_window(mut self, window: Duration) -> Self {
+        self.reconcile_window = window;
+        self
+    }
+
+    /// Override the cap on a single reconciliation attempt.
+    pub fn with_reconcile_attempt_timeout(mut self, timeout: Duration) -> Self {
+        self.reconcile_attempt_timeout = timeout;
+        self
     }
 
     pub async fn command(&self, command: PeerCommand) -> Result<serde_json::Value, PeerError> {
@@ -239,28 +133,80 @@ impl<D: DeviceBook> PeerClient<D> {
         };
         let envelope = seal_payload(REQUEST_STORE, &request, &self.identity)?;
         let body = frame_envelope(&envelope, &request)?;
+        match self.send_once(&body, &envelope, self.request_timeout).await {
+            Ok(reply) => Ok(reply),
+            Err(error) if !read_only && error.is_uncertain() => {
+                self.reconcile(&body, &envelope, error).await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Reconcile a non-read-only request whose outcome is unknown: a timeout,
+    /// a dropped connection, a gateway 5xx, or a peer that is still working.
+    /// The exact same signed frame is resent (same request id), so the peer
+    /// replays a finished reply, waits for an in-flight handler, or re-runs an
+    /// idempotent handler whose earlier attempt died. Only when the whole
+    /// window is exhausted does the caller get a plain unreachable error that
+    /// names the peer.
+    async fn reconcile(
+        &self,
+        body: &[u8],
+        envelope: &SignedOp,
+        first_failure: PeerError,
+    ) -> Result<serde_json::Value, PeerError> {
+        let deadline = tokio::time::Instant::now() + self.reconcile_window;
+        let mut last = first_failure;
+        let mut attempt = 0u32;
+        let mut may_have_reached = may_have_reached_peer(&last);
+        loop {
+            let delay = reconcile_delay(attempt);
+            let now = tokio::time::Instant::now();
+            if now + delay >= deadline {
+                break;
+            }
+            tokio::time::sleep(delay).await;
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let timeout = remaining.min(self.reconcile_attempt_timeout);
+            match self.send_once(body, envelope, timeout).await {
+                Ok(reply) => return Ok(reply),
+                Err(error) if error.is_uncertain() => {
+                    may_have_reached |= may_have_reached_peer(&error);
+                    last = error;
+                    attempt = attempt.saturating_add(1);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(self.unavailable(reconcile_reason(
+            &last,
+            self.reconcile_window,
+            may_have_reached,
+        )))
+    }
+
+    async fn send_once(
+        &self,
+        body: &[u8],
+        request_envelope: &SignedOp,
+        timeout: Duration,
+    ) -> Result<serde_json::Value, PeerError> {
         let mut response = self
             .http
             .post(self.endpoint.url.clone())
             .header(header::CONTENT_TYPE, "application/octet-stream")
-            .body(body)
+            .timeout(timeout)
+            .body(body.to_vec())
             .send()
             .await
-            .map_err(|e| {
-                if e.is_timeout() && !read_only {
-                    PeerError::OutcomeUnknown
-                } else if e.is_timeout() || e.is_connect() {
-                    PeerError::Connection(e)
-                } else {
-                    PeerError::Transport(e.to_string())
-                }
-            })?;
+            .map_err(PeerError::Connection)?;
         let status = response.status();
-        if status == OUTCOME_UNKNOWN_STATUS {
-            return Err(PeerError::OutcomeUnknown);
-        }
         if !status.is_success() {
-            return Err(PeerError::Transport(format!("http status {status}")));
+            let text = response.text().await.unwrap_or_default();
+            return Err(self.status_error(status, &text));
         }
         if response
             .content_length()
@@ -269,17 +215,71 @@ impl<D: DeviceBook> PeerClient<D> {
             return Err(PeerError::Invalid("response body too large".into()));
         }
         let mut bytes = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|e| PeerError::Transport(e.to_string()))?
-        {
+        while let Some(chunk) = response.chunk().await.map_err(PeerError::Connection)? {
             if bytes.len() as u64 + chunk.len() as u64 > MAX_RESPONSE_BYTES {
                 return Err(PeerError::Invalid("response body too large".into()));
             }
             bytes.extend_from_slice(&chunk);
         }
-        self.verify_reply(&bytes, &envelope).await
+        self.verify_reply(&bytes, request_envelope).await
+    }
+
+    fn status_error(&self, status: reqwest::StatusCode, body: &str) -> PeerError {
+        let message = serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("error")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+            })
+            .filter(|message| !message.is_empty());
+        let detail = message
+            .clone()
+            .unwrap_or_else(|| format!("http status {status}"));
+        match status.as_u16() {
+            400 => PeerError::Invalid(detail),
+            401 => PeerError::Unauthenticated,
+            409 => match detail.as_str() {
+                "definition bundle digest does not match its contents" => PeerError::DigestMismatch,
+                "definition bundle conflicts with divergent receiver state" => PeerError::Divergent,
+                // Peers still on the previous protocol answer a Pending replay
+                // with 409 and this sentence; treat it as "still working" so
+                // reconciliation keeps retrying instead of aborting the chat.
+                "request is a replay whose outcome is unknown; not retried" => {
+                    PeerError::InProgress
+                }
+                _ => PeerError::Transport(format!("http status {status}")),
+            },
+            422 => PeerError::Handler(detail),
+            501 => PeerError::Unsupported,
+            503 if message.as_deref()
+                == Some("the peer is still working on the request; retry the same request") =>
+            {
+                PeerError::InProgress
+            }
+            code if (500..600).contains(&code) => self.unavailable(format!("http status {status}")),
+            _ => PeerError::Transport(format!("http status {status}")),
+        }
+    }
+
+    fn peer_label(&self) -> String {
+        let url = &self.endpoint.url;
+        let host = match (url.host_str(), url.port()) {
+            (Some(host), Some(port)) => format!("{host}:{port}"),
+            (Some(host), None) => host.to_string(),
+            _ => "unknown host".into(),
+        };
+        let device = self.target.to_hex();
+        let short = &device[..device.len().min(8)];
+        format!("{host} (device {short})")
+    }
+
+    fn unavailable(&self, reason: impl Into<String>) -> PeerError {
+        PeerError::Unavailable {
+            peer: self.peer_label(),
+            reason: reason.into(),
+        }
     }
 
     async fn verify_reply(
@@ -310,8 +310,10 @@ impl<D: DeviceBook> PeerClient<D> {
                 "the requested operation is not supported by this handler" => {
                     PeerError::Unsupported
                 }
+                // Older peers stored this sentence as a handler error on a
+                // Pending replay; keep reconciling instead of aborting.
                 "request is a replay whose outcome is unknown; not retried" => {
-                    PeerError::OutcomeUnknown
+                    PeerError::InProgress
                 }
                 _ => PeerError::Handler(error),
             });
@@ -319,5 +321,72 @@ impl<D: DeviceBook> PeerClient<D> {
         payload
             .payload
             .ok_or_else(|| PeerError::Transport("reply carried no payload".into()))
+    }
+}
+
+impl PeerError {
+    /// True when the request may have reached the peer and its outcome is not
+    /// yet known, so resending the same signed frame is safe and useful.
+    fn is_uncertain(&self) -> bool {
+        match self {
+            Self::Connection(_) | Self::InProgress | Self::Unavailable { .. } => true,
+            Self::Transport(message) => {
+                message.starts_with("http status 5") || message.starts_with("http status 429")
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Bounded exponential backoff with +/-25% jitter derived from the wall clock,
+/// so concurrent clients do not retry in lockstep.
+fn reconcile_delay(attempt: u32) -> Duration {
+    let exp = RECONCILE_BASE_DELAY
+        .saturating_mul(1u32 << attempt.min(5))
+        .min(RECONCILE_MAX_DELAY);
+    let millis = exp.as_millis() as u64;
+    let spread = (millis / 4).max(1);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos() as u64;
+    let offset = nanos.wrapping_mul(2_654_435_761) % (spread * 2 + 1);
+    Duration::from_millis(millis.saturating_sub(spread) + offset)
+}
+
+/// True when an attempt may have delivered bytes to the peer, so resending may
+/// duplicate work and the person must check the chat first.
+fn may_have_reached_peer(error: &PeerError) -> bool {
+    match error {
+        PeerError::Connection(cause) => cause.is_timeout() || !cause.is_connect(),
+        PeerError::InProgress | PeerError::Unavailable { .. } => true,
+        PeerError::Transport(message) => {
+            message.starts_with("http status 5") || message.starts_with("http status 429")
+        }
+        _ => false,
+    }
+}
+
+fn reconcile_reason(last: &PeerError, window: Duration, may_have_reached: bool) -> String {
+    let secs = window.as_secs().max(1);
+    match last {
+        PeerError::Unavailable { reason, .. } => reason.clone(),
+        PeerError::Connection(cause) if cause.is_timeout() => {
+            format!("requests timed out and the peer did not answer within {secs}s of retries")
+        }
+        _ if may_have_reached => match last {
+            PeerError::Connection(_) => {
+                format!("connection dropped before the peer replied while reconciling for {secs}s")
+            }
+            PeerError::InProgress => {
+                format!("the request did not finish within {secs}s of retries")
+            }
+            other => other.to_string(),
+        },
+        PeerError::Connection(cause) => {
+            format!("connection failed while reconciling for {secs}s: {cause}")
+        }
+        PeerError::InProgress => format!("the request did not finish within {secs}s of retries"),
+        other => other.to_string(),
     }
 }
