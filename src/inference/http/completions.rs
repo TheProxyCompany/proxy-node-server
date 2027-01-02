@@ -10,6 +10,10 @@ use serde::{Deserialize, Serialize};
 
 use super::InferenceHttpState;
 
+#[path = "completions_stream.rs"]
+mod stream;
+use stream::stream_completions;
+
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum PromptField {
@@ -42,6 +46,8 @@ pub(crate) struct CompletionRequest {
     top_k: i32,
     #[serde(default)]
     apply_chat_template: bool,
+    #[serde(default)]
+    return_progress: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -101,12 +107,6 @@ pub(crate) async fn handle_completion_request(
         Err(response) => return response,
     };
 
-    if request.stream {
-        return super::json_detail_response(
-            StatusCode::NOT_IMPLEMENTED,
-            "Streaming is not supported in this version.",
-        );
-    }
     if request.n < 1 {
         return super::json_detail_response(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -149,6 +149,12 @@ pub(crate) async fn handle_completion_request(
         return super::json_detail_response(
             StatusCode::UNPROCESSABLE_ENTITY,
             "top_k must be non-negative.",
+        );
+    }
+    if request.stream && request.best_of.is_some_and(|best_of| best_of != request.n) {
+        return super::json_detail_response(
+            StatusCode::BAD_REQUEST,
+            "Streaming cannot rank candidates before they finish.",
         );
     }
     if let Some(best_of) = request.best_of
@@ -211,9 +217,21 @@ pub(crate) async fn handle_completion_request(
             inference_request.n = Some(final_candidates);
             inference_request.best_of = Some(best_of);
             inference_request.final_candidates = Some(final_candidates.min(best_of));
+            inference_request.return_progress = request.return_progress;
             inference_request
         })
         .collect::<Vec<_>>();
+
+    if request.stream {
+        return stream_completions(
+            state,
+            request.model.clone(),
+            inference_requests,
+            request.return_progress == Some(true),
+            final_candidates.max(1) as usize,
+        )
+        .await;
+    }
 
     let results = join_all(
         inference_requests

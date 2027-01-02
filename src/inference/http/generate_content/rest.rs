@@ -343,9 +343,9 @@ pub(crate) fn gemini_code_and_status_for_backend(
     error: &BackendError,
 ) -> (StatusCode, &'static str) {
     match error {
-        BackendError::InvalidModel(_) | BackendError::InvalidRequest(_) => {
-            (StatusCode::BAD_REQUEST, "INVALID_ARGUMENT")
-        }
+        BackendError::InvalidModel(_)
+        | BackendError::InvalidRequest(_)
+        | BackendError::PromptTooLarge { .. } => (StatusCode::BAD_REQUEST, "INVALID_ARGUMENT"),
         BackendError::ModelFailed(_) => (StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE"),
         BackendError::BackendUnavailable(_) => (StatusCode::BAD_GATEWAY, "UNAVAILABLE"),
         BackendError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL"),

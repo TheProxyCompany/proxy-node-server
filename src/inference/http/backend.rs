@@ -64,6 +64,14 @@ pub enum BackendError {
     /// A gateway or firewall blocked the request before it reached a provider.
     #[error("Blocked by gateway firewall: {0}")]
     GatewayBlocked(String),
+    /// A prompt exceeds the memory guard ceiling and was never submitted.
+    #[error(
+        "The prompt is too large for this model: {prompt_tokens} tokens exceeds the memory guard limit of {limit_tokens} tokens. Shorten the prompt or raise ORCHARD_PROMPT_LIMIT_TOKENS."
+    )]
+    PromptTooLarge {
+        prompt_tokens: usize,
+        limit_tokens: usize,
+    },
     /// A route plan's last error, with every route that failed on the way in the order tried.
     #[error("{0}")]
     Routed(Box<BackendError>, Vec<RouteFailure>),
@@ -72,7 +80,9 @@ pub enum BackendError {
 impl BackendError {
     pub fn status_code(&self) -> StatusCode {
         match self {
-            Self::InvalidModel(_) | Self::InvalidRequest(_) => StatusCode::BAD_REQUEST,
+            Self::InvalidModel(_) | Self::InvalidRequest(_) | Self::PromptTooLarge { .. } => {
+                StatusCode::BAD_REQUEST
+            }
             Self::ModelFailed(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::BackendUnavailable(_) => StatusCode::BAD_GATEWAY,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -112,6 +122,16 @@ impl From<InferenceError> for BackendError {
     fn from(err: InferenceError) -> Self {
         if let InferenceError::GatewayBlocked { message } = err {
             return Self::GatewayBlocked(message);
+        }
+        if let InferenceError::PromptTooLarge {
+            prompt_tokens,
+            limit_tokens,
+        } = &err
+        {
+            return Self::PromptTooLarge {
+                prompt_tokens: *prompt_tokens,
+                limit_tokens: *limit_tokens,
+            };
         }
         if let Some(status) = err
             .status_code()
@@ -181,6 +201,26 @@ pub trait InferenceHttpBackend: Send + Sync {
         model: &ReadyModel,
         inputs: Vec<String>,
     ) -> Result<Vec<Vec<f32>>, BackendError>;
+    async fn tokenize(
+        &self,
+        model: &ReadyModel,
+        input: super::tokenize::TokenizeInput,
+    ) -> Result<super::tokenize::TokenizeResponse, BackendError> {
+        let _ = (model, input);
+        Err(BackendError::InvalidRequest(
+            "Tokenization is not supported by this backend.".to_string(),
+        ))
+    }
+    async fn detokenize(
+        &self,
+        model: &ReadyModel,
+        tokens: Vec<i64>,
+    ) -> Result<String, BackendError> {
+        let _ = (model, tokens);
+        Err(BackendError::InvalidRequest(
+            "Tokenization is not supported by this backend.".to_string(),
+        ))
+    }
     async fn model_status(&self, model_id: &str) -> Result<ModelStatusPayload, BackendError>;
     async fn list_models(&self) -> Result<Vec<ListedModel>, BackendError>;
     async fn list_gemini_models(&self) -> Result<Vec<ListedModel>, BackendError> {

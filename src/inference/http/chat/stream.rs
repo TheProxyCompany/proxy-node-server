@@ -121,6 +121,15 @@ pub(crate) async fn stream_chat_responses(
                 }
             };
 
+            if let ResponseEvent::PromptProgress(payload) = &event {
+                yield Ok(crate::inference::http::progress::chat_progress_event(
+                    &completion_id,
+                    created_at,
+                    &requested_model,
+                    payload,
+                ));
+                continue;
+            }
             if let ResponseEvent::OutputItemDone(payload) = &event
                 && let ResponseOutputItem::Reasoning(reasoning) = &payload.item
                     && let Some(details) = reasoning

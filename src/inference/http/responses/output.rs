@@ -233,6 +233,7 @@ pub(crate) fn response_event_payload(event: ResponseEvent) -> Result<Value, serd
             }
             Ok(value)
         }
+        ResponseEvent::PromptProgress(payload) => add_event_type("prompt_progress", payload),
         ResponseEvent::Done => Ok(json!({ "type": "done" })),
     }
 }

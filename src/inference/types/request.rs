@@ -119,6 +119,9 @@ pub struct InferenceRequest {
     /// Number of top log probabilities to return
     #[serde(skip_serializing_if = "Option::is_none")]
     pub top_logprobs: Option<i32>,
+    /// Ask the backend for prompt prefill progress events on the stream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_progress: Option<bool>,
 }
 
 pub fn is_default_image_input_mode(mode: &ImageInputMode) -> bool {
@@ -235,6 +238,7 @@ impl InferenceRequest {
             reasoning_effort: None,
             task_name: None,
             top_logprobs: None,
+            return_progress: None,
         }
     }
 

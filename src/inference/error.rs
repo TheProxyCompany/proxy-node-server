@@ -59,6 +59,15 @@ pub enum InferenceError {
     #[error("Invalid request: {0}")]
     InvalidRequest(String),
 
+    /// A prompt exceeds the memory guard ceiling and was never submitted.
+    #[error(
+        "The prompt is too large for this model: {prompt_tokens} tokens exceeds the memory guard limit of {limit_tokens} tokens. Shorten the prompt or raise ORCHARD_PROMPT_LIMIT_TOKENS."
+    )]
+    PromptTooLarge {
+        prompt_tokens: usize,
+        limit_tokens: usize,
+    },
+
     /// Stream parsing error
     #[error("Failed to parse stream: {0}")]
     StreamParse(String),
@@ -140,7 +149,7 @@ impl InferenceError {
             Self::Network(msg) if msg == "Request timed out" => "timeout",
             Self::Network(_) => "network",
             Self::Connect(_) => "connect",
-            Self::InvalidRequest(_) => "invalid_request",
+            Self::InvalidRequest(_) | Self::PromptTooLarge { .. } => "invalid_request",
             Self::StreamParse(_) => "stream_error",
             Self::Cancelled | Self::Internal(_) => "internal",
         }
@@ -285,6 +294,7 @@ impl InferenceError {
             Self::InsufficientQuota { .. } => Some(402),
             Self::RateLimited { .. } => Some(429),
             Self::NoApiKeyOrCreditsAvailable(_) | Self::NoCredentials(_) => Some(401),
+            Self::PromptTooLarge { .. } => Some(400),
             _ => None,
         }
     }

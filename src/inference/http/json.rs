@@ -125,7 +125,9 @@ pub fn stream_error_kind(error: &BackendError) -> &'static str {
             "authentication_error"
         }
         BackendError::Status(status, _) if *status == StatusCode::FORBIDDEN => "permission_error",
-        BackendError::InvalidModel(_) | BackendError::InvalidRequest(_) => "invalid_request_error",
+        BackendError::InvalidModel(_)
+        | BackendError::InvalidRequest(_)
+        | BackendError::PromptTooLarge { .. } => "invalid_request_error",
         BackendError::Status(status, _) if status.is_client_error() => "invalid_request_error",
         BackendError::ModelFailed(_)
         | BackendError::BackendUnavailable(_)

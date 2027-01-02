@@ -387,6 +387,17 @@ pub struct StreamErrorEvent {
     pub error: StreamErrorDetail,
 }
 
+/// Prefill progress for a streaming request that asked for `return_progress`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptProgressEvent {
+    pub sequence_number: u64,
+    pub prompt_index: u32,
+    pub total: u32,
+    pub cache: u32,
+    pub processed: u32,
+    pub time_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ResponseEvent {
     ResponseCreated(ResponseCreatedEvent),
@@ -411,6 +422,7 @@ pub enum ResponseEvent {
     ReasoningDone(ReasoningDoneEvent),
     ReasoningSummaryTextDelta(ReasoningSummaryTextDeltaEvent),
     ReasoningSummaryTextDone(ReasoningSummaryTextDoneEvent),
+    PromptProgress(PromptProgressEvent),
     Error(StreamErrorEvent),
     Done,
 }
@@ -440,6 +452,7 @@ impl ResponseEvent {
             Self::ReasoningDone(_) => "response.reasoning.done",
             Self::ReasoningSummaryTextDelta(_) => "response.reasoning_summary_text.delta",
             Self::ReasoningSummaryTextDone(_) => "response.reasoning_summary_text.done",
+            Self::PromptProgress(_) => "prompt_progress",
             Self::Error(_) => "error",
             Self::Done => "done",
         }

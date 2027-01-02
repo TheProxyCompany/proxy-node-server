@@ -10,7 +10,11 @@ pub mod generate_content;
 pub mod json;
 pub mod messages;
 pub mod models;
+#[cfg(test)]
+mod omlx_parity_tests;
+pub mod progress;
 pub mod responses;
+pub mod tokenize;
 
 use std::sync::Arc;
 
@@ -58,6 +62,10 @@ pub fn router(state: Arc<InferenceHttpState>) -> Router {
             "/v1/embeddings",
             post(embeddings::handle_embeddings_request),
         )
+        .route("/tokenize", post(tokenize::handle_tokenize))
+        .route("/v1/tokenize", post(tokenize::handle_tokenize))
+        .route("/detokenize", post(tokenize::handle_detokenize))
+        .route("/v1/detokenize", post(tokenize::handle_detokenize))
         .route("/v1/models", get(models::list_models))
         .route(
             "/v1/models/{model_id}/status",
@@ -69,6 +77,23 @@ pub fn router(state: Arc<InferenceHttpState>) -> Router {
 }
 
 pub fn map_backend_error(error: BackendError) -> axum::response::Response {
+    if let BackendError::PromptTooLarge {
+        prompt_tokens,
+        limit_tokens,
+    } = &error
+    {
+        let body = json!({
+            "error": {
+                "message": error.to_string(),
+                "type": "invalid_request_error",
+                "param": null,
+                "code": "prompt_too_large",
+                "prompt_tokens": prompt_tokens,
+                "limit_tokens": limit_tokens,
+            }
+        });
+        return (StatusCode::BAD_REQUEST, axum::Json(body)).into_response();
+    }
     let status = error.status_code();
     let message = error.to_string();
     let mut body = json!({ "detail": message });

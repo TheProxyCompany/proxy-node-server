@@ -26,6 +26,7 @@ pub(crate) fn build_instance_inference_request(
     request: &ChatCompletionRequest,
 ) -> Result<InferenceRequest, String> {
     let mut inference = build_inference_request(model, instance, request.tool_choice.as_ref())?;
+    inference.return_progress = request.return_progress;
     let no_reasoning = request.reasoning.is_none() && request.reasoning_effort.is_none();
     if no_reasoning {
         inference.reasoning = None;

@@ -442,6 +442,8 @@ pub(crate) struct ChatCompletionRequest {
     #[serde(default)]
     pub(crate) stream_options: Option<Value>,
     #[serde(default)]
+    pub(crate) return_progress: Option<bool>,
+    #[serde(default)]
     pub(crate) cache_control: Option<Value>,
     #[serde(default)]
     pub(crate) best_of: Option<OneOrMany<i32>>,
