@@ -10,7 +10,7 @@ use super::image_compress::prepare_image_for_inference;
 use super::{ImageSource, decode_flexible_base64, resolve_media_type};
 
 const CONTENT_IMAGE_CACHE_CAPACITY: usize = 64;
-const CONTENT_IMAGE_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+const CONTENT_IMAGE_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 struct ContentImageCache {
     entries: VecDeque<(String, (String, Arc<String>))>,
