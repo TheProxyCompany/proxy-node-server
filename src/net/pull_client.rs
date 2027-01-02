@@ -331,7 +331,9 @@ where
             .await?;
         if catching_up && claim_safe > committed_claim_safe {
             // One coverage claim per batch, after the whole batch committed.
-            socket.advance_local_coverage(origin, keys[claim_safe - 1])?;
+            socket
+                .commit_local_coverage(peer, origin, keys[claim_safe - 1])
+                .await?;
         }
         applied += admitted;
         if let Some(error) = admit_error {
@@ -368,8 +370,8 @@ where
             |admitted_total, _| {
                 if !catching_up && admitted_total > 0 {
                     current.after = backfill_seqs[admitted_total - 1];
-                    *cursor = Some(current);
                     socket.save_relay_cursor(peer, current)?;
+                    *cursor = Some(current);
                 }
                 Ok(())
             },
@@ -379,12 +381,12 @@ where
         // The batch committed behind this cursor; persist it once below with
         // the page's final position instead of once per writer quantum.
         current.after = backfill_seqs[admitted - 1];
-        *cursor = Some(current);
     }
     applied += admitted;
     if let Some(error) = admit_error {
         if catching_up && admitted > 0 {
-            socket.save_relay_cursor(peer, current)?;
+            socket.commit_relay_cursor(peer, current).await?;
+            *cursor = Some(current);
         }
         return Err(error);
     }

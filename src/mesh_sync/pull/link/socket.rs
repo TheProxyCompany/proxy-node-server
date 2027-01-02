@@ -97,6 +97,20 @@ impl<
             })
     }
 
+    #[allow(clippy::manual_async_fn)]
+    fn commit_local_coverage(
+        &self,
+        peer: &DeviceId,
+        origin: &DeviceId,
+        key: OrderKey,
+    ) -> impl Future<Output = Result<(), SqliteError>> + Send {
+        async move {
+            let _apply_permit = acquire_apply_permit(self.pool, self.mesh, peer).await?;
+            vouch_fence(self.mesh, peer, self.required_vouch)?;
+            self.advance_local_coverage(origin, key)
+        }
+    }
+
     fn save_relay_cursor(&self, peer: &DeviceId, cursor: RelayCursor) -> Result<(), SqliteError> {
         persist_relay_cursor(&**self.pool, peer, to_gc_cursor(cursor))
     }

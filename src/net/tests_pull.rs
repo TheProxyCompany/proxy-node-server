@@ -3,6 +3,7 @@
 //! [`MeshPullSocket`].
 
 mod catchup;
+mod coalescing;
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};

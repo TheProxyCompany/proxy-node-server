@@ -173,6 +173,18 @@ pub trait MeshPullSocket {
         Ok(())
     }
 
+    fn commit_local_coverage(
+        &self,
+        _peer: &DeviceId,
+        origin: &DeviceId,
+        key: OrderKey,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send
+    where
+        Self: Sync,
+    {
+        async move { self.advance_local_coverage(origin, key) }
+    }
+
     /// Monotonically persist `peer`'s relay cursor inside an already-acquired
     /// write quantum.
     fn save_relay_cursor(&self, _peer: &DeviceId, _cursor: RelayCursor) -> Result<(), Self::Error> {
