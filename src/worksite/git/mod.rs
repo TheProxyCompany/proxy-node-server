@@ -1,5 +1,5 @@
-//! Git access for the worksite engine. This module (and its submodules) is the
-//! only place that names `worktrunk::`.
+//! Git access for the worksite engine. This module and its submodules own
+//! every git invocation the engine makes.
 
 mod external;
 mod locks;
