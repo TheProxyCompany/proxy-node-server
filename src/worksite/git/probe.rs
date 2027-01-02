@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::{PUSH_TIMEOUT, TimedGitOutcome, git, git_bounded, git_output, git_timed};
+use super::{
+    PUSH_TIMEOUT, TimedGitOutcome, contains_commit, git, git_bounded, git_output, git_timed,
+};
 
 const CHERRY_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -158,10 +160,40 @@ fn ahead_count(dir: &Path, branch: &str) -> Option<i64> {
     Some(unlanded + merges)
 }
 
+fn root_head_is_on_origin_default(path: &Path) -> bool {
+    let Some(head) = head_sha(path) else {
+        return false;
+    };
+    contains_commit(path, "origin/main", &head) == Some(true)
+        || contains_commit(path, "origin/HEAD", &head) == Some(true)
+}
+
+fn submodule_matches_gitlink(parent_dir: &Path, sub_rel: &str, sub_dir: &Path) -> bool {
+    let Ok(recorded) = git(
+        parent_dir,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("HEAD:{sub_rel}"),
+        ],
+    ) else {
+        return false;
+    };
+    let Some(actual) = head_sha(sub_dir) else {
+        return false;
+    };
+    !recorded.is_empty() && recorded == actual
+}
+
 pub fn refresh_upstreams(path: &Path) {
+    let root_on_origin = root_head_is_on_origin_default(path);
     for sub in submodule_paths(path) {
         let sub_dir = path.join(&sub);
         if !sub_dir.join(".git").exists() {
+            continue;
+        }
+        if root_on_origin && submodule_matches_gitlink(path, &sub, &sub_dir) {
             continue;
         }
         let branch = submodule_branch(path, &sub);
@@ -305,8 +337,16 @@ pub fn probe(path: &Path) -> SiteHealth {
         Err(_) => health.probe_ok = false,
     }
     // An unfinished operation need not change the parent gitlink.
-    let mut pending: Vec<_> = submodules.into_iter().map(|sub| (sub, true)).collect();
-    while let Some((sub, direct)) = pending.pop() {
+    // A submodule checked out at the exact gitlink recorded by an upstream
+    // origin default-branch root commit is upstream state, not local work,
+    // even if that pinned commit is not an ancestor of the submodule's
+    // origin/<branch>.
+    let root_on_origin = root_head_is_on_origin_default(path);
+    let mut pending: Vec<_> = submodules
+        .into_iter()
+        .map(|sub| (path.to_path_buf(), sub.clone(), sub, true, root_on_origin))
+        .collect();
+    while let Some((parent_dir, rel_sub, sub, direct, parent_pinned)) = pending.pop() {
         let sub_dir = path.join(&sub);
         if !sub_dir.join(".git").exists() {
             continue;
@@ -316,12 +356,20 @@ pub fn probe(path: &Path) -> SiteHealth {
             continue;
         };
         let dirty = porcelain_count(&sub_dir, &children, false);
-        pending.extend(
-            children
-                .into_iter()
-                .map(|child| (format!("{sub}/{child}"), false)),
-        );
-        let ahead = if direct {
+        let pinned_by_upstream =
+            parent_pinned && submodule_matches_gitlink(&parent_dir, &rel_sub, &sub_dir);
+        pending.extend(children.into_iter().map(|child| {
+            (
+                sub_dir.clone(),
+                child.clone(),
+                format!("{sub}/{child}"),
+                false,
+                pinned_by_upstream,
+            )
+        }));
+        let ahead = if pinned_by_upstream {
+            Some(0)
+        } else if direct {
             ahead_count(&sub_dir, &submodule_branch(path, &sub))
         } else {
             root_ahead(&sub_dir)
@@ -360,3 +408,7 @@ pub fn head_subject(path: &Path) -> Option<String> {
         .ok()
         .filter(|subject| !subject.is_empty())
 }
+
+#[cfg(test)]
+#[path = "probe_tests.rs"]
+mod tests;
