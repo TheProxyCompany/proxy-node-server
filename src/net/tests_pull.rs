@@ -4,6 +4,7 @@
 
 mod catchup;
 mod coalescing;
+mod priming;
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
