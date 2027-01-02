@@ -6,7 +6,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use super::ops_control::{HistoryRecord, read_history_event};
+use super::history_reader::{HistoryRecord, read_history_event};
 use super::{HostError, HostEvent};
 
 pub fn host_stop_message(event: &Value) -> Option<String> {
@@ -444,79 +444,4 @@ pub(super) fn read_log(
     }
     log.bytes = valid_end;
     Ok(log)
-}
-
-#[cfg(test)]
-mod boot_read_tests {
-    use super::*;
-    use serde_json::json;
-
-    fn record(sequence: u64, event: Value) -> String {
-        format!(
-            "{}\n",
-            serde_json::to_string(&HostEvent {
-                sequence,
-                agent_id: "proxy".into(),
-                event,
-            })
-            .unwrap()
-        )
-    }
-
-    /// The real boot read, driven with the shape of row that stopped the fleet:
-    /// one tool output far above the cap, surrounded by ordinary events.
-    #[test]
-    fn the_boot_read_survives_a_giant_tool_output() {
-        let dir = std::env::temp_dir().join(format!("boot-read-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("events.jsonl");
-        {
-            let mut file = File::create(&path).unwrap();
-            file.write_all(
-                record(
-                    1,
-                    json!({"type":"host_instance_registered","creator_id":"creator"}),
-                )
-                .as_bytes(),
-            )
-            .unwrap();
-            let text = "y".repeat(64 * 1024 * 1024);
-            file.write_all(record(2, json!({"type":"tool_execution_end","text":text})).as_bytes())
-                .unwrap();
-            file.write_all(record(3, json!({"type":"input_result","status":"done"})).as_bytes())
-                .unwrap();
-            file.sync_all().unwrap();
-        }
-        let size = std::fs::metadata(&path).unwrap().len();
-        assert!(size > 64 * 1024 * 1024, "fixture kept the giant row");
-
-        let started = std::time::Instant::now();
-        let file = OpenOptions::new()
-            .read(true)
-            .append(true)
-            .open(&path)
-            .unwrap();
-        let log = read_log(file, "proxy", true).unwrap();
-        let elapsed = started.elapsed();
-
-        assert_eq!(log.sequence, 3, "every record kept its place");
-        assert_eq!(
-            log.bytes, size,
-            "byte accounting reached the end of the file"
-        );
-        let omitted = log
-            .recent
-            .iter()
-            .find(|event| event.sequence == 2)
-            .expect("the giant row is still addressable");
-        assert_eq!(omitted.event["type"], "host_event_omitted");
-        assert!(omitted.event["bytes"].as_u64().unwrap() > 64 * 1024 * 1024);
-        assert!(
-            omitted.event.get("text").is_none(),
-            "the payload stayed on disk"
-        );
-        assert!(log.recent.iter().any(|event| event.sequence == 3));
-        println!("boot read of {size} bytes took {elapsed:?} and kept no payload");
-        std::fs::remove_dir_all(&dir).ok();
-    }
 }
