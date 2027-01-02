@@ -207,7 +207,7 @@ pub fn party_route(method: &Method, path: &str) -> PartyRoute {
         return PartyRoute::Nothing;
     }
     let allowed = match tail {
-        "" | "queue-idle" | "events" => *method == Method::GET,
+        "" | "queue-idle" => *method == Method::GET,
         "messages" => *method == Method::GET || *method == Method::POST,
         _ => false,
     };
@@ -352,4 +352,39 @@ pub async fn enforce_localhost_origin(req: Request<Body>, next: Next) -> Respons
         return StatusCode::FORBIDDEN.into_response();
     }
     next.run(req).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn party_route_forbids_thread_events_sse_and_keeps_thread_message_routes() {
+        assert_eq!(
+            party_route(&Method::POST, "/client/v1/threads"),
+            PartyRoute::OpenThread
+        );
+        for (method, path) in [
+            (Method::GET, "/client/v1/threads/t1"),
+            (Method::GET, "/client/v1/threads/t1/messages"),
+            (Method::POST, "/client/v1/threads/t1/messages"),
+            (Method::GET, "/client/v1/threads/t1/queue-idle"),
+        ] {
+            assert_eq!(
+                party_route(&method, path),
+                PartyRoute::Thread("t1".to_string()),
+                "{method} {path}"
+            );
+        }
+        for (method, path) in [
+            (Method::GET, "/client/v1/threads/t1/events"),
+            (Method::POST, "/client/v1/threads/t1/events"),
+        ] {
+            assert_eq!(
+                party_route(&method, path),
+                PartyRoute::Nothing,
+                "{method} {path}"
+            );
+        }
+    }
 }
