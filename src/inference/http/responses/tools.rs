@@ -1,5 +1,6 @@
 use super::*;
 const HOSTED_TOOL_TYPES: &[&str] = &[
+    "clock",
     "web_search",
     "web_search_preview",
     "file_search",

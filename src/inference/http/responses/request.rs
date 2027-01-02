@@ -27,6 +27,7 @@ pub(super) fn build_inference_request(
     model: &crate::inference::http::ReadyModel,
     request: &ResponsesRequestBody,
 ) -> Result<InferenceRequest, String> {
+    validate_persistent(&model.model, request)?;
     let reasoning_effort = match request
         .reasoning
         .as_ref()
@@ -172,4 +173,100 @@ pub(super) fn build_inference_request(
         unrepresentable_on_translated,
     }));
     Ok(inference_request)
+}
+
+// A hosted clock and a fixed deadline must survive native Responses replay together.
+// Never translate this to a best-effort reasoning level on another provider.
+fn validate_persistent(model: &ModelId, request: &ResponsesRequestBody) -> Result<(), String> {
+    let Some(ReasoningValue::Object { effort, fields }) = &request.reasoning else {
+        return Ok(());
+    };
+    let Some(mode) = fields.get("experimental").and_then(|v| v.get("persistent")) else {
+        return Ok(());
+    };
+    if model.name != "gpt-6.3-astra"
+        || model.api_format != ApiFormat::Responses
+        || !can_reach_native_responses(model)
+    {
+        return Err("Persistent reasoning requires GPT-6.3 Astra on native Responses".into());
+    }
+    if mode.get("deadline").and_then(Value::as_str) != Some("24h") {
+        return Err("Persistent reasoning requires deadline 24h".into());
+    }
+    if effort.is_some() || request.reasoning_effort.is_some() {
+        return Err("Remove fixed reasoning effort when selecting persistent reasoning".into());
+    }
+    if !request
+        .tools
+        .iter()
+        .flatten()
+        .any(|tool| tool["type"] == "clock")
+    {
+        return Err("Persistent reasoning requires the hosted clock tool".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod persistent_tests {
+    use super::*;
+    use crate::inference::http::ReadyModel;
+
+    fn body() -> Value {
+        json!({"model":"gpt-6.3-astra","input":"Compare two measurements.",
+               "reasoning":{"experimental":{"persistent":{"deadline":"24h"}}},
+               "tools":[{"type":"clock"}]})
+    }
+    fn build(id: ModelId, value: Value) -> Result<Value, String> {
+        let model = ReadyModel {
+            requested_id: id.name.clone(),
+            model: id,
+        };
+        let req = build_inference_request(&model, &serde_json::from_value(value).unwrap())?;
+        Ok(crate::inference::cloud::responses::build_request(&req))
+    }
+    #[test]
+    fn clock_and_timing_items_round_trip() {
+        let mut request = body();
+        request["input"] = json!([
+            {"type":"message","role":"user","content":"Measure."},
+            {"type":"reasoning_deadline","deadline":"2026-12-16T00:00:00Z","reason":"activated"},
+            {"type":"current_time_reminder","current_time":"2026-12-15T00:00:01Z"},
+            {"type":"clock_call","call_id":"c1"},
+            {"type":"clock_call_output","call_id":"c1","output":"2026-12-15T00:00:02Z"}
+        ]);
+        let out = build(ModelId::responses("gpt-6.3-astra"), request.clone()).unwrap();
+        assert_eq!(out["reasoning"], request["reasoning"]);
+        assert_eq!(out["tools"], request["tools"]);
+        assert_eq!(
+            out["input"].as_array().unwrap()[1..],
+            request["input"].as_array().unwrap()[1..]
+        );
+    }
+    #[test]
+    fn reject_unsupported_combinations() {
+        for model in [
+            ModelId::orchard("gpt-6.3-astra"),
+            ModelId::responses("other"),
+            ModelId::chat_completions("gpt-6.3-astra"),
+        ] {
+            assert!(build(model, body()).is_err());
+        }
+        for (key, v) in [
+            ("tools", json!([])),
+            ("reasoning_effort", json!("high")),
+            (
+                "reasoning",
+                json!({"effort":"high","experimental":{"persistent":{"deadline":"24h"}}}),
+            ),
+            (
+                "reasoning",
+                json!({"experimental":{"persistent":{"deadline":"1h"}}}),
+            ),
+        ] {
+            let mut req = body();
+            req[key] = v;
+            assert!(build(ModelId::responses("gpt-6.3-astra"), req).is_err());
+        }
+    }
 }
