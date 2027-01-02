@@ -406,16 +406,10 @@ impl AgentHost {
         self.closing.store(true, Ordering::SeqCst);
         let agents: Vec<_> = self.agents.lock().unwrap().values().cloned().collect();
         futures_util::future::join_all(agents.into_iter().map(|agent| async move {
-            let is_spawned_task = agent.creator.is_some();
-            let mode = if is_spawned_task {
-                ShutdownMode::CancelInstance
-            } else {
-                ShutdownMode::PreserveShell
-            };
             let mut process = agent.process.lock().await;
             agent.generation.fetch_add(1, Ordering::SeqCst);
             if let Some(stop) = process.stop.take() {
-                let _ = stop.send(Some(mode));
+                let _ = stop.send(Some(ShutdownMode::PreserveShell));
             }
             process.wait_for_supervisor().await;
             let mut unreaped = agent.unreaped.lock().await;
