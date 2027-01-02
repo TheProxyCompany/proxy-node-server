@@ -83,10 +83,32 @@ pub fn map_backend_error(error: BackendError) -> axum::response::Response {
 
 /// Seat attribution captured at HTTP request admission so late completions or errors
 /// from an abandoned turn cannot cross into a newer turn on the same seat.
+fn affinity_slug(raw: &str) -> Option<String> {
+    let mut slug = String::with_capacity(raw.len());
+    let mut sep = false;
+    for ch in raw.chars() {
+        if matches!(ch, '\'' | '\u{2018}' | '\u{2019}') {
+            continue;
+        }
+        if ch.is_ascii_alphanumeric() {
+            if sep && !slug.is_empty() {
+                slug.push('-');
+            }
+            slug.push(ch.to_ascii_lowercase());
+            sep = false;
+        } else if !slug.is_empty() {
+            sep = true;
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SeatRequest {
     token: Option<String>,
     origin_turn: Option<String>,
+    affinity_participant: Option<String>,
 }
 
 impl SeatRequest {
@@ -96,7 +118,19 @@ impl SeatRequest {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "))
             .map(str::to_string);
-        Self::from_token(token)
+        Self::from_headers_with_token(headers, token)
+    }
+
+    pub fn from_headers_with_token(headers: &axum::http::HeaderMap, token: Option<String>) -> Self {
+        let mut req = Self::from_token(token);
+        if req.participant().is_none() {
+            req.affinity_participant = headers
+                .get("x-session-affinity")
+                .and_then(|v| v.to_str().ok())
+                .and_then(affinity_slug)
+                .map(|slug| format!("proxy.direct.{slug}:{slug}"));
+        }
+        req
     }
 
     pub fn from_token(token: Option<String>) -> Self {
@@ -104,13 +138,21 @@ impl SeatRequest {
             .as_deref()
             .and_then(crate::inference::seat_usage::participant_for_token)
             .and_then(crate::inference::seat_usage::current_active_turn);
-        Self { token, origin_turn }
+        Self {
+            token,
+            origin_turn,
+            affinity_participant: None,
+        }
     }
 
     pub fn participant(&self) -> Option<&str> {
         self.token
             .as_deref()
             .and_then(crate::inference::seat_usage::participant_for_token)
+    }
+
+    pub fn wire_participant(&self) -> Option<&str> {
+        self.participant().or(self.affinity_participant.as_deref())
     }
 
     pub fn token(&self) -> Option<&str> {
