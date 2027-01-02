@@ -302,6 +302,7 @@ pub(crate) fn materialize_pass(
                 }
                 return Err(error);
             }
+            crate::file_watch::record_party_folder_synced(&folder);
             if db.get_app_config(&failed_key).ok().flatten().is_some() {
                 let _ = db.delete_app_config(&failed_key);
             }

@@ -143,6 +143,9 @@ pub trait RowSyncHost {
 
 pub(crate) const LIVE_APPLY_WORK_QUANTUM: Duration = Duration::from_millis(150);
 pub(crate) const LIVE_APPLY_TRANSACTION_BUDGET: Duration = Duration::from_millis(1_500);
+/// Catch-up batches commit once for the whole batch; the longer budget lets a
+/// full batch transaction finish instead of splitting on the 150ms live slice.
+pub(crate) const CATCHUP_APPLY_TRANSACTION_BUDGET: Duration = Duration::from_millis(3_000);
 pub(crate) const MAINTENANCE_PAGE_MAX_ENVELOPE_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const REPLAY_COMPLETION_BUDGET: Duration = Duration::from_secs(5);
 pub(crate) const REPLAY_COMPLETION_CLAIM_TTL: Duration = Duration::from_secs(30);
@@ -171,6 +174,9 @@ pub fn set_projection_post_stage_yield_once() {
 pub struct NodeRowStore<H: RowSyncHost> {
     pub(crate) db: H,
     pub(crate) transaction_budget: Duration,
+    /// While true, a batch transaction runs until its budget instead of
+    /// stopping at the 150ms live-apply work slice.
+    pub(crate) catchup_batching: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -253,7 +259,19 @@ impl<H: RowSyncHost> NodeRowStore<H> {
         Ok(Self {
             db,
             transaction_budget: LIVE_APPLY_TRANSACTION_BUDGET,
+            catchup_batching: false,
         })
+    }
+
+    /// Commit each catch-up batch in one transaction and use the longer
+    /// catch-up transaction budget.
+    pub fn set_catchup_batching(&mut self, enabled: bool) {
+        self.catchup_batching = enabled;
+        self.transaction_budget = if enabled {
+            CATCHUP_APPLY_TRANSACTION_BUDGET
+        } else {
+            LIVE_APPLY_TRANSACTION_BUDGET
+        };
     }
 
     pub fn new(db: H) -> Self {

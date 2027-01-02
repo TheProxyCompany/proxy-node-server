@@ -27,7 +27,12 @@ pub use driver::run_pull_driver;
 pub use link::PeerLink;
 
 pub const MESH_APPLY_QUANTUM: usize = 128;
+/// Writer batch size while a drain is catching up on a peer backlog: one
+/// commit and one cursor write per batch instead of one per small quantum.
+pub const MESH_CATCHUP_APPLY_QUANTUM: usize = 512;
 pub const MESH_FAST_FORWARD_QUANTUM: usize = crate::pull::PAGE_LIMIT_MAX;
+/// Relay pages at or above this many ops announce catch-up to the host.
+pub const MESH_CATCHUP_RELAY_MIN_OPS: usize = 64;
 const WAL_BACKPRESSURE_FRAMES: i64 = 20_000;
 
 pub fn persist_cursor<P: MeshPoolHost>(
@@ -105,11 +110,18 @@ fn wal_backpressure_required(snapshot: WalCheckpointSnapshot) -> bool {
         .is_some_and(|backlog| backlog > WAL_BACKPRESSURE_FRAMES)
 }
 
-async fn wal_backpressure<P: MeshPoolHost>(pool: &Arc<P>, peer: &DeviceId) -> bool {
+async fn wal_backpressure<P: MeshPoolHost>(
+    pool: &Arc<P>,
+    mesh: &MeshContext,
+    peer: &DeviceId,
+) -> bool {
     for attempt in 0..15 {
         let snapshot = pool.wal_checkpoint_snapshot();
         if !wal_backpressure_required(snapshot) {
-            if !snapshot.telemetry_is_current() {
+            // During catch-up the checkpoint worker deliberately skips ticks,
+            // so an aging sample is expected and must not force per-batch
+            // checkpoint requests. Real backlog pressure still requests below.
+            if !snapshot.telemetry_is_current() && !mesh.is_catchup_active() {
                 pool.request_wal_checkpoint();
             }
             return false;
@@ -140,7 +152,7 @@ pub async fn acquire_apply_permit<'a, P: MeshPoolHost>(
 ) -> Result<tokio::sync::SemaphorePermit<'a>, SqliteError> {
     loop {
         yield_to_pool_pressure(&**pool, peer).await;
-        let allow_one_high_backlog_page = wal_backpressure(pool, peer).await;
+        let allow_one_high_backlog_page = wal_backpressure(pool, mesh, peer).await;
         let permit = mesh
             .apply_gate
             .acquire()

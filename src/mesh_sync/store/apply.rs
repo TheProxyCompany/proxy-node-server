@@ -237,8 +237,11 @@ impl<H: RowSyncHost> NodeRowStore<H> {
                 let commit_deadline = transaction_deadline
                     .checked_sub(std::time::Duration::from_millis(25))
                     .unwrap_or(transaction_deadline);
-                let quantum_deadline = std::time::Instant::now() + LIVE_APPLY_WORK_QUANTUM;
-                let work_deadline = commit_deadline.min(quantum_deadline);
+                let work_deadline = if self.catchup_batching {
+                    commit_deadline
+                } else {
+                    commit_deadline.min(std::time::Instant::now() + LIVE_APPLY_WORK_QUANTUM)
+                };
                 let mut consumed = 0;
                 let apply_chunk = || {
                     let mut inserted_in_chunk = 0;

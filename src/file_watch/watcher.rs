@@ -350,7 +350,18 @@ pub(crate) async fn run(
                     None => std::future::pending().await,
                 }
             } => {
-                for target in debouncer.drain_due(Instant::now()) {
+                let due = debouncer.drain_due(Instant::now());
+                if !due.is_empty() && sink.catchup_active() {
+                    // Coalesce every due scan into one pass after catch-up:
+                    // repeated agent/party rescans would otherwise keep
+                    // dirtying proxy.db pages while the mesh backlog drains.
+                    let retry_at = Instant::now() + CATCHUP_DEFER_INTERVAL;
+                    for target in due {
+                        debouncer.schedule(target, retry_at);
+                    }
+                    continue;
+                }
+                for target in due {
                     let key = target_key(&data_root, &target);
                     let previous = recorded_hash(&key);
                     let job_sink = Arc::clone(&sink);

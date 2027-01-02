@@ -200,6 +200,11 @@ pub trait MeshPoolHost: Clone + Send + Sync + 'static {
         WalCheckpointSnapshot::default()
     }
     fn request_wal_checkpoint(&self) {}
+    /// True while this node is draining a multi-page mesh catch-up backlog.
+    fn mesh_catchup_active(&self) -> bool {
+        self.mesh_context()
+            .is_some_and(|mesh| mesh.is_catchup_active())
+    }
     fn notify_pages_changed(&self, _slug: &str) {}
 }
 
@@ -236,6 +241,10 @@ impl<P: MeshPoolHost> MeshPoolHost for Arc<P> {
 
     fn request_wal_checkpoint(&self) {
         (**self).request_wal_checkpoint();
+    }
+
+    fn mesh_catchup_active(&self) -> bool {
+        (**self).mesh_catchup_active()
     }
 
     fn notify_pages_changed(&self, slug: &str) {

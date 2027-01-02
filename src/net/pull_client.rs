@@ -41,6 +41,40 @@ pub const NEWEST_FIRST_PREVIEW_GAP: u64 = 0;
 /// Consecutive non-advancing v3 pages before failing the exchange.
 pub const PULL_NO_PROGRESS_LIMIT: u32 = 2;
 
+/// A page carrying at least this many ops is treated as a catch-up batch even
+/// when the peer reports it complete, so hosts coalesce maintenance around it.
+pub const CATCHUP_DRAIN_MIN_OPS: usize = 64;
+
+/// Announces a multi-page catch-up drain to the host for its whole lifetime.
+struct CatchupDrain<'a, S: MeshPullSocket + ?Sized> {
+    socket: &'a S,
+    active: bool,
+}
+
+impl<'a, S: MeshPullSocket + ?Sized> CatchupDrain<'a, S> {
+    fn new(socket: &'a S) -> Self {
+        Self {
+            socket,
+            active: false,
+        }
+    }
+
+    fn start(&mut self) {
+        if !self.active {
+            self.active = true;
+            self.socket.begin_catchup_drain();
+        }
+    }
+}
+
+impl<S: MeshPullSocket + ?Sized> Drop for CatchupDrain<'_, S> {
+    fn drop(&mut self) {
+        if self.active {
+            self.socket.end_catchup_drain();
+        }
+    }
+}
+
 /// Interval between claim-ignoring store sweeps on each link.
 pub const TRELLIS_SWEEP_INTERVAL: Duration = Duration::from_secs(600);
 
@@ -279,21 +313,28 @@ where
         last_key = Some(key);
     }
 
+    let catching_up = socket.catchup_drain_active();
     for (origin, ops, keys) in &runs {
         let mut committed_claim_safe = 0usize;
         let PullAdmission {
             admitted,
+            claim_safe,
             error: admit_error,
-            ..
         } = socket
             .admit_ops(peer, ops, skip_unattested, true, |_, claim_safe_total| {
-                if claim_safe_total > committed_claim_safe {
+                if !catching_up && claim_safe_total > committed_claim_safe {
                     socket.advance_local_coverage(origin, keys[claim_safe_total - 1])?;
                     committed_claim_safe = claim_safe_total;
                 }
                 Ok(())
             })
             .await?;
+        if catching_up && claim_safe > committed_claim_safe {
+            // One coverage claim per batch, after the whole batch committed.
+            socket
+                .commit_local_coverage(peer, origin, keys[claim_safe - 1])
+                .await?;
+        }
         applied += admitted;
         if let Some(error) = admit_error {
             return Err(error);
@@ -327,17 +368,26 @@ where
             skip_unattested,
             true,
             |admitted_total, _| {
-                if admitted_total > 0 {
+                if !catching_up && admitted_total > 0 {
                     current.after = backfill_seqs[admitted_total - 1];
-                    *cursor = Some(current);
                     socket.save_relay_cursor(peer, current)?;
+                    *cursor = Some(current);
                 }
                 Ok(())
             },
         )
         .await?;
+    if catching_up && admitted > 0 {
+        // The batch committed behind this cursor; persist it once below with
+        // the page's final position instead of once per writer quantum.
+        current.after = backfill_seqs[admitted - 1];
+    }
     applied += admitted;
     if let Some(error) = admit_error {
+        if catching_up && admitted > 0 {
+            socket.commit_relay_cursor(peer, current).await?;
+            *cursor = Some(current);
+        }
         return Err(error);
     }
 
@@ -514,6 +564,7 @@ where
     let mut preview_after: Option<u64> = None;
     let preview_due =
         |last: &Option<Instant>| last.is_none_or(|at| at.elapsed() > Duration::from_secs(10));
+    let mut catchup = CatchupDrain::new(socket);
 
     loop {
         let coverage = socket.local_coverage()?;
@@ -554,6 +605,12 @@ where
                 peer.to_hex()
             ))
         })?;
+        if page.snapshot_recommended
+            || !page.complete
+            || page.keyed.len() + page.backfill.len() >= CATCHUP_DRAIN_MIN_OPS
+        {
+            catchup.start();
+        }
 
         if page.snapshot_recommended {
             if recommendation_overridden {

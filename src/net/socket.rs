@@ -173,6 +173,18 @@ pub trait MeshPullSocket {
         Ok(())
     }
 
+    fn commit_local_coverage(
+        &self,
+        _peer: &DeviceId,
+        origin: &DeviceId,
+        key: OrderKey,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send
+    where
+        Self: Sync,
+    {
+        async move { self.advance_local_coverage(origin, key) }
+    }
+
     /// Monotonically persist `peer`'s relay cursor inside an already-acquired
     /// write quantum.
     fn save_relay_cursor(&self, _peer: &DeviceId, _cursor: RelayCursor) -> Result<(), Self::Error> {
@@ -196,6 +208,18 @@ pub trait MeshPullSocket {
         _pages: u64,
         _applied_total: usize,
     ) {
+    }
+
+    /// Announce that the current drain is applying a catch-up backlog. Hosts
+    /// use this to coalesce WAL checkpoints and file-sync passes.
+    fn begin_catchup_drain(&self) {}
+
+    /// Announce that the current catch-up drain has finished.
+    fn end_catchup_drain(&self) {}
+
+    /// True while the current drain is applying a catch-up backlog.
+    fn catchup_drain_active(&self) -> bool {
+        false
     }
 
     /// Acquire any host write gate / vouch fence and persist `cursor` for `peer`.
