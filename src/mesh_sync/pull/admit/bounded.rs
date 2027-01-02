@@ -5,9 +5,9 @@ use crate::{DeviceId, DeviceRegistry, RelayPage, SignedOp};
 
 use super::super::quarantine::{log_quarantined_ops, quarantine_unattested_ops};
 use super::{
-    MESH_APPLY_QUANTUM, MESH_FAST_FORWARD_QUANTUM, acquire_apply_permit,
-    apply_proxydb_remote_with_progress, apply_trellis_remote_with_progress, persist_relay_cursor,
-    vouch_fence,
+    MESH_APPLY_QUANTUM, MESH_CATCHUP_APPLY_QUANTUM, MESH_CATCHUP_RELAY_MIN_OPS,
+    MESH_FAST_FORWARD_QUANTUM, acquire_apply_permit, apply_proxydb_remote_with_progress,
+    apply_trellis_remote_with_progress, persist_relay_cursor, vouch_fence,
 };
 use crate::mesh_sync::MeshContext;
 use crate::mesh_sync::host::{MeshDbHost, MeshGraphApplier, MeshPoolHost};
@@ -52,9 +52,14 @@ where
         crate::mesh_sync::store::classify_remote_ops(db.sqlite_conn(), &refs)?
     };
 
+    let apply_quantum = if mesh.is_catchup_active() {
+        MESH_CATCHUP_APPLY_QUANTUM
+    } else {
+        MESH_APPLY_QUANTUM
+    };
     let mut offset = 0usize;
     while offset < ops.len() {
-        let normal_end = (offset + MESH_APPLY_QUANTUM).min(ops.len());
+        let normal_end = (offset + apply_quantum).min(ops.len());
         let normal_candidate = &ops[offset..normal_end];
         let fast_end = (offset + MESH_FAST_FORWARD_QUANTUM).min(ops.len());
         let fast_candidate = &ops[offset..fast_end];
@@ -150,6 +155,17 @@ pub async fn apply_relay_page<
 ) -> Result<(usize, bool), SqliteError> {
     let _apply_permit = acquire_apply_permit(pool, mesh, peer).await?;
     vouch_fence(mesh, peer, required_vouch)?;
+
+    struct RelayCatchup<'a>(&'a MeshContext);
+    impl Drop for RelayCatchup<'_> {
+        fn drop(&mut self) {
+            self.0.end_catchup();
+        }
+    }
+    let _relay_catchup = (page.entries.len() >= MESH_CATCHUP_RELAY_MIN_OPS).then(|| {
+        mesh.begin_catchup();
+        RelayCatchup(mesh)
+    });
 
     if page.reset {
         if page.floor > 0 {

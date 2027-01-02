@@ -7,9 +7,9 @@ use crate::{DeviceId, DeviceRegistry, RelayPage, SignedOp};
 
 use super::quarantine::{log_quarantined_ops, quarantine_unattested_ops};
 use super::{
-    MESH_APPLY_QUANTUM, MESH_FAST_FORWARD_QUANTUM, acquire_apply_permit,
-    apply_proxydb_remote_with_progress, apply_trellis_remote_with_progress, persist_relay_cursor,
-    vouch_fence,
+    MESH_APPLY_QUANTUM, MESH_CATCHUP_APPLY_QUANTUM, MESH_CATCHUP_RELAY_MIN_OPS,
+    MESH_FAST_FORWARD_QUANTUM, acquire_apply_permit, apply_proxydb_remote_with_progress,
+    apply_trellis_remote_with_progress, persist_relay_cursor, vouch_fence,
 };
 use crate::mesh_sync::MeshContext;
 use crate::mesh_sync::host::{MeshDbHost, MeshGraphApplier, MeshPoolHost};
@@ -200,6 +200,7 @@ pub fn admit_relayed_ops<
             vouch_fence(mesh, peer, required_vouch)?;
             if !proxydb_part.is_empty() {
                 let mut store = NodeRowStore::try_new(pool.get()?)?;
+                store.set_catchup_batching(mesh.is_catchup_active());
                 if preclassified.is_some() {
                     store.apply_preclassified_remote_batch(&proxydb_part)?;
                 } else {
