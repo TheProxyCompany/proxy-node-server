@@ -17,8 +17,9 @@ pub use probe::{
 
 mod runner;
 pub use runner::with_deadline;
+use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 pub const REMOTE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -64,7 +65,36 @@ pub(crate) fn git_output(cwd: &Path, args: &[&str]) -> Result<std::process::Outp
 }
 
 pub fn git(cwd: &Path, args: &[&str]) -> Result<String, String> {
-    let output = git_output(cwd, args)?;
+    checked_output(args, git_output(cwd, args)?)
+}
+
+/// Missing is distinct from an unreadable ref or a ref pointing at a missing object.
+/// `name` is HEAD or a fully qualified ref.
+pub fn verify_ref(cwd: &Path, name: &str) -> Result<bool, String> {
+    let revision = format!("{name}^{{commit}}");
+    let args = ["rev-parse", "--verify", &revision];
+    let output = git_output(cwd, &args)?;
+    if output.status.success() {
+        return Ok(true);
+    }
+    let missing = if name == "HEAD" {
+        git(cwd, &["symbolic-ref", "HEAD"])?
+    } else {
+        name.to_owned()
+    };
+    // Git 2.46+ returns 2 for an absent ref; older Git fails closed.
+    if output.status.code() == Some(128)
+        && git_output(cwd, &["show-ref", "--exists", &missing])?
+            .status
+            .code()
+            == Some(2)
+    {
+        return Ok(false);
+    }
+    checked_output(&args, output).map(|_| true)
+}
+
+fn checked_output(args: &[&str], output: Output) -> Result<String, String> {
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     } else {
@@ -132,25 +162,7 @@ pub fn git_timed(
 ) -> TimedGitOutcome {
     match runner::run(cwd, args, timeout, lower_priority) {
         Ok(output) if output.status.success() => TimedGitOutcome::Success,
-        Ok(output) => TimedGitOutcome::Failed(
-            String::from_utf8_lossy(&output.stderr)
-                .trim()
-                .chars()
-                .take(500)
-                .collect(),
-        ),
-        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => TimedGitOutcome::TimedOut,
-        Err(e) => TimedGitOutcome::Failed(e.to_string()),
-    }
-}
-
-pub(crate) fn git_bounded(cwd: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
-    let output = runner::run(cwd, args, timeout, false)
-        .map_err(|e| format!("git {}: {e}", args.join(" ")))?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-    } else {
-        Err(format!(
+        Ok(output) => TimedGitOutcome::Failed(format!(
             "git {} failed: {}",
             args.join(" "),
             String::from_utf8_lossy(&output.stderr)
@@ -158,8 +170,19 @@ pub(crate) fn git_bounded(cwd: &Path, args: &[&str], timeout: Duration) -> Resul
                 .chars()
                 .take(500)
                 .collect::<String>()
-        ))
+        )),
+        Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+            clear_stale_index_locks(cwd, timeout);
+            TimedGitOutcome::TimedOut
+        }
+        Err(error) => TimedGitOutcome::Failed(format!("git {}: {error}", args.join(" "))),
     }
+}
+
+pub fn git_bounded(cwd: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
+    let output = runner::run(cwd, args, timeout, false)
+        .map_err(|e| format!("git {}: {e}", args.join(" ")))?;
+    checked_output(args, output)
 }
 
 pub fn repair_unborn_submodules(repo: &Path) -> Result<usize, String> {
@@ -197,33 +220,44 @@ pub fn repair_unborn_submodules(repo: &Path) -> Result<usize, String> {
         if !submodule.join(".git").exists() {
             continue;
         }
-        if git(&submodule, &["rev-parse", "--verify", "HEAD"]).is_ok() {
+        if verify_ref(&submodule, "HEAD")? {
             repaired += repair_unborn_submodules(&submodule)?;
             continue;
         }
 
-        let repo_git_dir = PathBuf::from(git(repo, &["rev-parse", "--absolute-git-dir"])?);
-        let module_git_dir = repo_git_dir.join("modules").join(&relative);
-        git_quiet(repo, &["submodule", "deinit", "--force", "--", trimmed]);
-        remove_path(&submodule)?;
-        remove_path(&module_git_dir)?;
+        if !git(
+            &submodule,
+            &[
+                "status",
+                "--porcelain",
+                "--untracked-files=all",
+                "--ignored",
+            ],
+        )?
+        .is_empty()
+        {
+            return Err(format!("unborn submodule {trimmed} holds local work"));
+        }
+        // Restore the index's gitlink in place. An unborn HEAD does not imply
+        // the module store is disposable: other branches and reflogs can hold work.
+        let commit = git(repo, &["rev-parse", "--verify", &format!(":{trimmed}")])?;
+        if !git_output(
+            &submodule,
+            &["cat-file", "-e", &format!("{commit}^{{commit}}")],
+        )?
+        .status
+        .success()
+        {
+            git(&submodule, &["fetch", "--no-tags", "origin", &commit])?;
+        }
+        git(
+            &submodule,
+            &["checkout", "--detach", "--no-overwrite-ignore", &commit],
+        )?;
         repaired += 1;
     }
 
     Ok(repaired)
-}
-
-fn remove_path(path: &Path) -> Result<(), String> {
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(format!("inspect {}: {error}", path.display())),
-    };
-    if metadata.is_dir() && !metadata.file_type().is_symlink() {
-        std::fs::remove_dir_all(path).map_err(|error| format!("remove {}: {error}", path.display()))
-    } else {
-        std::fs::remove_file(path).map_err(|error| format!("remove {}: {error}", path.display()))
-    }
 }
 
 pub fn update_submodules(
@@ -272,14 +306,9 @@ pub fn update_submodules(
             }
         }
 
-        match repair_unborn_submodules(repo) {
-            Ok(repaired) if repaired > 0 => {
-                tracing::info!(path = %repo.display(), repaired, "repaired incomplete submodule repositories");
-            }
-            Ok(_) => {}
-            Err(error) => {
-                tracing::warn!(path = %repo.display(), %error, "incomplete submodule repair failed");
-            }
+        let repaired = repair_unborn_submodules(repo)?;
+        if repaired > 0 {
+            tracing::info!(path = %repo.display(), repaired, "repaired incomplete submodule repositories");
         }
     }
 
