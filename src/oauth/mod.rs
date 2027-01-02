@@ -31,20 +31,25 @@ pub mod ask_proof;
 pub mod net;
 mod server;
 mod store;
+mod types;
 
 #[cfg(test)]
 mod tests;
 
-pub use server::{
+pub use server::Server;
+pub use store::{Always, Consent, MemoryStore, Store};
+pub use types::{
     AuthorizeRequest, Issued, Progress, Refusal, Registered, Registration, RegistrationRefusal,
-    ResourceMetadata, Server, ServerMetadata, TokenRefusal, TokenRequest, insufficient_scope,
+    ResourceMetadata, ServerMetadata, TokenRefusal, TokenRequest, insufficient_scope,
     resource_metadata, server_metadata, www_authenticate,
 };
-pub use store::{Always, Consent, MemoryStore, Store};
 
-/// An approved ask's code must be redeemed within this long.
+/// An approved general OAuth connect code must be redeemed within this long.
+/// Durable Shared Party invites (`party:<id>;...`) do not expire on this timer.
 pub const CODE_TTL_SECS: u64 = 10 * 60;
-/// An ask nobody has answered stops waiting after this long.
+/// A general OAuth connect ask nobody has answered stops waiting after this long.
+/// Durable Shared Party invites (`party:<id>;...`) remain pending until the
+/// invitee approves or declines the Move, or the inviter revokes the invite.
 pub const ASK_TTL_SECS: u64 = 15 * 60;
 /// A token's `last_used_at` moves at most this often, so admitting a bearer
 /// on every request is a read, not a write.

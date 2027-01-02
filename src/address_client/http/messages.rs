@@ -8,6 +8,7 @@ pub struct ThreadCreateRequest<'a> {
     pub party_prompt: Option<&'a Value>,
     pub attachments: &'a [RemoteAttachment],
     pub part_roles: &'a [&'a str],
+    pub seat_avatars: &'a [RemoteSeatAvatar],
 }
 
 pub struct PassiveMessageRequest<'a> {
@@ -18,6 +19,8 @@ pub struct PassiveMessageRequest<'a> {
     pub attachments: &'a [RemoteAttachment],
     pub agent_id: Option<&'a str>,
     pub author_kind: Option<&'a str>,
+    pub seat_avatars: &'a [RemoteSeatAvatar],
+    pub party_prompt: Option<&'a Value>,
     pub sender_address: Option<&'a str>,
     pub party_message_id: Option<&'a str>,
 }
@@ -55,6 +58,9 @@ pub async fn create_thread(
     if !req.attachments.is_empty() {
         payload["attachments"] = attachments_payload(req.attachments);
     }
+    if !req.seat_avatars.is_empty() {
+        payload["seat_avatars"] = seat_avatars_payload(req.seat_avatars);
+    }
     let (status, headers, body) = send_with_headers(bearer(
         request(reqwest::Method::POST, base_url, "/client/v1/threads")?.json(&payload),
         token,
@@ -73,6 +79,7 @@ pub struct MessageRequest<'a> {
     pub party_title: Option<&'a str>,
     pub party_prompt: Option<&'a Value>,
     pub attachments: &'a [RemoteAttachment],
+    pub seat_avatars: &'a [RemoteSeatAvatar],
     pub part_roles: &'a [&'a str],
 }
 
@@ -88,6 +95,9 @@ pub async fn send_message(
     }
     if let Some(title) = req.party_title {
         payload["party_title"] = json!(title);
+    }
+    if !req.seat_avatars.is_empty() {
+        payload["seat_avatars"] = seat_avatars_payload(req.seat_avatars);
     }
     if let Some(prompt) = req.party_prompt {
         payload["party_prompt"] = prompt.clone();
@@ -106,6 +116,12 @@ pub async fn send_passive_message(
         "author_display_name": req.author_display_name,
         "role": req.role,
     });
+    if !req.seat_avatars.is_empty() {
+        payload["seat_avatars"] = seat_avatars_payload(req.seat_avatars);
+    }
+    if let Some(prompt) = req.party_prompt {
+        payload["party_prompt"] = prompt.clone();
+    }
     if let Some(id) = req.agent_id {
         payload["agent_id"] = json!(id);
     }
