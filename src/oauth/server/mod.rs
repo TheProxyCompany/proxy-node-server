@@ -228,7 +228,11 @@ impl<S: Store, C: Consent> Server<S, C> {
             return Ok(Progress::Gone);
         };
         if ask.code_used {
-            return Ok(Progress::Gone);
+            return Ok(if ask_is_durable(&ask) || code_is_fresh(&ask, now) {
+                Progress::Redeemed
+            } else {
+                Progress::Gone
+            });
         }
         if let Some(code) = ask.code.as_deref() {
             return Ok(if code_is_fresh(&ask, now) {
@@ -237,7 +241,7 @@ impl<S: Store, C: Consent> Server<S, C> {
                 Progress::Gone
             });
         }
-        if now.saturating_sub(ask.asked_at) > ASK_TTL_SECS {
+        if !ask_is_durable(&ask) && now.saturating_sub(ask.asked_at) > ASK_TTL_SECS {
             return Ok(Progress::Gone);
         }
         match self.consent.answer(&ask)? {
@@ -413,9 +417,20 @@ impl<S: Store, C: Consent> Server<S, C> {
     }
 }
 
+/// Shared Party invites (`party:<id>;...` with no general family scopes) stay
+/// durable until the invitee approves or declines the Move, or the inviter
+/// revokes the invite. Neither the pending ask nor its minted authorization
+/// code expires on a wall-clock TTL while either Mac sleeps or is offline.
+fn ask_is_durable(ask: &Ask) -> bool {
+    ask.scope.as_deref().is_some_and(|scope| {
+        crate::oauth::scope_is_purpose_only(scope)
+            && crate::oauth::ask_proof::party_scope_of(Some(scope)).is_some()
+    })
+}
+
 fn code_is_fresh(ask: &Ask, now: u64) -> bool {
     ask.code_issued_at
-        .is_some_and(|issued| now.saturating_sub(issued) <= CODE_TTL_SECS)
+        .is_some_and(|issued| ask_is_durable(ask) || now.saturating_sub(issued) <= CODE_TTL_SECS)
 }
 
 fn approved_redirect(ask: &Ask, code: &str) -> String {

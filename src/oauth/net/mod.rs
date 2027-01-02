@@ -439,6 +439,13 @@ where
                 redirect: Some(url),
             },
         ),
+        Ok(Ok(Progress::Redeemed)) => json(
+            StatusCode::OK,
+            &AskProgress {
+                status: "redeemed",
+                redirect: None,
+            },
+        ),
         Ok(Ok(Progress::Gone)) => json(
             StatusCode::NOT_FOUND,
             &AskProgress {

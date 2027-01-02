@@ -72,6 +72,7 @@ pub enum Progress {
     Waiting,
     Redirect(String),
     Denied(String),
+    Redeemed,
     Gone,
 }
 

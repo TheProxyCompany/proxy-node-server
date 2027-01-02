@@ -82,6 +82,8 @@ const WAITING_SCRIPT: &str = r#"<script>
       } else if (answer.status === "refused") {
         note.textContent = "Not let in. Nothing changed. Taking you back\u2026";
         location.replace(answer.redirect);
+      } else if (answer.status === "redeemed") {
+        note.textContent = "Already connected to " + client + ".";
       } else if (answer.status === "gone") {
         note.textContent = "This ask is no longer open. Start again from " + client + ".";
       } else {
