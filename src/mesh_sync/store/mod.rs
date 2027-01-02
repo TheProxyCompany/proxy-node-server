@@ -115,7 +115,7 @@ pub trait RowSyncHost {
 }
 
 pub(crate) const LIVE_APPLY_WORK_QUANTUM: Duration = Duration::from_millis(150);
-pub(crate) const LIVE_APPLY_TRANSACTION_BUDGET: Duration = Duration::from_millis(500);
+pub(crate) const LIVE_APPLY_TRANSACTION_BUDGET: Duration = Duration::from_millis(1_500);
 pub(crate) const MAINTENANCE_PAGE_MAX_ENVELOPE_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const REPLAY_COMPLETION_BUDGET: Duration = Duration::from_secs(5);
 pub(crate) const REPLAY_COMPLETION_CLAIM_TTL: Duration = Duration::from_secs(30);

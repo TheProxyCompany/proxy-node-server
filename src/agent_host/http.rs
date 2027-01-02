@@ -79,7 +79,7 @@ pub fn api_router(host: AgentHost, authority: Arc<dyn HostAuthority>) -> Router 
 impl IntoResponse for HostError {
     fn into_response(self) -> Response {
         let status = match self {
-            Self::Forbidden => StatusCode::FORBIDDEN,
+            Self::AuthorityRefused | Self::Forbidden => StatusCode::FORBIDDEN,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::Invalid(_) => StatusCode::BAD_REQUEST,
             Self::Busy => StatusCode::CONFLICT,
