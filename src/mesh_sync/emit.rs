@@ -15,9 +15,8 @@ pub const EXCLUDE_NONE: crate::OpId = crate::OpId::from_bytes([0; 32]);
 pub fn volatile_columns(table: &str) -> &'static [&'static str] {
     match table {
         "agents" => &["updated_at", "pending_update"],
-        "agent_loadouts" | "skillsets" | "party_files" | "widget_files" | "app_config" => {
-            &["updated_at"]
-        }
+        "agent_loadouts" | "skillsets" | "party_files" | "widget_files" | "app_config"
+        | "proxy_ing_mail" => &["updated_at"],
         "harnesses" => &["configured_binary_path", "updated_at"],
         "thread_source_endpoints" => &["last_synced_at"],
         "proxy_connections" | "address_connections" => &["last_used_at"],
