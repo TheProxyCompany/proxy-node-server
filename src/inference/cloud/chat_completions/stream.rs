@@ -244,6 +244,11 @@ pub(crate) fn parse_sse_event_with_state(
             "stop" => ProviderFinishReason::Stop,
             "length" => ProviderFinishReason::Length,
             "tool_calls" => ProviderFinishReason::ToolUse,
+            "content_filter" => ProviderFinishReason::ContentFilter,
+            "malformed_function_call"
+            | "unexpected_tool_call"
+            | "MALFORMED_FUNCTION_CALL"
+            | "UNEXPECTED_TOOL_CALL" => ProviderFinishReason::MalformedFunctionCall,
             _ => ProviderFinishReason::Stop,
         };
 

@@ -150,6 +150,12 @@ pub fn parse_sse_event(
         let reason = match finish_reason {
             "STOP" => ProviderFinishReason::Stop,
             "MAX_TOKENS" => ProviderFinishReason::Length,
+            "MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL" => {
+                ProviderFinishReason::MalformedFunctionCall
+            }
+            "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" => {
+                ProviderFinishReason::ContentFilter
+            }
             _ => ProviderFinishReason::Stop,
         };
 
