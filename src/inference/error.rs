@@ -33,6 +33,12 @@ pub enum InferenceError {
         message: String,
     },
 
+    /// A gateway or firewall (for example a Cloudflare WAF block page) stopped
+    /// the request before it reached the model provider. The status stays 403,
+    /// but no credential can fix it, so it is never an auth error.
+    #[error("Blocked by gateway firewall: {message}")]
+    GatewayBlocked { message: String },
+
     /// Rate limited by cloud provider
     #[error("Rate limited: {message}")]
     RateLimited { message: String },
@@ -68,13 +74,22 @@ pub enum InferenceError {
 
 impl InferenceError {
     /// Build an API error from a provider response body while preserving the structured error code.
+    /// A 403 without a structured JSON error body (an HTML gateway block page or plain text) is a
+    /// gateway block, never an auth error. A structured JSON 403 keeps its own type, code, message
+    /// and status so callers can tell an eligibility or billing answer from a firewall block.
     pub fn api_error_from_body(status: u16, body: String) -> Self {
         let (error_type, code, message) = parse_provider_error_body(&body);
+        let structured = error_type.is_some() || code.is_some() || message.is_some();
+        if status == 403 && !structured {
+            return Self::GatewayBlocked {
+                message: summarize_fallback_error_body(&body),
+            };
+        }
         Self::ApiError {
             status,
             error_type,
             code,
-            message: message.unwrap_or(body),
+            message: message.unwrap_or_else(|| summarize_fallback_error_body(&body)),
         }
     }
 
@@ -96,13 +111,30 @@ impl InferenceError {
         match self {
             Self::NoCredentials(_) | Self::NoApiKeyOrCreditsAvailable(_) => "auth",
             Self::BackendUnavailable(_) => "backend_unavailable",
-            Self::ApiError { status, .. } => match status {
-                401 | 403 => "auth",
+            Self::ApiError {
+                status,
+                error_type,
+                code,
+                message,
+            } => match status {
+                401 => "auth",
+                403 => {
+                    if is_json_auth_error(
+                        error_type.as_deref(),
+                        code.as_deref(),
+                        Some(message.as_str()),
+                    ) {
+                        "auth"
+                    } else {
+                        "forbidden"
+                    }
+                }
                 402 => "insufficient_quota",
                 408 | 504 => "timeout",
                 429 => "rate_limit",
                 _ => "api_error",
             },
+            Self::GatewayBlocked { .. } => "gateway_blocked",
             Self::RateLimited { .. } => "rate_limit",
             Self::InsufficientQuota { .. } => "insufficient_quota",
             Self::Network(msg) if msg == "Request timed out" => "timeout",
@@ -249,12 +281,37 @@ impl InferenceError {
     pub fn status_code(&self) -> Option<u16> {
         match self {
             Self::ApiError { status, .. } => Some(*status),
+            Self::GatewayBlocked { .. } => Some(403),
             Self::InsufficientQuota { .. } => Some(402),
             Self::RateLimited { .. } => Some(429),
             Self::NoApiKeyOrCreditsAvailable(_) | Self::NoCredentials(_) => Some(401),
             _ => None,
         }
     }
+}
+
+/// Structured authentication markers a provider puts in a JSON error body.
+const AUTH_ERROR_MARKERS: &[&str] = &[
+    "authentication_error",
+    "invalid_api_key",
+    "api_key_invalid",
+    "unauthorized",
+    "unauthenticated",
+    "permission_denied",
+];
+
+/// Whether a 403 carries a real structured auth error. Non-JSON bodies (such as a
+/// Cloudflare HTML block page) and JSON errors about eligibility or billing are not auth.
+fn is_json_auth_error(error_type: Option<&str>, code: Option<&str>, message: Option<&str>) -> bool {
+    [error_type, code, message]
+        .into_iter()
+        .flatten()
+        .any(|value| {
+            let lower = value.trim().to_ascii_lowercase();
+            AUTH_ERROR_MARKERS
+                .iter()
+                .any(|marker| lower.contains(marker))
+        })
 }
 
 fn parse_provider_error_body(body: &str) -> (Option<String>, Option<String>, Option<String>) {
@@ -277,7 +334,13 @@ fn parse_provider_error_body(body: &str) -> (Option<String>, Option<String>, Opt
         error
             .filter(|err| err.get("code").is_some_and(Value::is_number))
             .and_then(|err| err.get("message"))
-            .and_then(machine_slug)
+            .and_then(|value| match value.as_str()? {
+                code @ ("unknown device"
+                | "invalid device signature"
+                | "device request timestamp out of range"
+                | "missing device auth headers") => Some(code.into()),
+                _ => machine_slug(value),
+            })
     });
     let code = error
         .and_then(|err| err.get("code"))
@@ -377,5 +440,97 @@ pub fn no_api_key_or_credits_detail(missing: &str, has_credits_identity: bool) -
             "this Mac has no {missing} key, and no proxy.ing address is authorized on this Mac. \
              Add the key in Proxy's Keys section on this Mac, or claim or authorize your proxy.ing address to use Proxy Credits"
         )
+    }
+}
+
+/// Summarize a non-JSON provider/gateway error body so raw multi-kilobyte HTML
+/// pages (such as Cloudflare WAF 403 or reverse-proxy 502/503 responses) never
+/// flood structured logs or UI error messages.
+fn summarize_fallback_error_body(body: &str) -> String {
+    let trimmed = body.trim();
+    if looks_like_html(trimmed) {
+        let title = extract_html_tag_text(trimmed, "title");
+        let heading = extract_html_tag_text(trimmed, "h1");
+        let summary = match (title, heading) {
+            (Some(title), Some(heading))
+                if !title
+                    .to_ascii_lowercase()
+                    .contains(&heading.to_ascii_lowercase()) =>
+            {
+                format!("HTML error page: {title} ({heading})")
+            }
+            (Some(title), _) => format!("HTML error page: {title}"),
+            (None, Some(heading)) => format!("HTML error page: {heading}"),
+            (None, None) => "HTML error response".to_string(),
+        };
+        return truncate_error_text(&summary, PROVIDER_ERROR_DETAIL_MAX_CHARS);
+    }
+
+    if !body.contains(['\n', '\r']) && body.chars().count() <= PROVIDER_ERROR_DETAIL_MAX_CHARS {
+        return body.to_string();
+    }
+
+    let collapsed = collapse_whitespace(trimmed);
+    truncate_error_text(&collapsed, PROVIDER_ERROR_DETAIL_MAX_CHARS)
+}
+
+fn looks_like_html(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("<!doctype html")
+        || lower.starts_with("<html")
+        || (lower.starts_with('<') && (lower.contains("</html>") || lower.contains("<title")))
+}
+
+fn extract_html_tag_text(html: &str, tag: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let open_prefix = format!("<{tag}");
+    let mut search_from = 0usize;
+    let open_end = loop {
+        let rel = lower.get(search_from..)?.find(&open_prefix)?;
+        let tag_start = search_from + rel;
+        let after_name = tag_start + open_prefix.len();
+        let next_byte = lower.as_bytes().get(after_name).copied();
+        if matches!(next_byte, Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/')) {
+            let gt_rel = lower.get(after_name..)?.find('>')?;
+            break after_name + gt_rel + 1;
+        }
+        search_from = after_name;
+    };
+    let close_tag = format!("</{tag}");
+    let close_rel = lower.get(open_end..)?.find(&close_tag)?;
+    let inner = &html[open_end..open_end + close_rel];
+    let stripped = strip_html_tags(inner);
+    let collapsed = collapse_whitespace(&stripped);
+    (!collapsed.is_empty()).then_some(collapsed)
+}
+
+fn strip_html_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                out.push(' ');
+            }
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn collapse_whitespace(input: &str) -> String {
+    input.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn truncate_error_text(input: &str, max_chars: usize) -> String {
+    let mut chars = input.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}...")
+    } else {
+        prefix
     }
 }
