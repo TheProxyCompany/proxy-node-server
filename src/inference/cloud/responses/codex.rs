@@ -2,7 +2,8 @@ use reqwest::Client;
 use serde_json::Value;
 
 use super::{build_request, finish_responses_stream};
-use crate::inference::types::{InferenceError, InferenceRequest, InferenceStream};
+use crate::inference::types::InferenceRequest;
+use crate::inference::{InferenceError, InferenceStream};
 
 /// Build a Responses API payload compatible with `chatgpt.com/backend-api/codex/responses`.
 pub fn build_codex_subscription_request(request: &InferenceRequest) -> Value {
