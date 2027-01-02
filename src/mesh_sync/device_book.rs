@@ -87,8 +87,8 @@ pub async fn learn_devices(
     Ok(learned)
 }
 
-pub async fn learn_attested_devices(
-    pool: &impl MeshPoolHost,
+pub async fn learn_attested_devices<P: MeshPoolHost>(
+    pool: &P,
     source: &HttpPullSource,
     peer: &DeviceId,
     peer_sec1: &[u8; 33],
@@ -99,10 +99,10 @@ pub async fn learn_attested_devices(
         .await
         .map_err(|e| SqliteError::Other(format!("fetch attested /devices: {e}")))?;
     let devices = verified_device_entries(&resp.devices);
+    let peer_hex = peer.to_hex();
     let lost_authority = || {
         SqliteError::Other(format!(
-            "peer {} lost mesh authority during device-book fetch",
-            peer.to_hex()
+            "peer {peer_hex} lost mesh authority during device-book fetch"
         ))
     };
     if mesh
@@ -114,9 +114,15 @@ pub async fn learn_attested_devices(
     {
         return Err(lost_authority());
     }
-    let stored = pool
-        .get()?
-        .replace_vouched_device_keys(&peer.to_hex(), &devices)?;
+    let store_pool = pool.clone();
+    let store_peer = peer_hex.clone();
+    let stored = tokio::task::spawn_blocking(move || -> Result<usize, SqliteError> {
+        store_pool
+            .get()?
+            .replace_vouched_device_keys(&store_peer, &devices)
+    })
+    .await
+    .map_err(|error| SqliteError::Other(format!("store attested devices task: {error}")))??;
     if mesh
         .vouched_keys
         .lock()
@@ -124,7 +130,13 @@ pub async fn learn_attested_devices(
         .get(peer)
         != Some(peer_sec1)
     {
-        pool.get()?.delete_device_vouches(&peer.to_hex())?;
+        let delete_pool = pool.clone();
+        let delete_peer = peer_hex.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), SqliteError> {
+            delete_pool.get()?.delete_device_vouches(&delete_peer)
+        })
+        .await
+        .map_err(|error| SqliteError::Other(format!("delete device vouches task: {error}")))??;
         return Err(lost_authority());
     }
     Ok(stored)
