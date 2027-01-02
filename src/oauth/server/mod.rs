@@ -1,21 +1,31 @@
-//! OAuth 2.1 authorization [`Server`] state machine.
+//! Authorization [`Server`] state machine and OAuth wire types.
 
+mod wire;
+
+use std::sync::Arc;
+
+use crate::identity::DeviceIdentity;
+
+use super::oidc;
 use super::store::{Consent, Store};
-use super::types::{
-    AuthorizeRequest, Issued, Progress, Refusal, Registration, RegistrationRefusal, TokenRefusal,
-    TokenRequest,
-};
 use super::{
     ASK_TTL_SECS, AUTHORIZE_LIMIT, Answer, Ask, CODE_TTL_SECS, Client, DEFAULT_SCOPE, Limiter,
     OAuthError, REGISTER_LIMIT, TOKEN_TTL_SECS, TOUCH_EVERY_SECS, Token,
     code_challenge_is_well_formed, expires_at_for, hash_token, normalize_scope, pkce_matches,
-    random_hex, redirect_uri_is_allowed, redirect_with,
+    random_hex, redirect_uri_is_allowed, redirect_with, scope_has_openid,
+};
+
+pub use wire::{
+    AuthorizeRequest, Issued, Progress, Refusal, Registered, Registration, RegistrationRefusal,
+    ResourceMetadata, ServerMetadata, TokenRefusal, TokenRequest, insufficient_scope,
+    resource_metadata, server_metadata, www_authenticate,
 };
 
 /// Authorization server state machine over a [`Store`] and [`Consent`].
 pub struct Server<S: Store, C: Consent> {
     store: S,
     consent: C,
+    signer: Option<Arc<DeviceIdentity>>,
     registers: Limiter,
     asks: Limiter,
 }
@@ -25,9 +35,21 @@ impl<S: Store, C: Consent> Server<S, C> {
         Self {
             store,
             consent,
+            signer: None,
             registers: Limiter::new(REGISTER_LIMIT.0, REGISTER_LIMIT.1),
             asks: Limiter::new(AUTHORIZE_LIMIT.0, AUTHORIZE_LIMIT.1),
         }
+    }
+
+    /// Attach a [`DeviceIdentity`] signer for minting ES256 OIDC `id_token`
+    /// JWTs and serving `/.well-known/jwks.json`.
+    pub fn with_signer(mut self, signer: Arc<DeviceIdentity>) -> Self {
+        self.signer = Some(signer);
+        self
+    }
+
+    pub fn signer(&self) -> Option<&Arc<DeviceIdentity>> {
+        self.signer.as_ref()
     }
 
     pub fn store(&self) -> &S {
@@ -186,6 +208,10 @@ impl<S: Store, C: Consent> Server<S, C> {
             redirect_uri: redirect_uri.to_string(),
             scope: Some(scope),
             state: request.state.filter(|state| !state.is_empty()),
+            nonce: request
+                .nonce
+                .map(|n| n.trim().to_string())
+                .filter(|n| !n.is_empty()),
             code_challenge: code_challenge.to_string(),
             asked_at: now,
             code: None,
@@ -308,6 +334,24 @@ impl<S: Store, C: Consent> Server<S, C> {
         }
         let secret = random_hex(32);
         let scope = ask.scope.unwrap_or_else(|| DEFAULT_SCOPE.to_string());
+        let id_token = if scope_has_openid(Some(&scope)) {
+            let Some(signer) = &self.signer else {
+                return Ok(Err(TokenRefusal::new(
+                    "server_error",
+                    "This server has no OIDC signing key configured.",
+                )));
+            };
+            Some(oidc::mint_id_token(
+                signer,
+                &ask.issuer,
+                &ask.client_id,
+                Some(&scope),
+                ask.nonce.as_deref(),
+                now,
+            ))
+        } else {
+            None
+        };
         let token = Token {
             id: random_hex(16),
             client_id: ask.client_id,
@@ -325,6 +369,7 @@ impl<S: Store, C: Consent> Server<S, C> {
             token_type: "Bearer",
             expires_in: token.runs_out().then_some(TOKEN_TTL_SECS),
             scope,
+            id_token,
         }))
     }
 

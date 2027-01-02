@@ -4,6 +4,8 @@
 mod external;
 mod locks;
 mod probe;
+mod submodule_pool;
+mod submodules;
 
 pub use external::{
     WorktreeLifecycleError, WorktreeLifecycleErrorKind, WorktreeSyncOutcome,
@@ -267,6 +269,13 @@ pub fn update_submodules(
     force: bool,
     path: Option<&str>,
 ) -> Result<(), String> {
+    match submodules::try_seed_worktree_submodules(repo, timeout, force, path) {
+        Ok(true) => return Ok(()),
+        Ok(false) => {}
+        Err(error) => {
+            tracing::debug!(path = %repo.display(), %error, "local worktree submodule seed fell back to git submodule update");
+        }
+    }
     let mut args = vec![
         "-c",
         "submodule.recurse=false",

@@ -1,10 +1,10 @@
-//! OAuth 2.1 wire DTOs and discovery metadata builders.
+//! OAuth wire types, RFC 8414 / RFC 9728 metadata builders, and
+//! `WWW-Authenticate` challenge formatters.
 
 use serde::{Deserialize, Serialize};
 
-use super::{Client, FAMILIES};
+use super::super::{ALL_SCOPES, Client};
 
-/// RFC 7591 client registration request body.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct Registration {
     pub client_name: Option<String>,
@@ -38,7 +38,7 @@ impl From<Client> for Registered {
     }
 }
 
-/// RFC 7591 section 3.2.2 registration refusal response.
+/// RFC 7591 §3.2.2 registration refusal response.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RegistrationRefusal {
     pub error: &'static str,
@@ -53,6 +53,8 @@ pub struct AuthorizeRequest {
     pub redirect_uri: Option<String>,
     pub scope: Option<String>,
     pub state: Option<String>,
+    #[serde(default)]
+    pub nonce: Option<String>,
     pub code_challenge: Option<String>,
     pub code_challenge_method: Option<String>,
 }
@@ -64,7 +66,7 @@ pub enum Refusal {
     Redirect(String),
 }
 
-/// Poll status of an authorization [`super::Ask`].
+/// Poll status of an authorization [`Ask`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Progress {
     Waiting,
@@ -84,7 +86,7 @@ pub struct TokenRequest {
     pub code_verifier: Option<String>,
 }
 
-/// RFC 6749 section 5.1 token response.
+/// RFC 6749 §5.1 token response (with optional OIDC `id_token`).
 #[derive(Clone, Debug, Serialize)]
 pub struct Issued {
     pub access_token: String,
@@ -92,9 +94,11 @@ pub struct Issued {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_in: Option<u64>,
     pub scope: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id_token: Option<String>,
 }
 
-/// RFC 6749 section 5.2 token error response.
+/// RFC 6749 §5.2 token error response.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct TokenRefusal {
     pub error: &'static str,
@@ -110,10 +114,10 @@ impl TokenRefusal {
     }
 
     pub fn status(&self) -> u16 {
-        if self.error == "invalid_client" {
-            401
-        } else {
-            400
+        match self.error {
+            "invalid_client" => 401,
+            "server_error" => 500,
+            _ => 400,
         }
     }
 }
@@ -124,14 +128,18 @@ pub struct ServerMetadata {
     pub issuer: String,
     pub authorization_endpoint: String,
     pub token_endpoint: String,
+    pub userinfo_endpoint: String,
+    pub jwks_uri: String,
     pub registration_endpoint: String,
     pub revocation_endpoint: String,
     pub response_types_supported: [&'static str; 1],
     pub grant_types_supported: [&'static str; 1],
+    pub id_token_signing_alg_values_supported: [&'static str; 1],
     pub code_challenge_methods_supported: [&'static str; 1],
     pub token_endpoint_auth_methods_supported: [&'static str; 1],
     pub revocation_endpoint_auth_methods_supported: [&'static str; 1],
-    pub scopes_supported: [&'static str; 8],
+    pub scopes_supported: [&'static str; 11],
+    pub client_id_metadata_document_supported: bool,
 }
 
 /// RFC 9728 protected resource metadata.
@@ -140,7 +148,7 @@ pub struct ResourceMetadata {
     pub resource: String,
     pub authorization_servers: [String; 1],
     pub bearer_methods_supported: [&'static str; 1],
-    pub scopes_supported: [&'static str; 8],
+    pub scopes_supported: [&'static str; 11],
 }
 
 pub fn server_metadata(issuer: &str) -> ServerMetadata {
@@ -148,15 +156,19 @@ pub fn server_metadata(issuer: &str) -> ServerMetadata {
     ServerMetadata {
         authorization_endpoint: format!("{issuer}/oauth/authorize"),
         token_endpoint: format!("{issuer}/oauth/token"),
+        userinfo_endpoint: format!("{issuer}/oauth/userinfo"),
+        jwks_uri: format!("{issuer}/.well-known/jwks.json"),
         registration_endpoint: format!("{issuer}/oauth/register"),
         revocation_endpoint: format!("{issuer}/oauth/revoke"),
         issuer,
         response_types_supported: ["code"],
         grant_types_supported: ["authorization_code"],
+        id_token_signing_alg_values_supported: ["ES256"],
         code_challenge_methods_supported: ["S256"],
         token_endpoint_auth_methods_supported: ["none"],
         revocation_endpoint_auth_methods_supported: ["none"],
-        scopes_supported: FAMILIES,
+        scopes_supported: ALL_SCOPES,
+        client_id_metadata_document_supported: true,
     }
 }
 
@@ -166,11 +178,11 @@ pub fn resource_metadata(issuer: &str) -> ResourceMetadata {
         resource: issuer.clone(),
         authorization_servers: [issuer],
         bearer_methods_supported: ["header"],
-        scopes_supported: FAMILIES,
+        scopes_supported: ALL_SCOPES,
     }
 }
 
-/// `WWW-Authenticate` header value for 401 responses (RFC 9728 / RFC 6750).
+/// `WWW-Authenticate` header value for 401 responses (RFC 9728 §5.1 / RFC 6750 §3).
 pub fn www_authenticate(issuer: &str, scope: Option<&str>) -> String {
     let issuer = issuer.trim_end_matches('/');
     let mut value =
@@ -181,7 +193,7 @@ pub fn www_authenticate(issuer: &str, scope: Option<&str>) -> String {
     value
 }
 
-/// `WWW-Authenticate` header value for 403 `insufficient_scope` responses.
+/// `WWW-Authenticate` header value for 403 `insufficient_scope` responses (RFC 6750 §3.1).
 pub fn insufficient_scope(issuer: &str, scope: &str) -> String {
     let issuer = issuer.trim_end_matches('/');
     format!(

@@ -4,24 +4,30 @@
 mod page;
 #[cfg(test)]
 mod tests;
-
-pub use page::scope_words;
-use page::{page, waiting_page};
+mod tokens;
+mod well_known;
 
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Router;
-use axum::extract::{Form, Path, Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use serde::Serialize;
 
+use super::cimd::{CIMD_CACHE_TTL_SECS, fetch_cimd, is_cimd_client_id};
 use super::{
     AuthorizeRequest, Consent, Progress, Refusal, Registered, Registration, Server, Store,
-    TokenRequest, redirect_origin, resource_metadata, server_metadata,
+    redirect_origin,
 };
+
+pub use page::scope_words;
+pub use well_known::{well_known_router, well_known_router_with_signer};
+
+use page::{page, waiting_page};
+use tokens::{revoke, token, userinfo};
 
 const SOURCE_HEADER: &str = "cf-connecting-ip";
 
@@ -45,10 +51,10 @@ pub fn silent() -> Audit {
     Arc::new(|_| {})
 }
 
-struct At<S: Store, C: Consent> {
-    server: Arc<Server<S, C>>,
-    issuer: Issuer,
-    audit: Audit,
+pub(super) struct At<S: Store, C: Consent> {
+    pub(super) server: Arc<Server<S, C>>,
+    pub(super) issuer: Issuer,
+    pub(super) audit: Audit,
 }
 
 impl<S: Store, C: Consent> Clone for At<S, C> {
@@ -61,8 +67,8 @@ impl<S: Store, C: Consent> Clone for At<S, C> {
     }
 }
 
-/// `/register`, `/authorize`, `/ask/{id}`, `/token`, `/revoke`: mount under
-/// `/oauth`.
+/// `/register`, `/authorize`, `/ask/{id}`, `/token`, `/revoke`, `/userinfo`:
+/// mount under `/oauth`.
 pub fn router<S, C>(server: Arc<Server<S, C>>, issuer: Issuer, audit: Audit) -> Router
 where
     S: Store + 'static,
@@ -74,6 +80,7 @@ where
         .route("/ask/{id}", get(ask::<S, C>))
         .route("/token", post(token::<S, C>).options(preflight))
         .route("/revoke", post(revoke::<S, C>).options(preflight))
+        .route("/userinfo", get(userinfo::<S, C>).options(preflight))
         .with_state(At {
             server,
             issuer,
@@ -102,26 +109,7 @@ fn slowed(window_secs: u64, description: &str) -> Response {
     response
 }
 
-/// `/oauth-authorization-server` and `/oauth-protected-resource`: mount
-/// under `/.well-known`.
-pub fn well_known_router(issuer: Issuer) -> Router {
-    Router::new()
-        .route(
-            "/oauth-authorization-server",
-            get(authorization_server_metadata).options(preflight),
-        )
-        .route(
-            "/oauth-protected-resource",
-            get(protected_resource_metadata).options(preflight),
-        )
-        .route(
-            "/oauth-protected-resource/{*rest}",
-            get(protected_resource_metadata).options(preflight),
-        )
-        .with_state(issuer)
-}
-
-fn address(issuer: &Issuer) -> Result<String, Box<Response>> {
+pub(super) fn address(issuer: &Issuer) -> Result<String, Box<Response>> {
     issuer()
         .map(|issuer| issuer.trim_end_matches('/').to_string())
         .filter(|issuer| !issuer.is_empty())
@@ -133,7 +121,7 @@ fn address(issuer: &Issuer) -> Result<String, Box<Response>> {
         })
 }
 
-fn cors(mut response: Response) -> Response {
+pub(super) fn cors(mut response: Response) -> Response {
     let headers = response.headers_mut();
     headers.insert(
         "access-control-allow-origin",
@@ -152,7 +140,7 @@ fn cors(mut response: Response) -> Response {
     response
 }
 
-fn json<T: Serialize>(status: StatusCode, body: &T) -> Response {
+pub(super) fn json<T: Serialize>(status: StatusCode, body: &T) -> Response {
     let bytes = serde_json::to_vec(body).unwrap_or_default();
     cors(
         (
@@ -167,32 +155,18 @@ fn json<T: Serialize>(status: StatusCode, body: &T) -> Response {
     )
 }
 
-async fn preflight() -> Response {
+pub(super) async fn preflight() -> Response {
     cors(StatusCode::NO_CONTENT.into_response())
 }
 
-async fn authorization_server_metadata(State(issuer): State<Issuer>) -> Response {
-    match address(&issuer) {
-        Ok(issuer) => json(StatusCode::OK, &server_metadata(&issuer)),
-        Err(response) => *response,
-    }
-}
-
-async fn protected_resource_metadata(State(issuer): State<Issuer>) -> Response {
-    match address(&issuer) {
-        Ok(issuer) => json(StatusCode::OK, &resource_metadata(&issuer)),
-        Err(response) => *response,
-    }
-}
-
-fn failed(error: super::OAuthError) -> Response {
+pub(super) fn failed(error: super::OAuthError) -> Response {
     json(
         StatusCode::INTERNAL_SERVER_ERROR,
         &serde_json::json!({ "error": "server_error", "error_description": error.to_string() }),
     )
 }
 
-async fn blocking<S, C, T>(
+pub(super) async fn blocking<S, C, T>(
     server: Arc<Server<S, C>>,
     run: impl FnOnce(&Server<S, C>) -> T + Send + 'static,
 ) -> Result<T, Box<Response>>
@@ -310,6 +284,75 @@ where
         return response;
     }
     let wants_json = asks_for_json(&headers);
+    if let Some(cid) = request
+        .client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| is_cimd_client_id(id))
+        .map(str::to_string)
+    {
+        let lookup_cid = cid.clone();
+        let cached = match blocking(Arc::clone(&server), move |server| {
+            server.store().client(&lookup_cid)
+        })
+        .await
+        {
+            Ok(Ok(client)) => client,
+            Ok(Err(error)) => return failed(error),
+            Err(response) => return *response,
+        };
+        let needs_fetch = match cached {
+            None => true,
+            Some(client) => at.saturating_sub(client.registered_at) >= CIMD_CACHE_TTL_SECS,
+        };
+        if needs_fetch {
+            match fetch_cimd(&cid, at).await {
+                Ok(client) => {
+                    let name = client.name.clone();
+                    let origins: Vec<String> = client
+                        .redirect_uris
+                        .iter()
+                        .map(|uri| redirect_origin(uri))
+                        .collect();
+                    match blocking(Arc::clone(&server), move |server| {
+                        server.store().put_client(&client)
+                    })
+                    .await
+                    {
+                        Ok(Ok(())) => {
+                            audit(&format!(
+                                "oauth: {source} resolved CIMD client {:?} ({cid}), sent back to {}",
+                                name,
+                                origins.join(", ")
+                            ));
+                        }
+                        Ok(Err(error)) => return failed(error),
+                        Err(response) => return *response,
+                    }
+                }
+                Err(error) => {
+                    audit(&format!(
+                        "oauth: {source} CIMD resolution failed for {cid}: {error}"
+                    ));
+                    let message = format!("Could not load client metadata from {cid}: {error}");
+                    if wants_json {
+                        return json(
+                            StatusCode::BAD_REQUEST,
+                            &serde_json::json!({
+                                "error": "invalid_client_metadata",
+                                "error_description": message,
+                            }),
+                        );
+                    }
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Html(page(&issuer, "This ask cannot go on", &message, None)),
+                    )
+                        .into_response();
+                }
+            }
+        }
+    }
     let asked_at = issuer.clone();
     match blocking(server, move |server| {
         server.authorize(request, &asked_at, at)
@@ -410,62 +453,6 @@ where
                 redirect: None,
             },
         ),
-        Ok(Err(error)) => failed(error),
-        Err(response) => *response,
-    }
-}
-
-async fn token<S, C>(
-    State(At { server, .. }): State<At<S, C>>,
-    body: Result<Form<TokenRequest>, axum::extract::rejection::FormRejection>,
-) -> Response
-where
-    S: Store + 'static,
-    C: Consent + 'static,
-{
-    let request = match body {
-        Ok(Form(request)) => request,
-        Err(rejection) => {
-            return json(
-                StatusCode::BAD_REQUEST,
-                &serde_json::json!({ "error": "invalid_request", "error_description": rejection.body_text() }),
-            );
-        }
-    };
-    let at = now();
-    match blocking(server, move |server| server.token(request, at)).await {
-        Ok(Ok(Ok(issued))) => json(StatusCode::OK, &issued),
-        Ok(Ok(Err(refusal))) => json(
-            StatusCode::from_u16(refusal.status()).unwrap_or(StatusCode::BAD_REQUEST),
-            &refusal,
-        ),
-        Ok(Err(error)) => failed(error),
-        Err(response) => *response,
-    }
-}
-
-#[derive(serde::Deserialize)]
-struct Revocation {
-    token: Option<String>,
-}
-
-async fn revoke<S, C>(
-    State(At { server, .. }): State<At<S, C>>,
-    body: Result<Form<Revocation>, axum::extract::rejection::FormRejection>,
-) -> Response
-where
-    S: Store + 'static,
-    C: Consent + 'static,
-{
-    let Ok(Form(Revocation { token: Some(token) })) = body else {
-        return json(
-            StatusCode::BAD_REQUEST,
-            &serde_json::json!({ "error": "invalid_request", "error_description": "token is required." }),
-        );
-    };
-    let at = now();
-    match blocking(server, move |server| server.revoke(&token, at)).await {
-        Ok(Ok(())) => cors(StatusCode::OK.into_response()),
         Ok(Err(error)) => failed(error),
         Err(response) => *response,
     }

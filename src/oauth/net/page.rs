@@ -1,12 +1,12 @@
-//! HTML waiting and refusal pages for browser OAuth authorization flows.
+//! HTML waiting and refusal pages for browser OAuth consent flows.
 
 use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 
+use super::super::{Ask, family_words, redirect_origin, scope_families, scope_oidc};
 use super::cors;
-use crate::oauth::{family_words, redirect_origin, scope_families};
 
-pub(super) fn escape(text: &str) -> String {
+fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
@@ -21,7 +21,7 @@ pub(super) fn escape(text: &str) -> String {
     out
 }
 
-pub(super) fn address_of(issuer: &str) -> String {
+fn address_of(issuer: &str) -> String {
     issuer
         .trim_start_matches("https://")
         .trim_start_matches("http://")
@@ -32,7 +32,9 @@ pub(super) fn address_of(issuer: &str) -> String {
 pub fn scope_words(scope: Option<&str>) -> String {
     let words: Vec<&str> = scope_families(scope)
         .into_iter()
+        .chain(scope_oidc(scope))
         .map(family_words)
+        .filter(|text| !text.is_empty())
         .collect();
     match words.as_slice() {
         [] => "nothing at your address itself".to_string(),
@@ -41,7 +43,7 @@ pub fn scope_words(scope: Option<&str>) -> String {
     }
 }
 
-pub(super) fn waiting_page(issuer: &str, ask: &crate::oauth::Ask) -> Response {
+pub(super) fn waiting_page(issuer: &str, ask: &Ask) -> Response {
     let address = escape(&address_of(issuer));
     let client = escape(&ask.client_name);
     let origin = escape(&redirect_origin(&ask.redirect_uri));
