@@ -13,8 +13,11 @@ use sha2::{Digest, Sha256};
 use super::*;
 use crate::identity::encode_hex;
 
+const ADDRESS_CLIENT_USER_AGENT: &str = "Proxy/1.0 (address-client)";
+
 fn http() -> Result<reqwest::Client, ClientError> {
     reqwest::Client::builder()
+        .user_agent(ADDRESS_CLIENT_USER_AGENT)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(60))
         .build()

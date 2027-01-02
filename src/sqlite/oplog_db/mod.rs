@@ -111,6 +111,10 @@ fn main_db_file(conn: &Connection) -> rusqlite::Result<Option<PathBuf>> {
     Ok(None)
 }
 
+/// Cap WAL file retention at 64 MiB after a checkpoint resets the log so
+/// writers truncate oversized WAL files instead of holding multi-GB files open.
+pub const WAL_JOURNAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
+
 /// Attach `oplog.db` as `oplog_db` and mirror the main database's WAL and
 /// synchronous settings onto it (busy_timeout, foreign_keys, and
 /// wal_autocheckpoint are per-connection and already cover the attached file).
@@ -124,6 +128,9 @@ pub fn attach_oplog_db(conn: &Connection, path: &Path) -> rusqlite::Result<()> {
         &format!("ATTACH DATABASE ?1 AS {OPLOG_DB_SCHEMA}"),
         [target.as_ref()],
     )?;
+    if conn.is_readonly(OPLOG_DB_SCHEMA)? {
+        return Ok(());
+    }
     let is_fresh_empty = conn
         .query_row(&format!("PRAGMA {OPLOG_DB_SCHEMA}.page_count"), [], |row| {
             row.get::<_, i64>(0)
@@ -138,7 +145,8 @@ pub fn attach_oplog_db(conn: &Connection, path: &Path) -> rusqlite::Result<()> {
     if target.as_ref() != ":memory:" {
         conn.execute_batch(&format!(
             "PRAGMA {OPLOG_DB_SCHEMA}.journal_mode = WAL;
-             PRAGMA {OPLOG_DB_SCHEMA}.synchronous = NORMAL;"
+             PRAGMA {OPLOG_DB_SCHEMA}.synchronous = NORMAL;
+             PRAGMA {OPLOG_DB_SCHEMA}.journal_size_limit = {WAL_JOURNAL_SIZE_LIMIT_BYTES};"
         ))?;
     }
     Ok(())
