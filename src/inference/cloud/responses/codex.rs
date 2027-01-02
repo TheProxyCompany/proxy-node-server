@@ -17,9 +17,10 @@ pub fn build_codex_subscription_request(request: &InferenceRequest) -> Value {
         {
             obj.insert("instructions".to_string(), Value::String(String::new()));
         }
-        // The ChatGPT Codex Responses endpoint rejects sampling knobs with HTTP 400.
+        // The ChatGPT Codex Responses endpoint rejects sampling knobs and max_output_tokens with HTTP 400.
         obj.remove("temperature");
         obj.remove("top_p");
+        obj.remove("max_output_tokens");
     }
     body
 }
