@@ -10,6 +10,7 @@ pub mod content_cache;
 pub mod credentials;
 pub mod error;
 pub mod http;
+pub mod image_compress;
 pub mod openrouter_reasoning;
 pub mod proxy_credits;
 pub mod remote_orchard;
@@ -26,7 +27,9 @@ pub use responses_wire::{
     ModelLoadState, OutputStatus, ResponseEvent, ResponseObject, ResponseOutputItem, ResponseUsage,
     TurnUsageExtras, reasoning_item_text,
 };
-pub use routing_types::{FailoverPolicy, RouteAttempt, RouteKind, is_local_provider};
+pub use routing_types::{
+    FailoverPolicy, RouteAttempt, RouteError, RouteFailure, RouteKind, is_local_provider,
+};
 pub use stream::{CancelFn, InferenceStream};
 pub use types::*;
 pub use vision::{VisionDescription, VisionPoint, VisionPoints};

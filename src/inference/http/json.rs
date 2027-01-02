@@ -10,14 +10,31 @@ use futures::Stream;
 use futures::future::BoxFuture;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::convert::Infallible;
 use std::time::Duration;
 
 use super::BackendError;
+use crate::inference::routing_types::RouteFailure;
 
 pub fn json_detail_response(status: StatusCode, detail: impl Serialize) -> Response {
     (status, Json(json!({ "detail": detail }))).into_response()
+}
+
+/// Name the route a failed model call ended on, that route's code, and every route tried in
+/// order. An error no route was tried for is left as it is.
+pub fn name_routes(error: &mut Value, routes: &[RouteFailure]) {
+    let Some(last) = routes.last() else {
+        return;
+    };
+    error["provider"] = json!(last.provider);
+    error["routes"] = json!(routes);
+    if let Some(error_type) = &last.error_type {
+        error["error_type"] = json!(error_type);
+    }
+    if let Some(code) = &last.code {
+        error["code"] = json!(code);
+    }
 }
 
 pub fn parse_json_body<T>(payload: Result<Json<T>, JsonRejection>) -> Result<T, Response>
@@ -99,14 +116,15 @@ pub async fn open_stream_within_header_grace<T>(
 
 pub fn stream_error_kind(error: &BackendError) -> &'static str {
     match error {
+        BackendError::Routed(error, _) => stream_error_kind(error),
         BackendError::Status(status, _) if *status == StatusCode::TOO_MANY_REQUESTS => {
             "rate_limit_error"
         }
-        BackendError::Status(status, _)
-            if *status == StatusCode::UNAUTHORIZED || *status == StatusCode::FORBIDDEN =>
-        {
+        BackendError::GatewayBlocked(_) => "gateway_blocked",
+        BackendError::Status(status, _) if *status == StatusCode::UNAUTHORIZED => {
             "authentication_error"
         }
+        BackendError::Status(status, _) if *status == StatusCode::FORBIDDEN => "permission_error",
         BackendError::InvalidModel(_) | BackendError::InvalidRequest(_) => "invalid_request_error",
         BackendError::Status(status, _) if status.is_client_error() => "invalid_request_error",
         BackendError::ModelFailed(_)

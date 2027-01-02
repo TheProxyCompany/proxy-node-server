@@ -39,6 +39,14 @@ impl<H: super::RowSyncHost> NodeRowStore<H> {
         limit: usize,
         deadline: std::time::Instant,
     ) -> Result<usize, SqliteError> {
+        let conn = self.db.sqlite_conn();
+        let mut progressed = 0;
+        if conn.query_row("SELECT EXISTS(SELECT 1 FROM oplog_db.external_row_pending_ops WHERE replay_floor IS NOT NULL)", [], |row| row.get::<_, bool>(0))? {
+            progressed = self.db.with_immediate_transaction_timeout("mesh_handoff_pending_rows", remaining_maintenance_time(deadline)?, || handoff_pending_rows(conn, limit))?;
+            if remaining_maintenance_time(deadline).is_err() {
+                return Ok(progressed);
+            }
+        }
         // Retire tickets that a prior transaction already copied into main
         // before staging more. Under sustained load this guarantees forward
         // progress across the two-commit handshake instead of re-copying the
@@ -51,7 +59,7 @@ impl<H: super::RowSyncHost> NodeRowStore<H> {
         )?;
         let retire_deadline =
             maintenance_deadline_for_page(deadline, retire_page.completion_budget);
-        let mut progressed = if retire_page.ids.is_empty() {
+        progressed += if retire_page.ids.is_empty() {
             0
         } else {
             let timeout = remaining_maintenance_time(retire_deadline)?;
@@ -365,76 +373,38 @@ pub fn record_projection_covered(
     Ok(())
 }
 
-/// Persist replay intent for an envelope that is durable but deliberately not
-/// projected in the latency-sensitive pull transaction. The attached ticket
-/// and self-contained main-database receipt are the same two-sided crash proof
-/// used by normal projection: either WAL can reconstruct the side that lost a
-/// torn cross-file commit.
-pub(super) fn record_projection_pending(
-    conn: &rusqlite::Connection,
-    op: &SignedOp,
-    origin: i64,
-    attempt_floor: i64,
-) -> Result<(), SqliteError> {
-    let envelope = op.to_bytes().map_err(|error| {
-        SqliteError::Other(format!("encode pending proxydb projection: {error}"))
-    })?;
-    conn.prepare_cached(
-        "INSERT OR IGNORE INTO oplog_db.proxydb_projection_queue (op_id)
-             VALUES (?1)",
-    )
-    .and_then(|mut stmt| stmt.execute(params![op.id.as_bytes().as_slice()]))
-    .map_err(|error| SqliteError::Other(format!("create pending projection ticket: {error}")))?;
-    conn.prepare_cached(
-        "INSERT INTO external_row_replay_queue (
-                 op_id, envelope, origin, attempts, state, retry_at,
-                 last_error, queued_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, 'pending', 0,
-                       'live apply exceeded its writer quantum', datetime('now'), datetime('now'))
-             ON CONFLICT(op_id) DO UPDATE SET
-                 envelope = excluded.envelope,
-                 origin = excluded.origin,
-                 attempts = MAX(external_row_replay_queue.attempts, excluded.attempts),
-                 state = 'pending',
-                 retry_at = 0,
-                 last_error = excluded.last_error,
-                 updated_at = datetime('now')
-             WHERE external_row_replay_queue.state IN ('pending', 'covered')
-               AND external_row_replay_queue.envelope = excluded.envelope",
-    )
-    .and_then(|mut stmt| {
-        stmt.execute(params![
-            op.id.as_bytes().as_slice(),
-            &envelope,
-            origin,
-            attempt_floor
-        ])
-    })
-    .map_err(|error| SqliteError::Other(format!("record pending proxydb projection: {error}")))?;
-    let durable: bool = conn
-        .prepare_cached(
-            "SELECT EXISTS (
-                 SELECT 1 FROM external_row_replay_queue
-                 WHERE op_id = ?1 AND envelope = ?2
-                   AND state = 'pending' AND attempts >= ?3
-             )",
-        )
-        .and_then(|mut stmt| {
-            stmt.query_row(
-                params![op.id.as_bytes().as_slice(), &envelope, attempt_floor],
-                |row| row.get(0),
-            )
-        })
-        .map_err(|error| {
-            SqliteError::Other(format!("verify pending proxydb projection: {error}"))
-        })?;
-    if !durable {
-        return Err(SqliteError::Other(format!(
-            "pending projection for {} did not retain its verified envelope",
-            op.id.to_hex()
-        )));
+fn handoff_pending_rows(conn: &rusqlite::Connection, limit: usize) -> Result<usize, SqliteError> {
+    let candidates = conn.prepare_cached(
+        "SELECT p.op_id, EXISTS(SELECT 1 FROM external_row_replay_queue r WHERE r.op_id = p.op_id
+            AND r.envelope = p.envelope AND r.state = 'pending' AND r.retry_at = 0 AND r.attempts >= p.replay_floor)
+         FROM oplog_db.external_row_pending_ops p WHERE p.replay_floor IS NOT NULL ORDER BY p.op_id LIMIT ?1",
+    )?.query_map([i64::try_from(limit.max(1)).unwrap_or(i64::MAX)], |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, bool>(1)?)))?.collect::<Result<Vec<_>, _>>()?;
+    let mut acknowledge = conn.prepare_cached(
+        "UPDATE oplog_db.external_row_pending_ops SET replay_floor = NULL WHERE op_id = ?1",
+    )?;
+    let mut wake = conn.prepare_cached(
+        "INSERT INTO external_row_replay_queue (op_id, envelope, origin, attempts, state, retry_at, last_error, queued_at, updated_at)
+         SELECT op_id, envelope, origin, replay_floor, 'pending', 0, 'live apply exceeded its writer quantum', queued_at, datetime('now')
+         FROM oplog_db.external_row_pending_ops WHERE op_id = ?1
+         ON CONFLICT(op_id) DO UPDATE SET attempts = MAX(attempts, excluded.attempts), state = 'pending', retry_at = 0,
+            last_error = excluded.last_error, updated_at = excluded.updated_at
+         WHERE state IN ('pending', 'covered') AND envelope = excluded.envelope
+         RETURNING state = 'pending' AND retry_at = 0 AND attempts >= (SELECT replay_floor FROM oplog_db.external_row_pending_ops WHERE op_id = ?1)",
+    )?;
+    for (id, durable) in &candidates {
+        if *durable {
+            acknowledge.execute([id])?;
+        } else if wake
+            .query_row([id], |row| row.get::<_, bool>(0))
+            .optional()?
+            != Some(true)
+        {
+            return Err(SqliteError::Other(
+                "pending envelope has no matching ready replay row".into(),
+            ));
+        }
     }
-    Ok(())
+    Ok(candidates.len())
 }
 
 pub(super) fn maintenance_deadline_for_page(

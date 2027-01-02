@@ -143,6 +143,23 @@ pub(crate) fn store_head_op_ids(
     Ok(anchors)
 }
 
+pub(crate) fn deletion_anchors(
+    conn: &rusqlite::Connection,
+    tables: &PinTables,
+) -> Result<HashSet<[u8; 32]>, GCError> {
+    let mut anchors = store_head_op_ids(conn, tables)?;
+    if let Some(tail) = conn
+        .prepare_cached(
+            "SELECT op_id FROM oplog_db.oplog_arrivals ORDER BY relay_seq DESC LIMIT 1",
+        )?
+        .query_row([], |row| row.get::<_, [u8; 32]>(0))
+        .optional()?
+    {
+        anchors.insert(tail);
+    }
+    Ok(anchors)
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct PinState {
     pub tables: PinTables,

@@ -129,6 +129,28 @@ impl MessagesStream {
                     out.push(json!({"type":"content_block_stop","index":index}));
                 }
             }
+            "response.incomplete"
+                if super::super::responses::abnormal_incomplete(
+                    event
+                        .pointer("/response/incomplete_details/reason")
+                        .and_then(Value::as_str),
+                ) =>
+            {
+                if !self.error_emitted {
+                    self.pending_failed = None;
+                    self.error_emitted = true;
+                    let reason = event
+                        .pointer("/response/incomplete_details/reason")
+                        .and_then(Value::as_str);
+                    let fallback =
+                        json!({"message":super::super::responses::incomplete_message(reason)});
+                    let error = event
+                        .pointer("/response/error")
+                        .filter(|value| value.is_object())
+                        .unwrap_or(&fallback);
+                    out.push(Self::format_error_event(Some(error)));
+                }
+            }
             "response.completed" | "response.incomplete" => {
                 out.push(json!({"type":"message_delta","delta":{"stop_reason":if self.has_tools {"tool_use"} else if event["type"]=="response.incomplete" {"max_tokens"} else {"end_turn"},"stop_sequence":null},"usage":{"input_tokens":event["response"]["usage"]["input_tokens"].as_u64().unwrap_or(0),"output_tokens":event["response"]["usage"]["output_tokens"].as_u64().unwrap_or(0)}}));
                 out.push(json!({"type":"message_stop"}));
