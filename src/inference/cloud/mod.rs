@@ -43,6 +43,21 @@ where
     F: FnMut(&str, &str) -> Vec<Result<T, InferenceError>> + Send + 'static,
     T: Send + 'static,
 {
+    spawn_sse_parser_until_eof(response, move |frame| match frame {
+        Some((kind, data)) => parser(kind, data),
+        None => Vec::new(),
+    })
+    .await
+}
+
+async fn spawn_sse_parser_until_eof<F, T>(
+    response: Response,
+    mut parser: F,
+) -> mpsc::UnboundedReceiver<Result<T, InferenceError>>
+where
+    F: FnMut(Option<(&str, &str)>) -> Vec<Result<T, InferenceError>> + Send + 'static,
+    T: Send + 'static,
+{
     let (tx, rx) = mpsc::unbounded_channel();
 
     let status = response.status();
@@ -67,7 +82,7 @@ where
                 *current_event_type = Some(event_data.trim().to_string());
             } else if let Some(data) = line.strip_prefix("data:") {
                 let event_type = current_event_type.as_deref().unwrap_or("");
-                for result in parser(event_type, data.trim_start()) {
+                for result in parser(Some((event_type, data.trim_start()))) {
                     *events_emitted += 1;
                     if tx.send(result).is_err() {
                         return false;
@@ -140,6 +155,13 @@ where
             }
         }
 
+        for result in parser(None) {
+            events_emitted += 1;
+            if tx.send(result).is_err() {
+                return;
+            }
+        }
+
         if events_emitted == 0 {
             tracing::warn!(
                 status = status.as_u16(),
@@ -207,10 +229,29 @@ pub struct ProviderUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub total_tokens: Option<u64>,
-    pub cache_read_input_tokens: u64,
+    pub cache_read_input_tokens: Option<u64>,
     pub cache_creation_input_tokens: u64,
     pub reasoning_tokens: u64,
     pub cost_usd: Option<f64>,
+}
+
+impl ProviderUsage {
+    pub(crate) fn reconcile_total_tokens(
+        &mut self,
+        explicit_total: Option<u64>,
+        components_changed: bool,
+        extra_total_tokens: u64,
+    ) {
+        if let Some(total) = explicit_total {
+            self.total_tokens = Some(total);
+        } else if components_changed || self.total_tokens.is_none() {
+            self.total_tokens = Some(
+                self.input_tokens
+                    .saturating_add(self.output_tokens)
+                    .saturating_add(extra_total_tokens),
+            );
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

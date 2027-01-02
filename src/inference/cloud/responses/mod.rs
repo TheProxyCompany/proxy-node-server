@@ -4,6 +4,7 @@
 
 pub mod compact;
 pub mod sse;
+mod usage;
 pub use compact::*;
 
 use crate::inference::cloud::openai_compatible;
@@ -90,34 +91,38 @@ async fn finish_responses_stream(
     let mut sequence_number = 0u64;
     let metadata = InferenceStreamMetadataHandle::default();
     let parser_metadata = metadata.clone();
-    if request.native_responses.is_some() {
-        let events_rx = spawn_sse_parser(response, move |kind, data| {
-            if data.is_empty() {
-                return vec![];
+    let native = request.native_responses.is_some();
+    let mut previous_usage = None;
+    let events_rx = spawn_sse_parser(response, move |kind, data| {
+        if data.is_empty() {
+            return vec![];
+        }
+        let mut updated_wire = None;
+        let events =
+            sse::parse_with_wire(kind, data, &mut sequence_number, &parser_metadata, |json| {
+                if usage::update_snapshot_usage(json, &mut previous_usage) && native {
+                    updated_wire = Some(json.to_string());
+                }
+            });
+        let mut frames: Vec<_> = events
+            .into_iter()
+            .map(|event| event.map(ResponseFrame::from))
+            .collect();
+        if native {
+            let wire = Some((
+                kind.to_owned(),
+                updated_wire.unwrap_or_else(|| data.to_owned()),
+            ));
+            match frames.first_mut() {
+                Some(Ok(frame)) => frame.wire = wire,
+                None => frames.push(Ok(ResponseFrame { event: None, wire })),
+                Some(Err(_)) => {}
             }
-            let mut events =
-                parse_sse_event(kind, data, &mut sequence_number, &parser_metadata).into_iter();
-            let event = match events.next().transpose() {
-                Ok(e) => e,
-                Err(e) => return vec![Err(e)],
-            };
-            let mut frames = vec![Ok(ResponseFrame {
-                event,
-                wire: Some((kind.to_string(), data.to_string())),
-            })];
-            frames.extend(events.map(|event| event.map(Into::into)));
-            frames
-        })
-        .await;
-        return Ok(InferenceStream::from_responses(events_rx, metadata));
-    }
-    let events_rx = spawn_sse_parser(response, move |event_type, data| {
-        parse_sse_event(event_type, data, &mut sequence_number, &parser_metadata)
+        }
+        frames
     })
     .await;
-    Ok(InferenceStream::from_channel_with_metadata(
-        events_rx, metadata,
-    ))
+    Ok(InferenceStream::from_responses(events_rx, metadata))
 }
 
 /// Render messages into Responses API input items.

@@ -22,7 +22,7 @@ pub use build::*;
 pub(crate) use stream::*;
 
 use crate::inference::cloud::adapt_provider_stream;
-use crate::inference::cloud::spawn_sse_parser;
+use crate::inference::cloud::spawn_sse_parser_until_eof;
 use crate::inference::cloud::{ProviderChunk, ProviderFinishReason, ProviderUsage};
 use crate::inference::{CredentialStore, InferenceError, InferenceRequest, InferenceStream};
 use reqwest::Client;
@@ -194,8 +194,9 @@ pub async fn finish_messages_response(
     }
 
     let mut state = AnthropicStreamState::default();
-    let provider_rx = spawn_sse_parser(response, move |event_type, data| {
-        parse_sse_event(event_type, data, &mut state)
+    let provider_rx = spawn_sse_parser_until_eof(response, move |frame| match frame {
+        Some((kind, data)) => parse_sse_event(kind, data, &mut state),
+        None => state.finish(),
     })
     .await;
     Ok(adapt_provider_stream(model, provider_rx))

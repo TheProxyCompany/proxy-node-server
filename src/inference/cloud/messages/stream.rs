@@ -7,6 +7,7 @@ pub(crate) struct AnthropicStreamState {
     pub(crate) reasoning_indices: std::collections::HashSet<u64>,
     pub(crate) tool_ids_by_index: HashMap<u64, String>,
     pub(crate) usage: ProviderUsage,
+    pending_finish: Option<ProviderFinishReason>,
 }
 
 /// Parse Anthropic SSE event into provider chunks.
@@ -137,19 +138,14 @@ pub(crate) fn parse_sse_event(
             let delta = &json["delta"];
             merge_usage(&mut state.usage, json.get("usage"));
 
-            let stop_reason = delta["stop_reason"].as_str().unwrap_or("stop");
-            let finish_reason = match stop_reason {
-                "end_turn" | "stop" => ProviderFinishReason::Stop,
-                "max_tokens" => ProviderFinishReason::Length,
-                "tool_use" => ProviderFinishReason::ToolUse,
-                "content_filter" => ProviderFinishReason::ContentFilter,
-                _ => ProviderFinishReason::Stop,
-            };
-
-            events.push(Ok(ProviderChunk::Done {
-                usage: normalized_usage(&state.usage),
-                finish_reason,
-            }));
+            if let Some(reason) = delta["stop_reason"].as_str() {
+                state.pending_finish = Some(match reason {
+                    "max_tokens" => ProviderFinishReason::Length,
+                    "tool_use" => ProviderFinishReason::ToolUse,
+                    "content_filter" => ProviderFinishReason::ContentFilter,
+                    _ => ProviderFinishReason::Stop,
+                });
+            }
         }
 
         "message_start" => {
@@ -161,7 +157,12 @@ pub(crate) fn parse_sse_event(
             events.push(Ok(ProviderChunk::Started));
         }
 
-        "message_stop" | "ping" => {}
+        "message_stop" => {
+            state
+                .pending_finish
+                .get_or_insert(ProviderFinishReason::Stop);
+            return state.finish();
+        }
 
         _ => {}
     }
@@ -169,17 +170,22 @@ pub(crate) fn parse_sse_event(
     events
 }
 
-/// Anthropic reports `input_tokens` exclusive of cache reads, while the
-/// downstream cost split (`uncached = input - cache_read`) assumes the OpenAI
-/// convention where prompt tokens include cache hits. Normalize at the
-/// terminal so cached Anthropic turns aren't undercounted.
-pub(crate) fn normalized_usage(usage: &ProviderUsage) -> ProviderUsage {
-    let mut usage = usage.clone();
-    usage.input_tokens = usage
-        .input_tokens
-        .saturating_add(usage.cache_read_input_tokens);
-    usage.total_tokens = Some(usage.input_tokens.saturating_add(usage.output_tokens));
-    usage
+impl AnthropicStreamState {
+    pub(super) fn finish(&mut self) -> Vec<Result<ProviderChunk, InferenceError>> {
+        let Some(finish_reason) = self.pending_finish.take() else {
+            return Vec::new();
+        };
+        let mut usage = std::mem::take(&mut self.usage);
+        // Downstream input includes cache reads. Anthropic reports them separately.
+        usage.input_tokens = usage
+            .input_tokens
+            .saturating_add(usage.cache_read_input_tokens.unwrap_or(0));
+        usage.total_tokens = Some(usage.input_tokens.saturating_add(usage.output_tokens));
+        vec![Ok(ProviderChunk::Done {
+            usage,
+            finish_reason,
+        })]
+    }
 }
 
 pub(crate) fn merge_usage(current: &mut ProviderUsage, usage: Option<&Value>) {
@@ -193,22 +199,12 @@ pub(crate) fn merge_usage(current: &mut ProviderUsage, usage: Option<&Value>) {
     current.output_tokens = usage["output_tokens"]
         .as_u64()
         .unwrap_or(current.output_tokens);
-    current.total_tokens = Some(
-        usage["input_tokens"]
-            .as_u64()
-            .unwrap_or(current.input_tokens)
-            .saturating_add(
-                usage["output_tokens"]
-                    .as_u64()
-                    .unwrap_or(current.output_tokens),
-            ),
-    );
     current.cache_creation_input_tokens = usage["cache_creation_input_tokens"]
         .as_u64()
         .unwrap_or(current.cache_creation_input_tokens);
     current.cache_read_input_tokens = usage["cache_read_input_tokens"]
         .as_u64()
-        .unwrap_or(current.cache_read_input_tokens);
+        .or(current.cache_read_input_tokens);
 }
 
 // Anthropic API types

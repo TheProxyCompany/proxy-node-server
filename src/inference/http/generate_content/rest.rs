@@ -121,9 +121,7 @@ pub(crate) fn usage_metadata_value(usage: &ResponseUsage) -> Value {
         "candidatesTokenCount": usage.output_tokens,
         "totalTokenCount": usage.total_tokens,
     });
-    if let Some(details) = usage.input_tokens_details.as_ref()
-        && details.cached_tokens > 0
-    {
+    if let Some(details) = usage.input_tokens_details.as_ref() {
         meta["cachedContentTokenCount"] = json!(details.cached_tokens);
     }
     if let Some(details) = usage.output_tokens_details.as_ref()

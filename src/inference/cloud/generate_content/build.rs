@@ -457,5 +457,3 @@ pub fn build_request_for_endpoint(
         generation_config,
     }
 }
-
-pub use super::sse::{parse_sse_event, parse_usage_metadata};

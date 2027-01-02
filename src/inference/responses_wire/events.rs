@@ -67,6 +67,19 @@ pub struct InputTokensDetails {
     pub cached_tokens: u32,
 }
 
+fn deserialize_input_tokens_details<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<InputTokensDetails>, D::Error> {
+    #[derive(Deserialize)]
+    struct Details {
+        cached_tokens: Option<u32>,
+    }
+
+    Ok(Option::<Details>::deserialize(deserializer)?
+        .and_then(|details| details.cached_tokens)
+        .map(|cached_tokens| InputTokensDetails { cached_tokens }))
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutputTokensDetails {
     pub reasoning_tokens: u32,
@@ -78,7 +91,11 @@ pub struct ResponseUsage {
     /// All generated tokens; output_tokens_details.reasoning_tokens is a subset.
     pub output_tokens: u32,
     pub total_tokens: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_input_tokens_details",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub input_tokens_details: Option<InputTokensDetails>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_tokens_details: Option<OutputTokensDetails>,
