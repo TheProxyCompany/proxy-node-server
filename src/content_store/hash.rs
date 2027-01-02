@@ -5,7 +5,7 @@ use std::path::Path;
 
 use super::types::ContentRef;
 
-pub const MAX_CONTENT_BLOB_BYTES: usize = 20 * 1024 * 1024;
+pub const MAX_CONTENT_BLOB_BYTES: usize = 50 * 1024 * 1024;
 
 pub fn valid_extension(ext: &str) -> bool {
     (1..=16).contains(&ext.len()) && ext.bytes().all(|b| b.is_ascii_alphanumeric())
@@ -97,7 +97,7 @@ pub fn store_bytes_in_dir(
     if data.is_empty() || data.len() > MAX_CONTENT_BLOB_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "content size outside 1..=20 MiB",
+            "content size outside 1..=50 MiB",
         ));
     }
     let extension = normalized_extension(extension)?;

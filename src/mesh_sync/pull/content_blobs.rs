@@ -88,6 +88,7 @@ where
         Vec<String>,
         HashSet<String>,
         HashMap<String, HashSet<String>>,
+        HashMap<String, HashSet<String>>,
         i64,
     );
     let missing_info =
@@ -102,6 +103,7 @@ where
             };
             let mut avatar_refs = HashSet::new();
             let mut conversations_by_ref: HashMap<String, HashSet<String>> = HashMap::new();
+            let mut moves_by_ref: HashMap<String, HashSet<String>> = HashMap::new();
 
             let (attachment_rows, next_cursor) = {
                 let conn = db.sqlite_conn();
@@ -151,6 +153,15 @@ where
             }
 
             if include_ancillary {
+                for (move_id, raw) in db.move_content_refs()? {
+                    if let Some((sha, ext)) = parse_content_ref(&raw) {
+                        let reference = format!("{sha}.{ext}");
+                        push_ref(reference.clone());
+                        if !move_id.is_empty() {
+                            moves_by_ref.entry(reference).or_default().insert(move_id);
+                        }
+                    }
+                }
                 for raw in db.ancillary_content_refs()? {
                     if let Some((sha, ext)) = parse_content_ref(&raw) {
                         push_ref(format!("{sha}.{ext}"));
@@ -184,11 +195,19 @@ where
                 .into_iter()
                 .filter(|r| !exists(&root_clone, r).unwrap_or(false))
                 .collect();
-            Ok((missing, avatar_refs, conversations_by_ref, next_cursor))
+            Ok((
+                missing,
+                avatar_refs,
+                conversations_by_ref,
+                moves_by_ref,
+                next_cursor,
+            ))
         })
         .await;
 
-    let Ok(Ok((missing, avatar_refs, conversations_by_ref, next_cursor))) = missing_info else {
+    let Ok(Ok((missing, avatar_refs, conversations_by_ref, moves_by_ref, next_cursor))) =
+        missing_info
+    else {
         return false;
     };
     *older_than = next_cursor;
@@ -200,6 +219,7 @@ where
     let peers = Arc::new(peers);
     let avatar_refs = Arc::new(avatar_refs);
     let conversations_by_ref = Arc::new(conversations_by_ref);
+    let moves_by_ref = Arc::new(moves_by_ref);
     let data_root_buf = data_root.to_path_buf();
     let avatar_event_emitted = Arc::new(AtomicBool::new(false));
 
@@ -208,6 +228,7 @@ where
             let peers = Arc::clone(&peers);
             let avatar_refs = Arc::clone(&avatar_refs);
             let conversations_by_ref = Arc::clone(&conversations_by_ref);
+            let moves_by_ref = Arc::clone(&moves_by_ref);
             let data_root_buf = data_root_buf.clone();
             let avatar_event_emitted = Arc::clone(&avatar_event_emitted);
             let graph = graph.clone();
@@ -223,6 +244,11 @@ where
                     if let Some(conv_ids) = conversations_by_ref.get(&reference) {
                         for conversation_id in conv_ids {
                             graph.on_conversation_blob_hydrated(conversation_id);
+                        }
+                    }
+                    if let Some(move_ids) = moves_by_ref.get(&reference) {
+                        for move_id in move_ids {
+                            graph.on_move_blob_hydrated(move_id);
                         }
                     }
                 }
