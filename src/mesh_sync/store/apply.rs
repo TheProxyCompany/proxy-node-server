@@ -6,7 +6,7 @@ use super::classify::{
     classify_remote_ops, pending_op_exists, queue_pending_op, remote_op_is_complete,
 };
 use super::projection::enqueue_pending_wakes;
-use super::row::{FkSuspendGuard, thread_conversation_id};
+use super::row::{FkSuspendGuard, thread_conversation_ids};
 use super::{
     LIVE_APPLY_WORK_QUANTUM, LegacyPendingBatch, Mutation, NodeRowStore, ORIGIN_REMOTE, ProxyDbOp,
     RowSyncHost, SLOW_REMOTE_REPLAY_ATTEMPT_FLOOR, SLOW_REMOTE_STAGE_BUDGET, SqliteError, oplog,
@@ -141,9 +141,9 @@ impl<H: RowSyncHost> NodeRowStore<H> {
             }
             if let Some(op) = &materialized {
                 self.db.after_row_committed(op);
-            }
-            if let Some(conversation_id) = materialized.as_ref().and_then(thread_conversation_id) {
-                self.db.notify_thread_updated(&conversation_id);
+                for conversation_id in thread_conversation_ids(self.db.sqlite_conn(), op) {
+                    self.db.notify_thread_updated(&conversation_id);
+                }
             }
         }
         Ok(inserted)
@@ -256,10 +256,11 @@ impl<H: RowSyncHost> NodeRowStore<H> {
                                 .push((materialized.table.clone(), materialized.row_pk()));
                         }
                         if applied {
-                            if let Some(conversation_id) =
-                                materialized.as_ref().and_then(thread_conversation_id)
-                            {
-                                thread_updates.push(conversation_id);
+                            if let Some(materialized_op) = materialized.as_ref() {
+                                thread_updates.extend(thread_conversation_ids(
+                                    self.db.sqlite_conn(),
+                                    materialized_op,
+                                ));
                             }
                             post_commit.extend(materialized.filter(super::row::needs_post_commit));
                         }
@@ -284,6 +285,7 @@ impl<H: RowSyncHost> NodeRowStore<H> {
                     self.db.after_row_committed(&op);
                 }
                 sub += consumed;
+                thread_updates.sort();
                 thread_updates.dedup();
                 for conversation_id in thread_updates {
                     self.db.notify_thread_updated(&conversation_id);

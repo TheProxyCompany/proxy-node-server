@@ -11,8 +11,9 @@
 //! envelopes never enter the oplog; the op id doubles as a replay nonce.
 //!
 //! Checks on receipt, in order: envelope decodes; store is `partyfire`; sender
-//! is a **trusted** device with a known key; signature verifies; the request
-//! names *this* device as the target (a request signed for peer X cannot be
+//! is a **trusted** device with a known key; signature verifies; the sender is
+//! not an agent's device (agents replicate but never schedule work here); the
+//! request names *this* device as the target (a request signed for peer X cannot be
 //! replayed at peer Y); the issue timestamp is within the skew window; the op
 //! id has not been seen before (replay of the identical bytes -- the seen-set
 //! is persisted beside the database, so a process restart inside the window
