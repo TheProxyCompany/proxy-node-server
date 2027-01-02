@@ -10,15 +10,15 @@ async fn serve_profile_json(
     if let Some(handler) = endpoint.store.profile_handler() {
         return handler(public, &method, &headers);
     }
-    (StatusCode::NOT_FOUND, "profile unavailable").into_response()
+    (
+        StatusCode::NOT_FOUND,
+        [(header::CACHE_CONTROL, PRIVATE_NO_STORE)],
+        "profile unavailable",
+    )
+        .into_response()
 }
 
-/// Public, unauthenticated GET/HEAD router over a pages store, with its
-/// routes spelled out under `prefix` (`/client/p` or `/p`) so the caller
-/// `merge`s it. Absolute routes rather than `nest` because axum nests an
-/// inner `/` as the bare prefix only: `/p` would list pages and `/p/` would
-/// 404. Every redirect it emits targets the public `/p/` shape, which also
-/// resolves locally through the `/p` mount.
+/// Public, unauthenticated GET/HEAD router mounted at `prefix` (`/client/p` or `/p`).
 pub fn public_router(prefix: &str, store: Arc<PagesStore>) -> Router {
     let prefix = prefix.trim_end_matches('/');
     assert!(
@@ -52,24 +52,36 @@ pub fn public_router(prefix: &str, store: Arc<PagesStore>) -> Router {
         .with_state(endpoint)
 }
 
-/// One mount of the public router. `public_ingress` is what the `/client/p`
-/// mount is: requests that came down a device tunnel from the edge, where
-/// a `draft` page must not be seen. The `/p` mount is direct (localhost)
-/// ingress, the owner's own preview of a draft.
+/// Mount state: `/client/p` is public tunnel ingress; `/p` is local owner preview.
 pub(crate) struct Endpoint {
     store: Arc<PagesStore>,
     public_ingress: bool,
 }
 
 impl Endpoint {
-    /// Whether this request reached us from the public internet: the mount
-    /// says so, or the request carries the headers Cloudflare stamps on
-    /// everything it forwards (belt and braces, should tunnel ingress ever
-    /// target the `/p` mount directly).
+    /// True for `/client/p` or any request carrying Cloudflare ingress headers.
     fn is_public(&self, headers: &HeaderMap) -> bool {
         self.public_ingress
             || headers.contains_key("cf-ray")
             || headers.contains_key("cf-connecting-ip")
+    }
+}
+
+impl PagesStore {
+    pub fn can_list_publicly(&self, entry: &PageIndexEntry) -> bool {
+        let dir = self.slug_dir(&entry.slug);
+        entry.visibility == publish::Visibility::Public
+            && is_valid_slug(&entry.slug)
+            && !dir.join(PAGE_ERROR_FILE).exists()
+            && folder::PageConfig::read(&dir).is_ok_and(|cfg| {
+                cfg.visibility
+                    .is_none_or(|v| v == publish::Visibility::Public)
+            })
+            && opsec::check_file_bytes(
+                &entry.slug,
+                format!("{}\n{}\n{}", entry.slug, entry.title, entry.description).as_bytes(),
+            )
+            .is_ok()
     }
 }
 
@@ -82,12 +94,15 @@ pub(crate) async fn index_page(
     let public = endpoint.is_public(&headers);
     let mut entries = store.read_index();
     if public {
-        entries.retain(|entry| entry.visibility == publish::Visibility::Public);
+        entries.retain(|entry| store.can_list_publicly(entry));
     }
     if entries.is_empty() {
         return not_found_from(&store, false);
     }
     let html = render_index_html(&entries, !public).into_bytes();
+    if public && crate::pages::opsec::check_file_bytes(INDEX_FILE, &html).is_err() {
+        return not_found_from(&store, false);
+    }
     let etag = etag_for(&html);
     let response = if if_none_match_matches(&headers, &etag) {
         StatusCode::NOT_MODIFIED.into_response()
@@ -96,12 +111,10 @@ pub(crate) async fn index_page(
     } else {
         Body::from(html).into_response()
     };
-    with_page_headers(response, INDEX_FILE, &etag, &store, None)
+    with_page_headers_with_cache(response, INDEX_FILE, &etag, &store, None, public)
 }
 
-/// A bare `/p/<slug>` redirects to the directory shape so relative asset
-/// links inside `index.html` resolve. The edge must pass this 3xx through
-/// as-is: it is neither an origin failure nor something to cache.
+/// Redirect bare `/p/<slug>` to `/p/<slug>/` so relative links resolve.
 pub(crate) async fn slug_root(UrlPath(slug): UrlPath<String>) -> Response {
     if !is_valid_slug(&slug) {
         return not_found();
@@ -127,22 +140,10 @@ pub(crate) async fn slug_file(
     serve(endpoint, slug, path, method, headers).await
 }
 
-/// Resolve on the blocking pool, answer 304 and HEAD from the file's
-/// metadata alone, and read the bytes only for a GET that needs them. A
-/// public route on someone's laptop must not spend a file read plus a hash
-/// per anonymous request; the bundle's small `page.json` is the one
-/// exception, hashed for the version header. A directory named without its
-/// trailing slash redirects to the public `/p/` shape, exactly as the bare
-/// slug does. A slug this Mac has positively seen removed 404s with
-/// [`PAGES_STATE_HEADER`]`: removed`; a `draft` asked for from the public
-/// internet 404s with `: draft`; any other miss is a plain 404 the edge
-/// walks past to the next Mac.
-///
-/// An `index.html` whose manifest says `index_prepared: false` (a page
-/// written into its folder) is served with the link-preview head tags
-/// injected on the way out, from the manifest, so the author's bytes on
-/// disk stay their own and every Mac emits the same document. Its ETag
-/// carries the manifest version so a republish changes it.
+/// Resolve on the blocking pool, answer 304 and HEAD from file metadata
+/// alone, and gate public ingress fail-closed: `removed` or `draft` 404s
+/// evict edge copies; unrecorded non-draft folders 404 with `pending` so
+/// the edge keeps durable copies and walks sibling Macs.
 pub(crate) async fn serve(
     endpoint: Arc<Endpoint>,
     slug: String,
@@ -165,33 +166,68 @@ pub(crate) async fn serve(
                 );
                 target = resolve_page_path(&store, &slug, &rest);
             }
-            let manifest = match &target {
-                Some(PageTarget::File(_)) => read_manifest(&store, &slug),
+            if !public {
+                let manifest = matches!(target, Some(PageTarget::File(_)))
+                    .then(|| read_manifest(&store, &slug))
+                    .flatten();
+                return (target, manifest, None, None);
+            }
+            if !is_valid_slug(&slug) {
+                return (None, None, None, None);
+            }
+            let Some(relative) = split_rest_path(&rest) else {
+                return (None, None, None, None);
+            };
+            if relative.first().copied().is_some_and(is_internal_page_file) {
+                return (None, None, None, Some("draft"));
+            }
+            if matches!(target, Some(PageTarget::Missing { .. })) {
+                return (target, None, None, None);
+            }
+            let dir = store.slug_dir(&slug);
+            if !std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.file_type().is_dir()) {
+                return (None, None, None, None);
+            }
+            let draft_blocked = dir.join(PAGE_ERROR_FILE).exists()
+                || !folder::PageConfig::read(&dir)
+                    .is_ok_and(|cfg| cfg.visibility != Some(publish::Visibility::Draft));
+            if draft_blocked {
+                return (target, None, None, Some("draft"));
+            }
+            let manifest = read_manifest(&store, &slug);
+            let Some(record) = manifest.as_ref().and_then(|(record, _)| record.as_ref()) else {
+                return (target, None, None, Some("pending"));
+            };
+            let metadata = format!("{}\n{}", record.title, record.description);
+            if record.visibility == publish::Visibility::Draft
+                || opsec::check_file_bytes(PAGE_MANIFEST_FILE, metadata.as_bytes()).is_err()
+            {
+                return (target, None, None, Some("draft"));
+            }
+            let bytes = match &target {
+                Some(PageTarget::File(file)) => match std::fs::read(&file.path) {
+                    Ok(bytes) => Some(bytes),
+                    Err(_) => return (None, None, None, None),
+                },
                 _ => None,
             };
-            (target, manifest)
+            (target, manifest, bytes, None)
         }
     })
     .await;
-    let (file, manifest) = match resolved {
-        Ok((Some(PageTarget::File(file)), manifest)) => (file, manifest),
-        Ok((Some(PageTarget::Directory), _)) => {
+    let (file, manifest, bytes) = match resolved {
+        Ok((_, _, _, Some(state))) => return not_found_with(&store, Some(state)),
+        Ok((Some(PageTarget::File(file)), manifest, bytes, None)) => (file, manifest, bytes),
+        Ok((Some(PageTarget::Directory), _, _, None)) => {
             return Redirect::permanent(&format!("/p/{slug}/{rest}/")).into_response();
         }
-        Ok((Some(PageTarget::Missing { removed }), _)) => {
+        Ok((Some(PageTarget::Missing { removed }), _, _, None)) => {
             return not_found_with(&store, removed.then_some("removed"));
         }
-        Ok((None, _)) | Err(_) => return not_found_with(&store, None),
+        Ok((None, _, _, None)) | Err(_) => return not_found_with(&store, None),
     };
     let version = manifest.as_ref().map(|(_, version)| version.clone());
     let record = manifest.and_then(|(record, _)| record);
-    let visibility = record
-        .as_ref()
-        .map(|record| record.visibility)
-        .unwrap_or_default();
-    if public && visibility == publish::Visibility::Draft {
-        return not_found_with(&store, Some("draft"));
-    }
     let is_index = Path::new(&file.relative_path)
         .file_name()
         .and_then(|name| name.to_str())
@@ -205,21 +241,43 @@ pub(crate) async fn serve(
         ),
         _ => file.etag.clone(),
     };
+    let public_bytes = if public {
+        let (Some(record), Some(bytes)) = (&record, bytes) else {
+            return not_found_with(&store, Some("pending"));
+        };
+        let served = if inject {
+            let html = String::from_utf8_lossy(&bytes);
+            publish::prepare_index_html(&html, &publish::PageMeta::from_record(record)).into_bytes()
+        } else {
+            bytes
+        };
+        if opsec::check_file_bytes(&file.relative_path, &served).is_err() {
+            return not_found_with(&store, Some("draft"));
+        }
+        Some(served)
+    } else {
+        None
+    };
     let response = if if_none_match_matches(&headers, &etag) {
         StatusCode::NOT_MODIFIED.into_response()
     } else if method == Method::HEAD && !inject {
         head_response(file.len)
     } else {
-        match tokio::fs::read(&file.path).await {
-            Ok(bytes) => {
-                let bytes = match (&record, inject) {
+        let prepared = match public_bytes {
+            Some(bytes) => Ok(bytes),
+            None => tokio::fs::read(&file.path)
+                .await
+                .map(|bytes| match (&record, inject) {
                     (Some(record), true) => {
                         let html = String::from_utf8_lossy(&bytes);
                         let meta = publish::PageMeta::from_record(record);
                         publish::prepare_index_html(&html, &meta).into_bytes()
                     }
                     _ => bytes,
-                };
+                }),
+        };
+        match prepared {
+            Ok(bytes) => {
                 if method == Method::HEAD {
                     head_response(bytes.len() as u64)
                 } else {
@@ -229,14 +287,22 @@ pub(crate) async fn serve(
             Err(_) => return not_found_with(&store, None),
         }
     };
-    let mut response = with_page_headers(
+    let cacheable = public
+        && record
+            .as_ref()
+            .is_some_and(|r| r.visibility != publish::Visibility::Draft);
+    let mut response = with_page_headers_with_cache(
         response,
         &file.relative_path,
         &etag,
         &store,
         version.as_deref(),
+        cacheable,
     );
-    if visibility == publish::Visibility::Link {
+    if record
+        .as_ref()
+        .is_some_and(|r| r.visibility == publish::Visibility::Link)
+    {
         response
             .headers_mut()
             .insert(ROBOTS_HEADER, HeaderValue::from_static("noindex"));
@@ -244,9 +310,7 @@ pub(crate) async fn serve(
     response
 }
 
-/// The bundle's manifest, if it is on disk: the parsed record (`None`
-/// for a manifest that does not parse) and the version, sha256 of the
-/// exact bytes, which is sent even when the record does not parse.
+/// Parsed `page.json` record (if valid) plus sha256 version of raw bytes.
 pub(crate) fn read_manifest(
     store: &PagesStore,
     slug: &str,
@@ -264,14 +328,14 @@ pub fn head_response(len: u64) -> Response {
     response
 }
 
-/// A plain 404. `no-store` keeps any cache between the edge and this Mac
-/// from replaying one Mac's "not here" to the walk over the others.
+/// A plain 404. `private, no-store` keeps any shared cache between the edge
+/// and this Mac from storing errors or replaying one Mac's miss.
 pub fn not_found() -> Response {
     (
         StatusCode::NOT_FOUND,
         [
             (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-store"),
+            (header::CACHE_CONTROL, PRIVATE_NO_STORE),
         ],
         "not found",
     )
@@ -284,9 +348,9 @@ pub fn not_found_from(store: &PagesStore, removed: bool) -> Response {
     not_found_with(store, removed.then_some("removed"))
 }
 
-/// [`not_found`] stamped with the store's device tag and, when `state` is
-/// given, with [`PAGES_STATE_HEADER`] (`removed` or `draft`: both tell the
-/// edge to drop any copy it holds).
+/// [`not_found`] stamped with the store's device tag and optional
+/// [`PAGES_STATE_HEADER`] (`removed`/`draft` evict edge copies; `pending`
+/// keeps durable copies while the edge walks sibling Macs).
 pub fn not_found_with(store: &PagesStore, state: Option<&'static str>) -> Response {
     let mut response = not_found();
     stamp_device_tag(&mut response, store);
@@ -307,17 +371,24 @@ pub(crate) fn stamp_device_tag(response: &mut Response, store: &PagesStore) {
     }
 }
 
-/// Content type, ETag, cache, sniffing and sandbox headers for something
-/// served at `relative_path`; `Vary: Accept-Encoding` for HTML entry files;
-/// the device tag and the bundle version when known. Every 200, 304 and
-/// HEAD answer passes through here, so the sandbox CSP is set at one choke
-/// point, as the router does at the edge.
+/// Content type, ETag, cache, sniffing and sandbox headers for `relative_path`.
 pub fn with_page_headers(
+    response: Response,
+    relative_path: &str,
+    etag: &str,
+    store: &PagesStore,
+    version: Option<&str>,
+) -> Response {
+    with_page_headers_with_cache(response, relative_path, etag, store, version, true)
+}
+
+pub(crate) fn with_page_headers_with_cache(
     mut response: Response,
     relative_path: &str,
     etag: &str,
     store: &PagesStore,
     version: Option<&str>,
+    cacheable: bool,
 ) -> Response {
     let is_index = Path::new(relative_path)
         .file_name()
@@ -332,10 +403,12 @@ pub fn with_page_headers(
     if let Ok(value) = HeaderValue::from_str(etag) {
         headers.insert(header::ETAG, value);
     }
-    headers.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static(CACHE_CONTROL),
-    );
+    let cache = if cacheable {
+        CACHE_CONTROL
+    } else {
+        PRIVATE_NO_STORE
+    };
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -357,8 +430,7 @@ pub fn with_page_headers(
     response
 }
 
-/// RFC 9110 `If-None-Match`: `*`, or a comma-separated list of entity tags,
-/// compared weakly (a `W/` prefix on the request side still matches).
+/// RFC 9110 `If-None-Match` weak comparison.
 pub fn if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
     let Some(value) = headers
         .get(header::IF_NONE_MATCH)

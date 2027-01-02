@@ -86,6 +86,21 @@ pub(crate) async fn sync_slug_unlocked<P: MeshPoolHost>(
         return Ok(SyncOutcome::Invalid(message));
     }
 
+    if visibility != Visibility::Draft {
+        let dir_for_check = dir.clone();
+        let opsec_result =
+            tokio::task::spawn_blocking(move || crate::pages::opsec::check_bundle(&dir_for_check))
+                .await
+                .map_err(|error| {
+                    SqliteError::Other(format!("page opsec task join error: {error}"))
+                })?;
+        if let Err(message) = opsec_result {
+            write_error(&dir, &message);
+            tracing::warn!(target: "pages", %slug, %message, "pages: folder blocked by OPSEC lint");
+            return Ok(SyncOutcome::Invalid(message));
+        }
+    }
+
     let unchanged = !options.force
         && inspection.previous.as_ref().is_some_and(|previous| {
             previous.files == inspection.files

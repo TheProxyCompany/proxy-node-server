@@ -347,7 +347,11 @@ pub(crate) fn stage_for_publish(
         title: Some(request.title.trim().to_string()),
         description: Some(request.description.trim().to_string()).filter(|d| !d.is_empty()),
     }
-    .write(staging)
+    .write(staging)?;
+    if request.visibility != Visibility::Draft {
+        crate::pages::opsec::check_bundle(staging).map_err(invalid)?;
+    }
+    Ok(())
 }
 
 /// The request's own preview image, when it gave one, becomes the staged
