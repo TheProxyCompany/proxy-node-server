@@ -28,12 +28,15 @@ impl DirectImport {
     }
 
     pub fn agent_identity(data_root: &Path, agent_id: &str, kind: IdentityDocumentKind) -> Self {
-        let root = data_root
-            .canonicalize()
-            .unwrap_or_else(|_| data_root.to_path_buf());
-        let folder = root.join("agents").join(agent_id);
+        let folder = data_root.join("agents").join(agent_id);
         Self {
-            key: folder.join(kind.filename()),
+            key: target_key(
+                data_root,
+                &SyncTarget::AgentIdentity {
+                    agent_id: agent_id.to_string(),
+                    kind,
+                },
+            ),
             hash: match agent_identity_hash(&folder, kind) {
                 TargetHash::Ready(hash) => Some(hash),
                 TargetHash::NotReady | TargetHash::Missing => None,
@@ -236,6 +239,7 @@ pub(crate) async fn run(
     let watch_started = Instant::now();
     #[cfg(test)]
     trace_watch_startup(&data_root, watch_started, "dirs_begin");
+    let data_root = data_root.canonicalize().unwrap_or(data_root);
     let dirs = [
         data_root.join("parties"),
         data_root.join("agents"),
@@ -245,8 +249,8 @@ pub(crate) async fn run(
     ];
     let mut watch_dirs = Vec::with_capacity(dirs.len());
     for dir in &dirs {
-        match fs::create_dir_all(dir) {
-            Ok(()) => watch_dirs.push(dir.clone()),
+        match fs::create_dir_all(dir).and_then(|()| dir.canonicalize()) {
+            Ok(physical) => watch_dirs.push((physical, dir.clone())),
             Err(error) => {
                 tracing::warn!(
                     dir = %dir.display(),
@@ -261,9 +265,6 @@ pub(crate) async fn run(
     }
     #[cfg(test)]
     trace_watch_startup(&data_root, watch_started, "dirs_ready");
-    // FSEvents reports symlink-resolved paths (`/var/...` -> `/private/var/...`);
-    // classify against the resolved root so the prefix strip matches.
-    let data_root = data_root.canonicalize().unwrap_or(data_root);
     #[cfg(test)]
     trace_watch_startup(&data_root, watch_started, "canonicalized");
 
@@ -289,22 +290,26 @@ pub(crate) async fn run(
         };
         #[cfg(test)]
         trace_watch_startup(&watch_trace_root, watch_started, "watcher_created");
-        let mut watched_any = false;
-        for dir in &watch_dirs {
+        let mut attached = Vec::new();
+        for (dir, logical) in &watch_dirs {
+            if attached.iter().any(|(physical, _)| physical == dir) {
+                tracing::warn!(dir = %dir.display(), alias = %logical.display(), "Tree already watched; skipping duplicate");
+                continue;
+            }
             if let Err(error) = watcher.watch(dir, RecursiveMode::Recursive) {
                 tracing::warn!(dir = %dir.display(), %error, "Cannot watch folder; skipping folder");
                 continue;
             }
-            watched_any = true;
+            attached.push((dir.clone(), logical.clone()));
             #[cfg(test)]
             trace_watch_startup(dir, watch_started, "attached");
         }
-        watched_any.then_some(watcher)
+        (!attached.is_empty()).then_some((watcher, attached))
     })
     .await;
     #[cfg(test)]
     trace_watch_startup(&data_root, watch_started, "blocking_joined");
-    let _watcher = match watcher {
+    let (_watcher, trees) = match watcher {
         Ok(Some(watcher)) => watcher,
         _ => return,
     };
@@ -337,7 +342,9 @@ pub(crate) async fn run(
                 }
                 let now = Instant::now();
                 for path in &event.paths {
-                    if let Some(target) = classify(&data_root, path) {
+                    if let Some(path) = logical_event(&trees, path)
+                        && let Some(target) = classify(&data_root, &path)
+                    {
                         debouncer.note(target, now);
                     }
                 }
@@ -410,4 +417,51 @@ pub(crate) fn trace_watch_startup(root: &Path, started: Instant, stage: &str) {
         root.display(),
         started.elapsed().as_millis()
     );
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn symlinked_pages_edit_imports_once() {
+    struct Sink(tokio::sync::mpsc::UnboundedSender<SyncTarget>);
+    impl ImportSink for Sink {
+        fn import(&self, target: &SyncTarget) -> bool {
+            self.0.send(target.clone()).is_ok()
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let physical = tempfile::tempdir().unwrap();
+    let pages = root.path().join("pages");
+    std::os::unix::fs::symlink(physical.path(), &pages).unwrap();
+    fs::create_dir(pages.join("example")).unwrap();
+    let index = pages.join("example/index.html");
+    fs::write(&index, "before").unwrap();
+    let (tx, mut imports) = tokio::sync::mpsc::unbounded_channel();
+    let (ready, attached) = std::sync::mpsc::channel();
+    let shutdown = Arc::new(Notify::new());
+    let task = tokio::spawn(run(
+        root.path().to_owned(),
+        Arc::new(Sink(tx)),
+        Tuning::default(),
+        shutdown.clone(),
+        None,
+        Some(ready),
+    ));
+    tokio::task::spawn_blocking(move || attached.recv_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap()
+        .unwrap();
+    fs::write(index, "after").unwrap();
+    let target = tokio::time::timeout(Duration::from_secs(10), imports.recv())
+        .await
+        .unwrap();
+    assert_eq!(target, Some(SyncTarget::Page("example".into())));
+    assert!(
+        tokio::time::timeout(DEBOUNCE + Duration::from_secs(1), imports.recv())
+            .await
+            .is_err()
+    );
+    shutdown.notify_one();
+    task.await.unwrap();
+    assert!(imports.recv().await.is_none());
+    println!("1 edit -> 1 import: {target:?}");
 }

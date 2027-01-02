@@ -86,7 +86,9 @@ pub(crate) async fn sync_slug_unlocked<P: MeshPoolHost>(
         return Ok(SyncOutcome::Invalid(message));
     }
 
+    // A matching database row alone cannot serve a page. Rebuild a missing manifest.
     let unchanged = !options.force
+        && inspection.has_disk_manifest
         && inspection.previous.as_ref().is_some_and(|previous| {
             previous.files == inspection.files
                 && previous.visibility == visibility
@@ -128,36 +130,88 @@ pub(crate) async fn sync_slug_unlocked<P: MeshPoolHost>(
 /// parties, this ships a default `/p/home` in the user's `pages/` directory
 /// that they or their Proxy agent can freely edit on disk.
 pub fn ensure_default_home_page<P: MeshPoolHost>(store: &PagesStore, pool: Option<&P>) {
+    seed_home(store, pool);
+}
+
+fn seed_home<P: MeshPoolHost>(store: &PagesStore, pool: Option<&P>) -> bool {
     let home_dir = store.slug_dir(HOME_SLUG);
     if home_dir.exists() || store.is_removed(HOME_SLUG) {
-        return;
+        return false;
     }
     if let Some(pool) = pool
         && let Ok(db) = pool.get()
         && read_row(&db, HOME_SLUG).ok().flatten().is_some()
     {
-        return;
+        return false;
     }
-    if std::fs::create_dir_all(&home_dir).is_ok() {
-        let _ = std::fs::write(home_dir.join(INDEX_FILE), DEFAULT_HOME_INDEX_HTML);
-        let _ = std::fs::write(home_dir.join(PAGE_CONFIG_FILE), DEFAULT_HOME_PAGE_YAML);
-    }
+    store.ensure_root_dir().is_ok()
+        && std::fs::create_dir(&home_dir).is_ok()
+        && std::fs::write(home_dir.join(INDEX_FILE), DEFAULT_HOME_INDEX_HTML).is_ok()
+        && std::fs::write(home_dir.join(PAGE_CONFIG_FILE), DEFAULT_HOME_PAGE_YAML).is_ok()
 }
 
 /// Sync every candidate folder once: the boot pass, after the manifest
 /// sweep, so folders written while Proxy was off get their page. Failures
 /// are logged per slug and never stop the pass.
 pub async fn sync_all<P: MeshPoolHost>(store: PagesStore, pool: Arc<P>) {
-    ensure_default_home_page(&store, Some(&pool));
+    let seeded_home = seed_home(&store, Some(&pool));
+    // A fixed cutoff lets unfinished backfills retry without promoting
+    // new link-only folders to public listings.
+    let marker = store.data_dir().join(".pages-registration-v1");
+    let cutoff = match std::fs::File::create_new(&marker) {
+        Ok(file) => file.metadata(),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            marker.symlink_metadata()
+        }
+        Err(error) => Err(error),
+    }
+    .and_then(|meta| meta.created())
+    .inspect_err(|error| {
+        tracing::warn!(target: "pages", %error, "pages: no reliable registration cutoff");
+    })
+    .ok();
     for slug in candidate_slugs(&store) {
-        match sync_slug(
-            &store,
-            Some(Arc::clone(&pool)),
-            &slug,
-            SyncOptions::default(),
-        )
-        .await
-        {
+        let lock = slug_lock(&slug);
+        let _held = lock.lock().await;
+        let dir = store.slug_dir(&slug);
+        if store.is_removed(&slug) || dir.is_symlink() || dir.join("share.json").exists() {
+            continue;
+        }
+        let legacy_shared = cutoff.is_some_and(|limit| {
+            [
+                dir.clone(),
+                dir.join(PAGE_CONFIG_FILE),
+                dir.join(INDEX_FILE),
+            ]
+            .iter()
+            .all(|path| {
+                path.symlink_metadata().is_ok_and(|meta| {
+                    !meta.is_symlink() && meta.created().is_ok_and(|time| time < limit)
+                })
+            })
+        }) && matches!(dir.join(PAGE_MANIFEST_FILE).symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            && PageConfig::read(&dir).is_ok_and(|cfg| {
+                matches!(cfg.visibility, Some(Visibility::Link | Visibility::Public))
+            })
+            && validate_folder(&dir).is_ok();
+        let result = if legacy_shared {
+            // Persist the new marker too, or the next watcher pass undoes it.
+            helpers::set_visibility_unlocked(
+                &store,
+                Some(pool.clone()),
+                &slug,
+                Visibility::Public,
+                None,
+            )
+            .await
+        } else {
+            let options = SyncOptions {
+                force: seeded_home && slug == HOME_SLUG,
+                ..Default::default()
+            };
+            sync_slug_unlocked(&store, Some(pool.clone()), &slug, options, None).await
+        };
+        match result {
             Ok(SyncOutcome::Published(_)) | Ok(SyncOutcome::Invalid(_)) => {}
             Ok(_) => {}
             Err(error) => {

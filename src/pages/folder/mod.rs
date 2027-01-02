@@ -356,6 +356,7 @@ pub(crate) fn slug_lock(slug: &str) -> Arc<tokio::sync::Mutex<()>> {
 
 /// What the blocking inspection of a folder found.
 pub(crate) struct Inspection {
+    pub(crate) has_disk_manifest: bool,
     pub(crate) row: Option<ManifestRow>,
     pub(crate) previous: Option<PageRecord>,
     pub(crate) config: PageConfig,
@@ -408,6 +409,7 @@ pub(crate) fn inspect<P: MeshPoolHost>(
             .or_else(|| previous.as_ref().map(|record| record.username.clone()))
     });
     Ok(Inspected::Ready(Box::new(Inspection {
+        has_disk_manifest: disk_manifest.is_some(),
         row,
         previous,
         config,

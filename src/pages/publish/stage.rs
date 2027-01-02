@@ -221,13 +221,19 @@ pub(crate) async fn render_og_image(
     let Some(dir) = output.parent() else {
         return Err("preview output has no parent directory".to_string());
     };
+    // The pages tree may be a symlink. Give both renderers the same physical
+    // directory for the input card and the not-yet-created screenshot.
+    let dir = dir
+        .canonicalize()
+        .map_err(|error| format!("preview directory: {error}"))?;
+    let output = dir.join(output.file_name().ok_or("missing preview filename")?);
     let card = dir.join(OG_CARD_FILE);
     let chrome_card = og_card_html(title, username, slug, OgCanvas::Exact);
-    let result = match render_og_with_chrome(&card, &chrome_card, output).await {
+    let result = match render_og_with_chrome(&card, &chrome_card, &output).await {
         Ok(info) => Ok(info),
         Err(chrome_error) => {
             let quicklook_card = og_card_html(title, username, slug, OgCanvas::SquareCentered);
-            match render_og_with_quicklook(&card, &quicklook_card, output).await {
+            match render_og_with_quicklook(&card, &quicklook_card, &output).await {
                 Ok(info) => Ok(info),
                 Err(quicklook_error) => Err(format!(
                     "preview image not rendered (chrome: {chrome_error}; quicklook: {quicklook_error})"
