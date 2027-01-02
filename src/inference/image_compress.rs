@@ -14,8 +14,9 @@ use image::{
 };
 use serde_json::Value;
 
-pub const DEFAULT_MAX_LONG_EDGE: u32 = 2048;
-pub const DEFAULT_TARGET_MAX_IMAGE_BYTES: usize = 1_500_000;
+pub const DEFAULT_MAX_LONG_EDGE: u32 = 1536;
+pub const DEFAULT_TARGET_MAX_IMAGE_BYTES: usize = 500_000;
+const LOSSLESS_PASSTHROUGH_MAX_BYTES: usize = 96_000;
 const MAX_DECODED_IMAGE_DIMENSION: u32 = 16_384;
 const MAX_DECODED_IMAGE_BYTES: u64 = 128 * 1024 * 1024;
 /// Result of preparing an image byte slice for outbound inference serialization.
@@ -97,9 +98,13 @@ pub fn prepare_image_for_inference<'a>(
     };
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let (w, h) = decoder.dimensions();
+    let passthrough_bytes = match format {
+        ImageFormat::Jpeg | ImageFormat::WebP => DEFAULT_TARGET_MAX_IMAGE_BYTES,
+        _ => LOSSLESS_PASSTHROUGH_MAX_BYTES,
+    };
     if orientation == Orientation::NoTransforms
         && w.max(h) <= DEFAULT_MAX_LONG_EDGE
-        && bytes.len() <= DEFAULT_TARGET_MAX_IMAGE_BYTES
+        && bytes.len() <= passthrough_bytes
     {
         return original;
     }
@@ -112,6 +117,9 @@ pub fn prepare_image_for_inference<'a>(
         }
         eprintln!("Animation exceeds the inference image limit. Sending a still preview only.");
     }
+    let must_transform = orientation != Orientation::NoTransforms
+        || w.max(h) > DEFAULT_MAX_LONG_EDGE
+        || bytes.len() > DEFAULT_TARGET_MAX_IMAGE_BYTES;
     let Ok(mut image) = DynamicImage::from_decoder(decoder) else {
         return original;
     };
@@ -123,18 +131,7 @@ pub fn prepare_image_for_inference<'a>(
             FilterType::CatmullRom,
         );
     }
-    if format != ImageFormat::Jpeg {
-        let mut png = Cursor::new(Vec::new());
-        if image.write_to(&mut png, ImageFormat::Png).is_ok()
-            && png.get_ref().len() <= DEFAULT_TARGET_MAX_IMAGE_BYTES
-        {
-            return PreparedInferenceImage {
-                media_type: Cow::Borrowed("image/png"),
-                bytes: Cow::Owned(png.into_inner()),
-            };
-        }
-    }
-    for edge in [DEFAULT_MAX_LONG_EDGE, 1536, 1280, 1024, 768, 512] {
+    for edge in [DEFAULT_MAX_LONG_EDGE, 1280, 1024, 768, 512] {
         if edge != DEFAULT_MAX_LONG_EDGE {
             if image.width().max(image.height()) <= edge {
                 continue;
@@ -142,10 +139,13 @@ pub fn prepare_image_for_inference<'a>(
             image = image.resize(edge, edge, FilterType::CatmullRom);
         }
         let rgb = flatten_to_rgb8(&image);
-        for quality in [85, 75, 65, 55] {
+        for quality in [82, 74, 65, 55] {
             if let Some(jpeg) =
                 encode_jpeg(&rgb, quality).filter(|buf| buf.len() <= DEFAULT_TARGET_MAX_IMAGE_BYTES)
             {
+                if !must_transform && jpeg.len() >= bytes.len() {
+                    return original;
+                }
                 return PreparedInferenceImage {
                     media_type: Cow::Borrowed("image/jpeg"),
                     bytes: Cow::Owned(jpeg),
