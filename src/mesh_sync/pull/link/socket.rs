@@ -138,6 +138,18 @@ impl<
         }
     }
 
+    fn begin_catchup_drain(&self) {
+        self.mesh.begin_catchup();
+    }
+
+    fn end_catchup_drain(&self) {
+        self.mesh.end_catchup();
+    }
+
+    fn catchup_drain_active(&self) -> bool {
+        self.mesh.is_catchup_active()
+    }
+
     fn on_pull_page_applied(
         &self,
         peer: &DeviceId,
