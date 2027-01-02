@@ -60,7 +60,7 @@ pub const REGISTER_LIMIT: (u32, u64) = (10, 10 * 60);
 pub const AUTHORIZE_LIMIT: (u32, u64) = (30, 10 * 60);
 
 /// The path families a token can open at the address, each one word of a scope.
-pub const FAMILIES: [&str; 8] = [
+pub const FAMILIES: [&str; 12] = [
     "threads",
     "life-map-read",
     "life-map-write",
@@ -69,6 +69,10 @@ pub const FAMILIES: [&str; 8] = [
     "messages",
     "inference",
     "moves",
+    "sync:read",
+    "sync:write",
+    "content:read",
+    "content:write",
 ];
 /// What an ask gets when it names no scope.
 pub const DEFAULT_SCOPE: &str = "threads";
@@ -84,8 +88,237 @@ pub fn family_words(family: &str) -> &'static str {
         "messages" => "read and send your messages",
         "inference" => "run your models",
         "moves" => "see and resolve your Moves",
+        "sync:read" => "read app sync streams",
+        "sync:write" => "write to app sync streams",
+        "content:read" => "read content blobs",
+        "content:write" => "upload content blobs",
         _ => "",
     }
+}
+
+/// Access level granted by an `app:<namespace>;access=<r|rw>` purpose scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppAccess {
+    Read,
+    ReadWrite,
+}
+
+impl AppAccess {
+    pub fn can_write(self) -> bool {
+        matches!(self, Self::ReadWrite)
+    }
+}
+
+/// Purpose scope granting access to an app namespace (`app:<namespace>;access=rw`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppScope {
+    pub namespace: String,
+    pub access: AppAccess,
+}
+
+impl AppScope {
+    pub const PREFIX: &'static str = "app:";
+
+    pub fn parse(word: &str) -> Option<Self> {
+        let rest = word.strip_prefix(Self::PREFIX)?;
+        let mut parts = rest.split(';');
+        let namespace = parts.next()?.trim();
+        if !is_valid_scope_namespace(namespace) {
+            return None;
+        }
+        let mut access = AppAccess::ReadWrite;
+        for part in parts {
+            let (name, value) = part.split_once('=').unwrap_or((part, ""));
+            if name.trim() == "access" {
+                access = match value.trim() {
+                    "r" | "read" => AppAccess::Read,
+                    "rw" | "readwrite" => AppAccess::ReadWrite,
+                    _ => return None,
+                };
+            }
+        }
+        Some(Self {
+            namespace: namespace.to_string(),
+            access,
+        })
+    }
+
+    pub fn to_scope(&self) -> String {
+        let mode = match self.access {
+            AppAccess::Read => "r",
+            AppAccess::ReadWrite => "rw",
+        };
+        format!("{}{};access={mode}", Self::PREFIX, self.namespace)
+    }
+}
+
+/// Role granted by a `doc:<namespace>/<doc_id>;role=<owner|editor|voter|viewer>` purpose scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DocRole {
+    Owner,
+    Editor,
+    Voter,
+    Viewer,
+}
+
+impl DocRole {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "owner" => Some(Self::Owner),
+            "editor" => Some(Self::Editor),
+            "voter" => Some(Self::Voter),
+            "viewer" => Some(Self::Viewer),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Editor => "editor",
+            Self::Voter => "voter",
+            Self::Viewer => "viewer",
+        }
+    }
+
+    pub fn can_write_data(self) -> bool {
+        matches!(self, Self::Owner | Self::Editor | Self::Voter)
+    }
+
+    pub fn can_write_acl(self) -> bool {
+        matches!(self, Self::Owner)
+    }
+}
+
+/// Purpose scope granting access to one document (`doc:<namespace>/<doc_id>;role=<role>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocScope {
+    pub namespace: String,
+    pub doc_id: String,
+    pub role: DocRole,
+}
+
+impl DocScope {
+    pub const PREFIX: &'static str = "doc:";
+
+    pub fn parse(word: &str) -> Option<Self> {
+        let rest = word.strip_prefix(Self::PREFIX)?;
+        let mut parts = rest.split(';');
+        let target = parts.next()?.trim();
+        let (namespace, doc_id) = target.split_once('/')?;
+        if !is_valid_scope_namespace(namespace) || !is_valid_scope_doc_id(doc_id) {
+            return None;
+        }
+        let mut role = None;
+        for part in parts {
+            let (name, value) = part.split_once('=').unwrap_or((part, ""));
+            if name.trim() == "role" {
+                role = DocRole::parse(value);
+            }
+        }
+        Some(Self {
+            namespace: namespace.to_string(),
+            doc_id: doc_id.to_string(),
+            role: role?,
+        })
+    }
+
+    pub fn to_scope(&self) -> String {
+        format!(
+            "{}{}/{};role={}",
+            Self::PREFIX,
+            self.namespace,
+            self.doc_id,
+            self.role.as_str()
+        )
+    }
+}
+
+fn is_valid_scope_namespace(ns: &str) -> bool {
+    let bytes = ns.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 48
+        && matches!(bytes[0], b'a'..=b'z' | b'0'..=b'9')
+        && bytes
+            .iter()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'))
+}
+
+fn is_valid_scope_doc_id(doc_id: &str) -> bool {
+    let bytes = doc_id.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 128
+        && bytes
+            .iter()
+            .all(|b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.'))
+}
+
+/// All `app:<namespace>` purpose scopes carried in `scope`.
+pub fn app_scopes_of(scope: Option<&str>) -> Vec<AppScope> {
+    scope
+        .into_iter()
+        .flat_map(str::split_whitespace)
+        .filter_map(AppScope::parse)
+        .collect()
+}
+
+/// All `doc:<namespace>/<doc_id>` purpose scopes carried in `scope`.
+pub fn doc_scopes_of(scope: Option<&str>) -> Vec<DocScope> {
+    scope
+        .into_iter()
+        .flat_map(str::split_whitespace)
+        .filter_map(DocScope::parse)
+        .collect()
+}
+
+/// Whether a token's scope admits an HTTP request against `/sync/v1/docs/{namespace}/{doc_id}`.
+pub fn scope_allows_app_doc(
+    scope: Option<&str>,
+    is_write: bool,
+    namespace: &str,
+    doc_id: &str,
+) -> bool {
+    let apps = app_scopes_of(scope);
+    let docs = doc_scopes_of(scope);
+    let has_purpose_restriction = !apps.is_empty() || !docs.is_empty();
+    let family_ok = if is_write {
+        scope_opens(scope, "sync:write")
+    } else {
+        scope_opens(scope, "sync:read") || scope_opens(scope, "sync:write")
+    };
+    if !has_purpose_restriction {
+        return family_ok;
+    }
+    let app_ok = apps.iter().any(|app| {
+        app.namespace == namespace && (!is_write || app.access.can_write())
+    });
+    let doc_ok = docs.iter().any(|doc| {
+        doc.namespace == namespace
+            && doc.doc_id == doc_id
+            && (!is_write || doc.role.can_write_data())
+    });
+    app_ok || doc_ok
+}
+
+/// Whether a token's scope admits an HTTP request against `/sync/v1/content/{sha256}`.
+pub fn scope_allows_content(scope: Option<&str>, is_write: bool) -> bool {
+    let family_ok = if is_write {
+        scope_opens(scope, "content:write")
+    } else {
+        scope_opens(scope, "content:read") || scope_opens(scope, "content:write")
+    };
+    if family_ok {
+        return true;
+    }
+    let apps = app_scopes_of(scope);
+    let docs = doc_scopes_of(scope);
+    let app_ok = apps
+        .iter()
+        .any(|app| !is_write || app.access.can_write());
+    let doc_ok = docs
+        .iter()
+        .any(|doc| !is_write || doc.role.can_write_data());
+    app_ok || doc_ok
 }
 
 /// Normalize a requested scope into [`FAMILIES`] order followed by any purpose

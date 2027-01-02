@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Board {{board_id}} · {{address}}</title>
+<style>
+{{style}}
+.handoff-actions { display: flex; gap: .75rem; flex-wrap: wrap; margin: 1.5rem 0 1rem; }
+.handoff-button {
+  display: inline-block;
+  padding: .65rem 1.15rem;
+  border-radius: .5rem;
+  background: var(--ink);
+  color: var(--paper);
+  text-decoration: none;
+  font-weight: 600;
+}
+.handoff-meta {
+  font-size: .9rem;
+  color: var(--muted);
+  word-break: break-all;
+}
+</style>
+</head>
+<body data-board-id="{{board_id}}" data-address="{{address}}">
+<main>
+  <p class="address">{{address}}</p>
+  <section>
+    <h1>Open in Another</h1>
+    <p>This board is hosted on <strong>{{address}}</strong>. Open it in the Another app to view and collaborate in real time.</p>
+    <p class="handoff-actions">
+      <a id="open-board" class="handoff-button" href="{{deep_link}}">Open in Another</a>
+    </p>
+    <p class="handoff-meta">Board ID: {{board_id}}</p>
+    <p class="note">If Another does not open automatically, copy this link into the app: https://{{address}}/boards/{{board_id}}</p>
+  </section>
+</main>
+</body>
+</html>
