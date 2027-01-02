@@ -1,4 +1,4 @@
-use super::supervise::resolve_retryable_input_id_from_outcomes;
+use super::supervise::resolve_retryable_input_id_with_seat_state;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Seek, Write};
@@ -149,11 +149,12 @@ impl EventLog {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn resolve_retryable_input_id(
         &self,
         base_input_id: &str,
     ) -> Result<String, HostError> {
-        resolve_retryable_input_id_from_outcomes(
+        super::supervise::resolve_retryable_input_id_from_outcomes(
             &self.input_starts,
             &self.input_outcomes,
             &self.completed_dispatches,
@@ -163,23 +164,35 @@ impl EventLog {
         )
     }
 
+    pub(super) fn resolve_retryable_input_id_in(
+        &self,
+        base_input_id: &str,
+        state_dir: &Path,
+    ) -> Result<String, HostError> {
+        self.resolve_input_in(base_input_id, state_dir, false)
+    }
+
     pub(super) fn resolve_spent_input_id(
         &self,
         base_input_id: &str,
         state_dir: &Path,
     ) -> Result<String, HostError> {
-        resolve_retryable_input_id_from_outcomes(
+        self.resolve_input_in(base_input_id, state_dir, true)
+    }
+
+    fn resolve_input_in(
+        &self,
+        base_input_id: &str,
+        state_dir: &Path,
+        spent: bool,
+    ) -> Result<String, HostError> {
+        resolve_retryable_input_id_with_seat_state(
             &self.input_starts,
             &self.input_outcomes,
             &self.completed_dispatches,
             base_input_id,
-            true,
-            |candidate| {
-                Ok(!matches!(
-                    super::input_state::harness_input_state(state_dir, candidate)?,
-                    super::input_state::SeatInputState::Unseen
-                ))
-            },
+            spent,
+            |candidate| super::input_state::harness_input_state(state_dir, candidate),
         )
     }
 
@@ -306,7 +319,19 @@ impl EventLog {
                 Some("input_result" | "agent_settled")
             ) && let Some(status) = event.get("status").and_then(Value::as_str)
             {
-                self.input_outcomes.insert(input.into(), status.into());
+                let status = if event["error_code"] == "authority_changed" {
+                    "authority_changed"
+                } else {
+                    status
+                };
+                self.input_outcomes
+                    .entry(input.into())
+                    .and_modify(|old| {
+                        if old != "authority_changed" {
+                            status.clone_into(old);
+                        }
+                    })
+                    .or_insert_with(|| status.to_owned());
             }
         }
     }
