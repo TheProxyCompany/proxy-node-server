@@ -7,6 +7,7 @@ pub struct ThreadCreateRequest<'a> {
     pub message: &'a str,
     pub attachments: &'a [RemoteAttachment],
     pub part_roles: &'a [&'a str],
+    pub seat_avatars: &'a [RemoteSeatAvatar],
 }
 
 pub struct PassiveMessageRequest<'a> {
@@ -49,6 +50,9 @@ pub async fn create_thread(
     if !req.attachments.is_empty() {
         payload["attachments"] = attachments_payload(req.attachments);
     }
+    if !req.seat_avatars.is_empty() {
+        payload["seat_avatars"] = seat_avatars_payload(req.seat_avatars);
+    }
     let (status, headers, body) = send_with_headers(bearer(
         request(reqwest::Method::POST, base_url, "/client/v1/threads")?.json(&payload),
         token,
@@ -61,6 +65,7 @@ pub async fn create_thread(
         .ok_or_else(|| ClientError::Transport("the new thread has no id".into()))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn send_message(
     base_url: &str,
     token: &str,
@@ -69,6 +74,7 @@ pub async fn send_message(
     party_title: Option<&str>,
     attachments: &[RemoteAttachment],
     part_roles: &[&str],
+    seat_avatars: &[RemoteSeatAvatar],
 ) -> Result<(), ClientError> {
     let mut payload = json!({"content": content});
     attach_part_roles(&mut payload, part_roles);
@@ -77,6 +83,9 @@ pub async fn send_message(
     }
     if let Some(title) = party_title {
         payload["party_title"] = json!(title);
+    }
+    if !seat_avatars.is_empty() {
+        payload["seat_avatars"] = seat_avatars_payload(seat_avatars);
     }
     post_message(base_url, token, thread_id, &payload).await
 }

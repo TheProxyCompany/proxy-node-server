@@ -290,6 +290,9 @@ pub(super) fn write_row_if_newer(
     } else {
         op
     };
+    if let Some(result) = super::address_connection::intercept_row_write(conn, effective_op)? {
+        return Ok(result);
+    }
     let applied = crate::sqlite::rows::project_row_if_newer(
         conn,
         crate::mesh_sync::op::STORE_ID,
