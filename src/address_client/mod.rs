@@ -21,6 +21,7 @@ pub struct RemoteMessagesPage {
 }
 
 pub const AVATAR_TINTABLE_HEADER: &str = "x-proxy-avatar-tintable";
+pub const ACCENT_COLOR_HEADER: &str = "x-proxy-accent-color";
 pub const TOKEN_REVOKED_HEADER: &str = "x-proxy-token-revoked";
 pub const MAX_AVATAR_BYTES: usize = 4 * 1024 * 1024;
 const NO_SUCH_CLIENT: &str = "No client with that client_id has registered here";
@@ -329,6 +330,7 @@ pub struct Avatar {
     pub bytes: Vec<u8>,
     pub extension: &'static str,
     pub tintable: bool,
+    pub accent_color: Option<String>,
 }
 
 pub fn is_loopback(base_url: &str) -> bool {

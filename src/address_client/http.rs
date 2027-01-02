@@ -386,8 +386,26 @@ pub async fn agent_avatar(
             ClientError::Unauthorized
         });
     }
-    if matches!(status, 403 | 404) {
+    let accent_color = response
+        .headers()
+        .get(ACCENT_COLOR_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let color_only = |accent: &Option<String>| {
+        accent.as_ref().map(|color| Avatar {
+            bytes: Vec::new(),
+            extension: "",
+            tintable: false,
+            accent_color: Some(color.clone()),
+        })
+    };
+    if status == 403 {
         return Ok(None);
+    }
+    if status == 404 {
+        return Ok(color_only(&accent_color));
     }
     if !(200..300).contains(&status) {
         let body = response.text().await.unwrap_or_default();
@@ -409,29 +427,30 @@ pub async fn agent_avatar(
         Some("image/jpeg") => "jpg",
         Some("image/gif") => "gif",
         Some("image/webp") => "webp",
-        _ => return Ok(None),
+        _ => return Ok(color_only(&accent_color)),
     };
     let tintable = header(AVATAR_TINTABLE_HEADER).as_deref() == Some("true");
     if response
         .content_length()
         .is_some_and(|length| length > MAX_AVATAR_BYTES as u64)
     {
-        return Ok(None);
+        return Ok(color_only(&accent_color));
     }
     let mut response = response;
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(no_answer)? {
         if bytes.len() + chunk.len() > MAX_AVATAR_BYTES {
-            return Ok(None);
+            return Ok(color_only(&accent_color));
         }
         bytes.extend_from_slice(&chunk);
     }
     if bytes.is_empty() {
-        return Ok(None);
+        return Ok(color_only(&accent_color));
     }
     Ok(Some(Avatar {
         bytes,
         extension,
         tintable,
+        accent_color,
     }))
 }
