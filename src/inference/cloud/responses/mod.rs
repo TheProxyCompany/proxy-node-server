@@ -2,7 +2,9 @@
 //!
 //! Uses `/v1/responses` with typed SSE events.
 
-pub mod compact;
+pub mod codex;
+mod compact;
+pub use codex::{build_codex_subscription_request, stream_codex_subscription};
 pub mod sse;
 pub use compact::*;
 
@@ -72,7 +74,7 @@ pub async fn stream_proxy_credits(
     finish_responses_stream(response, "proxy-credits", &request).await
 }
 
-async fn finish_responses_stream(
+pub(super) async fn finish_responses_stream(
     response: reqwest::Response,
     credential_provider_label: &str,
     request: &InferenceRequest,

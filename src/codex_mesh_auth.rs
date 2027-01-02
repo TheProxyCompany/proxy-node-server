@@ -1,4 +1,4 @@
-//! Read-only local Codex OAuth token extraction and single-writer refresh coalescing.
+//! Local Codex OAuth token extraction and single-writer refresh coalescing.
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -8,6 +8,11 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::Value;
 use tokio::sync::Mutex as AsyncMutex;
+
+#[path = "codex_mesh_auth_refresh.rs"]
+mod refresh;
+
+pub use refresh::refresh_local_codex_oauth_token;
 
 pub(crate) const TOKEN_REFRESH_SKEW_SECS: i64 = 60;
 
@@ -88,14 +93,18 @@ pub fn read_codex_credentials_store_mode(codex_dir: &Path) -> CodexCredentialsSt
     CodexCredentialsStoreMode::Auto
 }
 
+pub(crate) fn allow_keychain_for(codex_home: Option<&Path>) -> bool {
+    codex_home.is_none()
+        && std::env::var_os("CODEX_HOME").is_none_or(|v| v.is_empty())
+        && is_os_default_home()
+}
+
 pub fn has_live_codex_oauth(codex_home: Option<&Path>) -> bool {
     read_local_codex_oauth_token(codex_home).is_some_and(|token| token.is_live())
 }
 
 pub fn read_local_codex_oauth_token(codex_home: Option<&Path>) -> Option<CodexOAuthToken> {
-    let allow_keychain = codex_home.is_none()
-        && std::env::var_os("CODEX_HOME").is_none_or(|v| v.is_empty())
-        && is_os_default_home();
+    let allow_keychain = allow_keychain_for(codex_home);
     read_codex_oauth_token_with_keychain_reader(codex_home, allow_keychain, || {
         #[cfg(target_os = "macos")]
         {
@@ -138,6 +147,25 @@ where
     }
 }
 
+pub(crate) fn select_auto_store_prefers_keychain(
+    file_tok: &CodexOAuthToken,
+    kc_tok: &CodexOAuthToken,
+) -> bool {
+    if let (Some(fa), Some(ka)) = (&file_tok.account_id, &kc_tok.account_id)
+        && fa != ka
+    {
+        return false;
+    }
+    let rank = |t: &CodexOAuthToken| {
+        (
+            !t.is_expired_with_skew(TOKEN_REFRESH_SKEW_SECS),
+            t.is_live(),
+            t.expires_at_unix.unwrap_or(i64::MIN),
+        )
+    };
+    rank(kc_tok) >= rank(file_tok)
+}
+
 fn select_auto_store_token(
     file_tok: Option<CodexOAuthToken>,
     kc_tok: Option<CodexOAuthToken>,
@@ -146,19 +174,7 @@ fn select_auto_store_token(
         (None, kc) => kc,
         (Some(f), None) => Some(f),
         (Some(f), Some(k)) => {
-            if let (Some(fa), Some(ka)) = (&f.account_id, &k.account_id)
-                && fa != ka
-            {
-                return Some(f);
-            }
-            let rank = |t: &CodexOAuthToken| {
-                (
-                    !t.is_expired_with_skew(TOKEN_REFRESH_SKEW_SECS),
-                    t.is_live(),
-                    t.expires_at_unix.unwrap_or(i64::MIN),
-                )
-            };
-            if rank(&k) >= rank(&f) {
+            if select_auto_store_prefers_keychain(&f, &k) {
                 Some(k)
             } else {
                 Some(f)
@@ -215,7 +231,7 @@ pub fn parse_codex_auth_json(bytes: &[u8]) -> Option<CodexOAuthToken> {
     })
 }
 
-fn decode_jwt_payload(jwt: &str) -> Option<Value> {
+pub(crate) fn decode_jwt_payload(jwt: &str) -> Option<Value> {
     let bytes = URL_SAFE_NO_PAD
         .decode(jwt.split('.').nth(1)?.trim_end_matches('='))
         .ok()?;
@@ -232,16 +248,41 @@ fn jwt_account_id(jwt: &str) -> Option<String> {
 }
 
 #[cfg(target_os = "macos")]
-fn read_macos_keychain_codex_auth() -> Option<CodexOAuthToken> {
+pub(crate) fn read_macos_keychain_codex_auth_raw() -> Option<Vec<u8>> {
     let output = std::process::Command::new("/usr/bin/security")
         .args(["find-generic-password", "-s", "Codex Auth", "-w"])
         .output()
         .ok()?;
-    output
-        .status
-        .success()
-        .then(|| parse_codex_auth_json(output.stdout.trim_ascii()))
-        .flatten()
+    if !output.status.success() {
+        return None;
+    }
+    let trimmed = output.stdout.trim_ascii();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with(b"{") {
+        return Some(trimmed.to_vec());
+    }
+    decode_ascii_hex(trimmed).or_else(|| Some(trimmed.to_vec()))
+}
+
+#[cfg(target_os = "macos")]
+fn decode_ascii_hex(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_keychain_codex_auth() -> Option<CodexOAuthToken> {
+    read_macos_keychain_codex_auth_raw().and_then(|b| parse_codex_auth_json(&b))
 }
 
 #[derive(Default)]
@@ -294,4 +335,9 @@ impl CodexRefreshCoordinator {
         refresh_fn().await?;
         read_token().ok_or_else(|| "Codex OAuth credentials unavailable after refresh".to_string())
     }
+}
+
+pub fn shared_codex_refresh_coordinator() -> &'static CodexRefreshCoordinator {
+    static COORDINATOR: std::sync::OnceLock<CodexRefreshCoordinator> = std::sync::OnceLock::new();
+    COORDINATOR.get_or_init(CodexRefreshCoordinator::new)
 }
