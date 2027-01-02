@@ -195,7 +195,7 @@ impl AgentHost {
         let state_dir = agent.spec.lock().unwrap().state_dir.clone();
         let log = agent.log.lock().unwrap();
         input_state::check_dispatch_authority(&state_dir, base_input_id)?;
-        log.resolve_retryable_input_id(base_input_id)
+        log.resolve_retryable_input_id_in(base_input_id, &state_dir)
     }
 
     pub fn resolve_spent_input_id(

@@ -1,3 +1,4 @@
+use super::input_state::{SeatInputOutcome, SeatInputState};
 use super::runtime::{reconcile_worker_inputs, validate_worker_completion};
 use super::*;
 use std::time::Duration;
@@ -254,39 +255,89 @@ pub fn resolve_retryable_input_id_from_outcomes(
     settled_outcomes_are_spent: bool,
     mut extra_seen: impl FnMut(&str) -> Result<bool, HostError>,
 ) -> Result<String, HostError> {
+    resolve_retryable_input_id_with_seat_state(
+        input_starts,
+        input_outcomes,
+        completed_dispatches,
+        base_input_id,
+        settled_outcomes_are_spent,
+        |id| {
+            Ok(if extra_seen(id)? {
+                SeatInputState::Unsettled
+            } else {
+                SeatInputState::Unseen
+            })
+        },
+    )
+}
+
+pub(super) fn resolve_retryable_input_id_with_seat_state(
+    input_starts: &HashMap<String, u64>,
+    input_outcomes: &HashMap<String, String>,
+    completed_dispatches: &HashSet<String>,
+    base_input_id: &str,
+    settled_outcomes_are_spent: bool,
+    mut seat_state: impl FnMut(&str) -> Result<SeatInputState, HostError>,
+) -> Result<String, HostError> {
     if base_input_id.is_empty() || base_input_id.len() > 240 {
         return Err(HostError::Invalid("bounded input id is required".into()));
     }
-    let start_attempt = if settled_outcomes_are_spent { 1 } else { 0 };
-    for attempt in start_attempt..MAX_RETRYABLE_INPUT_ATTEMPTS {
+    #[derive(PartialEq, Eq)]
+    enum Slot {
+        Unseen,
+        Reusable,
+        Failed,
+        Completed,
+    }
+    let mut classify = |id: &str| {
+        let outcome = input_outcomes.get(id).map(String::as_str);
+        if outcome == Some("authority_changed") {
+            return Err(HostError::AuthorityRefused);
+        }
+        if completed_dispatches.contains(id) {
+            return Ok(Slot::Completed);
+        }
+        match outcome {
+            Some("error" | "interrupted" | "aborted") => return Ok(Slot::Failed),
+            Some(_) => return Ok(Slot::Reusable),
+            None => (),
+        }
+        Ok(match seat_state(id)? {
+            SeatInputState::Unseen if !input_starts.contains_key(id) => Slot::Unseen,
+            SeatInputState::Settled {
+                outcome: SeatInputOutcome::AuthorityRefused,
+                ..
+            } => return Err(HostError::AuthorityRefused),
+            SeatInputState::Settled {
+                outcome: SeatInputOutcome::Error | SeatInputOutcome::Interrupted,
+                ..
+            } => Slot::Failed,
+            _ => Slot::Reusable,
+        })
+    };
+    for attempt in u32::from(settled_outcomes_are_spent)..MAX_RETRYABLE_INPUT_ATTEMPTS {
         let candidate = if attempt == 0 {
             base_input_id.to_owned()
         } else {
             format!("{base_input_id}:retry-{attempt}")
         };
-        let completed = completed_dispatches.contains(&candidate);
-        if !completed && !input_starts.contains_key(&candidate) && !extra_seen(&candidate)? {
-            return Ok(candidate);
+        let state = classify(&candidate)?;
+        match state {
+            Slot::Completed => continue,
+            Slot::Reusable if settled_outcomes_are_spent => continue,
+            Slot::Reusable => return Ok(candidate),
+            Slot::Unseen | Slot::Failed => (),
         }
-        if settled_outcomes_are_spent || completed {
-            continue;
-        }
-        match input_outcomes.get(&candidate).map(String::as_str) {
-            Some("error") => {
-                let overflow_candidate = format!("{candidate}:overflow-retry");
-                if completed_dispatches.contains(&overflow_candidate) {
-                    continue;
+        let overflow = format!("{candidate}:overflow-retry");
+        match classify(&overflow)? {
+            Slot::Unseen if state == Slot::Unseen => return Ok(candidate),
+            Slot::Reusable if !settled_outcomes_are_spent => {
+                if overflow.len() > 256 {
+                    return Err(HostError::Invalid("bounded input id is required".into()));
                 }
-                if input_starts.contains_key(&overflow_candidate) {
-                    match input_outcomes.get(&overflow_candidate).map(String::as_str) {
-                        Some("error") => continue,
-                        _ if overflow_candidate.len() <= 256 => return Ok(overflow_candidate),
-                        _ => return Err(HostError::Invalid("bounded input id is required".into())),
-                    }
-                }
-                continue;
+                return Ok(overflow);
             }
-            _ => return Ok(candidate),
+            _ => (),
         }
     }
     Err(HostError::Invalid(
