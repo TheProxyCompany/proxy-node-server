@@ -91,7 +91,6 @@ pub(super) fn publish(agent: &Agent, event: Value) -> Result<(), HostError> {
             | "host_dispatch_completed"
     );
     let record = log.append(&agent.spec.lock().unwrap().id, &event, durable)?;
-    agent.observe_child_lifecycle(kind, &event);
     let habit_handed_off_to_rlm_child = matches!(kind, "habit_launched" | "child_input_forwarded")
         || (kind == "child_started"
             && event.get("source").and_then(Value::as_str) == Some("habit")

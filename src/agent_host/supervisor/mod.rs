@@ -5,6 +5,8 @@
 //! pipe write is never reported as durable acceptance: only the runtime's
 //! fsynced `accepted` event completes `submit`.
 
+mod activity;
+pub use activity::ActiveInstance;
 mod event_log;
 pub mod input_state;
 mod ops_control;
@@ -250,7 +252,6 @@ pub(super) struct Agent {
     pub(super) submission: AsyncMutex<()>,
     pub(super) inputs: Mutex<HashSet<String>>,
     pub(super) input_conversations: Mutex<Vec<(String, Option<String>)>>,
-    pub(super) active_children: Mutex<HashMap<String, PathBuf>>,
     pub(super) acknowledgements: Mutex<Acknowledgements>,
     pub(super) state: Mutex<Value>,
     pub(super) readiness: Mutex<Option<RuntimeReadiness>>,
