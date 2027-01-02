@@ -73,22 +73,17 @@ fn sniff_json(name: &str, head: &[u8]) -> u8 {
 }
 
 fn normalized(name: &str) -> String {
-    let name = name.replace('\\', "/");
-    let mut rest = name.trim_start_matches('/');
-    while let Some(next) = rest.strip_prefix("./") {
-        rest = next.trim_start_matches('/');
-    }
-    rest.to_owned()
-}
-
-fn ignored(part: &str) -> bool {
-    part.starts_with('.') || part.eq_ignore_ascii_case("__MACOSX")
+    name.split(['/', '\\'])
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 fn is_projects_name(name: &str) -> bool {
     let mut parts = name.rsplit(['/', '\\']);
     let file = parts.next().unwrap_or_default().to_ascii_lowercase();
-    file.ends_with(".json")
+    !file.starts_with('.')
+        && file.ends_with(".json")
         && (file.starts_with("projects")
             || parts
                 .next()
@@ -96,30 +91,23 @@ fn is_projects_name(name: &str) -> bool {
 }
 
 fn is_export_entry(name: &str) -> bool {
-    let file = name
-        .rsplit('/')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    !name.split('/').any(ignored)
-        && name.split('/').count() <= 16
+    let mut parts = name.rsplit('/');
+    let file = parts.next().unwrap_or_default().to_ascii_lowercase();
+    !parts.any(|p| p.eq_ignore_ascii_case("__MACOSX"))
         && (is_projects_name(name)
             || (file.starts_with("conversations") && file.ends_with(".json")))
 }
 
 fn export_files(root: &Path) -> std::io::Result<Vec<(String, PathBuf)>> {
     let mut files = Vec::new();
-    let mut dirs = vec![(String::new(), root.to_owned(), 1)];
-    while let Some((prefix, dir, depth)) = dirs.pop() {
+    let mut dirs = vec![(String::new(), root.to_owned())];
+    while let Some((prefix, dir)) = dirs.pop() {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             let name = normalized(&format!("{prefix}{}", entry.file_name().to_string_lossy()));
-            if name.split('/').any(ignored) {
-                continue;
-            }
             let ty = entry.file_type()?;
-            if ty.is_dir() && depth < 16 {
-                dirs.push((format!("{name}/"), entry.path(), depth + 1));
+            if ty.is_dir() && !entry.file_name().eq_ignore_ascii_case("__MACOSX") {
+                dirs.push((format!("{name}/"), entry.path()));
             } else if ty.is_file() && is_export_entry(&name) {
                 files.push((name, entry.path()));
             }
@@ -140,7 +128,9 @@ fn bundle_entries(path: &Path, sniff: bool) -> Result<Vec<(String, Vec<u8>)>, St
     } else {
         let raw = read(path)?;
         if raw.starts_with(b"PK\x03\x04") {
-            let mut entries = read_zip_entries(&raw, |name| is_export_entry(&normalized(name)))?;
+            let mut entries = read_zip_entries(&raw, |name| {
+                !name.ends_with(['/', '\\']) && is_export_entry(&normalized(name))
+            })?;
             for (name, _) in &mut entries {
                 *name = normalized(name);
             }
