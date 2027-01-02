@@ -5,11 +5,12 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use futures_util::StreamExt;
+use sha2::{Digest, Sha256};
 use tokio::process::Command;
 
 use super::{InstallProgress, TunnelManager};
 
-const MIN_CLOUDFLARED_VERSION: (u32, u32, u32) = (2026, 12, 0);
+const CLOUDFLARED_VERSION: (u32, u32, u32) = (2026, 12, 2);
 
 fn parse_cloudflared_version(output: &str) -> Option<(u32, u32, u32)> {
     for token in output.split_whitespace() {
@@ -74,7 +75,7 @@ async fn cloudflared_meets_min_version(path: &Path) -> bool {
         String::from_utf8_lossy(&output.stderr)
     );
     match parse_cloudflared_version(&combined) {
-        Some(version) => version >= MIN_CLOUDFLARED_VERSION,
+        Some(version) => version >= CLOUDFLARED_VERSION,
         None => {
             tracing::warn!(
                 path = %path.display(),
@@ -112,29 +113,36 @@ fn cloudflared_release_client_builder() -> reqwest::ClientBuilder {
         .timeout(Duration::from_secs(180))
 }
 
-fn cloudflared_release_url() -> (&'static str, bool) {
+fn cloudflared_release_url() -> (String, bool) {
+    let version = format!(
+        "{}.{}.{}",
+        CLOUDFLARED_VERSION.0, CLOUDFLARED_VERSION.1, CLOUDFLARED_VERSION.2
+    );
+    let base = format!("https://github.com/cloudflare/cloudflared/releases/download/{version}");
     if cfg!(target_os = "macos") {
         if cfg!(target_arch = "x86_64") {
-            (
-                "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-amd64.tgz",
-                true,
-            )
+            (format!("{base}/cloudflared-darwin-amd64.tgz"), true)
         } else {
-            (
-                "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-arm64.tgz",
-                true,
-            )
+            (format!("{base}/cloudflared-darwin-arm64.tgz"), true)
         }
     } else if cfg!(target_arch = "aarch64") {
-        (
-            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64",
-            false,
-        )
+        (format!("{base}/cloudflared-linux-arm64"), false)
     } else {
-        (
-            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64",
-            false,
-        )
+        (format!("{base}/cloudflared-linux-amd64"), false)
+    }
+}
+
+fn cloudflared_release_sha256() -> &'static str {
+    if cfg!(target_os = "macos") {
+        if cfg!(target_arch = "x86_64") {
+            "f64432dc7b116f78f70853900cc2bb2fd8bc2d9b38acd704b23dcdce2cacfa97"
+        } else {
+            "9a01239dc2fbdb1af4b7ea7230db612069ae2e6a2ca4466ee70e18b04b7156e3"
+        }
+    } else if cfg!(target_arch = "aarch64") {
+        "4dcab96c353485a9b7f3919c2762f2875560553469460c821a696b6f16e2d947"
+    } else {
+        "758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2"
     }
 }
 
@@ -147,7 +155,7 @@ impl TunnelManager {
             }
             tracing::warn!(
                 path = %managed.display(),
-                min_version = ?MIN_CLOUDFLARED_VERSION,
+                min_version = ?CLOUDFLARED_VERSION,
                 "managed cloudflared is below minimum version; upgrading"
             );
         }
@@ -162,7 +170,7 @@ impl TunnelManager {
                 }
                 tracing::warn!(
                     path = %path,
-                    min_version = ?MIN_CLOUDFLARED_VERSION,
+                    min_version = ?CLOUDFLARED_VERSION,
                     "PATH cloudflared is below minimum version; installing managed binary"
                 );
             }
@@ -197,7 +205,7 @@ impl TunnelManager {
         let response = cloudflared_release_client_builder()
             .build()
             .map_err(|err| format!("Failed to build HTTP client: {}", err))?
-            .get(url)
+            .get(url.as_str())
             .send()
             .await
             .map_err(|err| format!("Failed to download cloudflared: {}", err))?
@@ -231,6 +239,16 @@ impl TunnelManager {
                     .await;
                 }
             }
+        }
+
+        let expected_sha256 = cloudflared_release_sha256();
+        let mut hasher = Sha256::new();
+        hasher.update(&bytes);
+        let actual_sha256 = format!("{:x}", hasher.finalize());
+        if actual_sha256 != expected_sha256 {
+            return Err(format!(
+                "cloudflared checksum mismatch: expected {expected_sha256}, got {actual_sha256}"
+            ));
         }
 
         self.set_install_state(Some(InstallProgress {
