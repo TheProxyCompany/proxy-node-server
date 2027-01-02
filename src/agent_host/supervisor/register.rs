@@ -189,7 +189,6 @@ impl AgentHost {
             submission: AsyncMutex::new(()),
             inputs: Mutex::new(HashSet::new()),
             input_conversations: Mutex::new(Vec::new()),
-            active_children: Mutex::new(HashMap::new()),
             acknowledgements: Mutex::new(HashMap::new()),
             state: Mutex::new(state),
             readiness: Mutex::new(None),

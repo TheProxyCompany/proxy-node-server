@@ -84,36 +84,6 @@ impl AgentHost {
         }
         report
     }
-
-    pub fn has_active_work(&self) -> bool {
-        if self.is_closing() {
-            return false;
-        }
-        let agents: Vec<Arc<Agent>> = self
-            .agents
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
-            .cloned()
-            .collect();
-        agents.iter().any(|agent| {
-            if agent.retired.load(Ordering::Acquire) {
-                return false;
-            }
-            if agent.has_active_child_work() {
-                return true;
-            }
-            let pid_live = agent.pid.load(Ordering::Acquire) != 0;
-            let restarting = {
-                let state = agent
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                matches!(state["status"].as_str(), Some("starting" | "recovering"))
-            };
-            (pid_live || restarting) && agent.has_pending_work()
-        })
-    }
 }
 
 pub(super) fn prune_closed_waiters(agent: &Agent, input_id: &str) {
@@ -225,76 +195,6 @@ impl Agent {
                 && !matches!(state["status"].as_str(), Some("idle" | "paused")))
     }
 
-    pub(super) fn observe_child_lifecycle(&self, kind: &str, event: &Value) {
-        match kind {
-            "child_started" | "habit_launched" | "child_input_forwarded" => {
-                let child_id = event
-                    .get("child_id")
-                    .and_then(Value::as_str)
-                    .or_else(|| {
-                        event
-                            .get("instance")
-                            .and_then(|instance| instance.get("id"))
-                            .and_then(Value::as_str)
-                    })
-                    .or_else(|| {
-                        (kind == "child_started")
-                            .then(|| event.get("id").and_then(Value::as_str))
-                            .flatten()
-                    })
-                    .map(str::trim)
-                    .filter(|id| !id.is_empty());
-                let Some(child_id) = child_id else {
-                    return;
-                };
-                let process_dir = self
-                    .spec
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .state_dir
-                    .join("processes")
-                    .join(child_id);
-                self.active_children
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(child_id.to_owned(), process_dir);
-            }
-            "child_stopped" => {
-                let child_id = event
-                    .get("child_id")
-                    .or_else(|| event.get("id"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|id| !id.is_empty());
-                if let Some(child_id) = child_id {
-                    self.active_children
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .remove(child_id);
-                }
-            }
-            "host_retired"
-            | "host_cancelled"
-            | "host_worker_completed"
-            | "host_deadline_expired" => {
-                self.active_children
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .retain(|_, dir| child_process_dir_active(dir));
-            }
-            _ => {}
-        }
-    }
-
-    pub(super) fn has_active_child_work(&self) -> bool {
-        let mut active = self
-            .active_children
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        active.retain(|_, process_dir| child_process_dir_active(process_dir));
-        !active.is_empty()
-    }
-
     pub(super) fn check_active(&self) -> Result<(), HostError> {
         if self.retired.load(Ordering::SeqCst) {
             return Err(HostError::Invalid(
@@ -375,41 +275,4 @@ impl Agent {
             _ => Err(HostError::AcceptanceUnknown),
         }
     }
-}
-
-fn child_process_dir_active(process_dir: &Path) -> bool {
-    if process_dir.join("result.json").exists() {
-        return false;
-    }
-    if let Ok(bytes) = std::fs::read(process_dir.join("child.json"))
-        && let Ok(parsed) = serde_json::from_slice::<Value>(&bytes)
-        && let Some(pid) = parsed.get("pid").and_then(Value::as_u64)
-    {
-        return child_pgroup_alive(pid);
-    }
-    process_dir
-        .join("job.json")
-        .metadata()
-        .and_then(|meta| meta.modified())
-        .ok()
-        .and_then(|modified| modified.elapsed().ok())
-        .is_some_and(|elapsed| elapsed < Duration::from_secs(10))
-}
-
-#[cfg(unix)]
-fn child_pgroup_alive(pid: u64) -> bool {
-    if pid == 0 || pid > i32::MAX as u64 {
-        return false;
-    }
-    let raw = pid as libc::pid_t;
-    let alive = |target: libc::pid_t| {
-        let rc = unsafe { libc::kill(target, 0) };
-        rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-    };
-    alive(-raw) || alive(raw)
-}
-
-#[cfg(not(unix))]
-fn child_pgroup_alive(pid: u64) -> bool {
-    pid != 0
 }

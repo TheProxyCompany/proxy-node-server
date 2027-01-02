@@ -384,6 +384,20 @@ fn dir_index(state_dir: &Path) -> Arc<Mutex<DirIndex>> {
     )
 }
 
+pub(super) fn has_unsettled_input(state_dir: &Path) -> Result<bool, HostError> {
+    let inbox = read_inbox_snapshot(state_dir, false)?;
+    let entry = dir_index(state_dir);
+    let mut index = entry.lock().unwrap_or_else(|e| e.into_inner());
+    index.refresh_log(state_dir, false)?;
+    Ok(inbox.committed.keys().chain(index.inputs.keys()).any(|id| {
+        !inbox.aborted.contains(id)
+            && !index
+                .inputs
+                .get(id)
+                .is_some_and(|r| r.aborted || r.outcome.is_some() || r.steering_admitted)
+    }))
+}
+
 pub fn harness_input_state(state_dir: &Path, input_id: &str) -> Result<SeatInputState, HostError> {
     let inbox = read_inbox_snapshot(state_dir, false)?;
     let entry = dir_index(state_dir);
