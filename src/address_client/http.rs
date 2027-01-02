@@ -231,6 +231,7 @@ pub async fn poll(base_url: &str, ask_id: &str) -> Result<AskProgress, ClientErr
         Some("waiting") => AskProgress::Waiting,
         Some("let_in") => AskProgress::LetIn(redirect),
         Some("refused") => AskProgress::Refused,
+        Some("redeemed") => AskProgress::Redeemed,
         Some("gone") => AskProgress::Gone,
         other => {
             return Err(ClientError::Transport(format!(
