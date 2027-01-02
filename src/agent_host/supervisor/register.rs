@@ -180,6 +180,7 @@ impl AgentHost {
                 stop: None,
                 finished: None,
             }),
+            unreaped: AsyncMutex::new(None),
             generation: AtomicU64::new(0),
             retired: AtomicBool::new(false),
             shutdown_confirmed: AtomicU8::new(shutdown_confirmed),
@@ -290,6 +291,9 @@ impl AgentHost {
         if agent.log.lock().unwrap().stop_reason.as_deref() == Some("completed") {
             return Err(HostError::Stopped);
         }
+        if agent.unreaped.lock().await.is_some() {
+            return Err(HostError::Busy);
+        }
         if agent.process.lock().await.stop.is_some() {
             return Ok(());
         }
@@ -308,13 +312,17 @@ impl AgentHost {
         if agent.log.lock().unwrap().stop_reason.as_deref() == Some("completed") {
             return Err(HostError::Stopped);
         }
+        if agent.unreaped.lock().await.is_some() {
+            return Err(HostError::Busy);
+        }
         if process.stop.is_some() {
             return Ok(());
         }
-        let spec = agent.spec.lock().unwrap().clone();
-        if agent.log.lock().unwrap().stop_reason.is_some() {
-            publish(agent, json!({"type":"host_resumed"}))?;
+        process.wait_for_supervisor().await;
+        if agent.unreaped.lock().await.is_some() || agent.pid.load(Ordering::SeqCst) != 0 {
+            return Err(HostError::Busy);
         }
+        let spec = agent.spec.lock().unwrap().clone();
         *agent.readiness.lock().unwrap() = None;
         let child = match spawn(&spec) {
             Ok(child) => child,
@@ -326,7 +334,22 @@ impl AgentHost {
                 return Err(error);
             }
         };
-        self.supervise_instance(agent, child, &mut process, None);
+        let generation = agent.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let relaunch = {
+            let log = agent.log.lock().unwrap();
+            log.has_launched || log.stop_reason.is_some() || log.terminal_stop.is_some()
+        };
+        if relaunch
+            && let Err(error) = publish(
+                agent,
+                json!({"type":"host_resumed","generation":generation}),
+            )
+        {
+            let mut child = child;
+            let _ = child.start_kill();
+            return Err(error);
+        }
+        self.supervise_instance(agent, child, &mut process, None, generation);
         Ok(())
     }
 
@@ -336,15 +359,15 @@ impl AgentHost {
         child: Child,
         process: &mut ProcessState,
         shutdown: Option<ShutdownMode>,
+        generation: u64,
     ) {
-        let generation = agent.generation.fetch_add(1, Ordering::SeqCst) + 1;
         agent.mark_starting(child.id().unwrap_or(0));
-        let (stop, stopped) = watch::channel(None);
+        let (stop_tx, stopped) = watch::channel(None);
         if shutdown.is_some() {
-            let _ = stop.send(shutdown);
+            let _ = stop_tx.send(shutdown);
         }
         let (finished, completion) = oneshot::channel();
-        process.stop = Some(stop);
+        process.stop = Some(stop_tx);
         process.finished = Some(completion);
         tokio::spawn(supervise(
             Arc::clone(agent),

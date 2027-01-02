@@ -15,6 +15,7 @@ const MAX_STEERING_CHAIN_HOPS: usize = 8;
 pub enum SeatInputOutcome {
     Done,
     Error,
+    AuthorityRefused,
     Interrupted,
 }
 
@@ -51,6 +52,7 @@ struct DirIndex {
     strict_log_bytes: u64,
     log_head: Vec<u8>,
     inputs: HashMap<String, InputRecord>,
+    refused_dispatches: HashSet<String>,
 }
 
 fn may_affect_log_input_state(line: &str) -> bool {
@@ -133,6 +135,7 @@ impl DirIndex {
         self.strict_log_bytes = 0;
         self.log_head.clear();
         self.inputs.clear();
+        self.refused_dispatches.clear();
     }
 
     fn apply_log_record(&mut self, record: &Value, line_offset: u64) {
@@ -153,6 +156,10 @@ impl DirIndex {
             Some("input_done") => {
                 if let Some(id) = record["id"].as_str() {
                     let outcome = match record["status"].as_str() {
+                        Some("error") if record["error_code"] == "authority_changed" => {
+                            self.refused_dispatches.insert(dispatch_base(id).to_owned());
+                            SeatInputOutcome::AuthorityRefused
+                        }
                         Some("error") => SeatInputOutcome::Error,
                         Some("interrupted" | "aborted") => SeatInputOutcome::Interrupted,
                         _ => SeatInputOutcome::Done,
@@ -264,6 +271,13 @@ impl DirIndex {
         let mut visited = HashSet::new();
 
         for _ in 0..=MAX_STEERING_CHAIN_HOPS {
+            if self.refused_dispatches.contains(dispatch_base(current)) {
+                return SeatInputState::Settled {
+                    outcome: SeatInputOutcome::AuthorityRefused,
+                    steered: false,
+                    input: None,
+                };
+            }
             if !visited.insert(current) {
                 return SeatInputState::Settled {
                     outcome: SeatInputOutcome::Interrupted,
@@ -335,6 +349,28 @@ impl DirIndex {
             input: None,
         }
     }
+}
+
+fn dispatch_base(input_id: &str) -> &str {
+    let id = input_id.strip_suffix(":overflow-retry").unwrap_or(input_id);
+    match id.rsplit_once(":retry-") {
+        Some((base, attempt))
+            if !attempt.is_empty() && attempt.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            base
+        }
+        _ => id,
+    }
+}
+
+pub(crate) fn check_dispatch_authority(state_dir: &Path, base: &str) -> Result<(), HostError> {
+    let entry = dir_index(state_dir);
+    let mut index = entry.lock().unwrap_or_else(|e| e.into_inner());
+    index.refresh_log(state_dir, false)?;
+    if index.refused_dispatches.contains(base) {
+        return Err(HostError::AuthorityRefused);
+    }
+    Ok(())
 }
 
 fn dir_index(state_dir: &Path) -> Arc<Mutex<DirIndex>> {
