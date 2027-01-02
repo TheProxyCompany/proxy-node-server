@@ -8,7 +8,7 @@ use super::classify::{delete_pending_op, queue_pending_op};
 use super::projection::{
     byte_bounded_id_page, enqueue_pending_wakes, maintenance_deadline_for_page,
 };
-use super::row::{FkSuspendGuard, thread_conversation_id};
+use super::row::{FkSuspendGuard, thread_conversation_ids};
 use super::{
     ByteBoundedIdPage, Mutation, NodeRowStore, ORIGIN_REMOTE, PendingWakeBatch, ProxyDbOp,
     REPLAY_CLAIM_TTL, REPLAY_COMPLETION_CLAIM_TTL, REPLAY_MAX_COMMIT_RESERVE,
@@ -295,11 +295,10 @@ impl<H: RowSyncHost> NodeRowStore<H> {
                                     if prepared_close.is_some() {
                                         close_applied = true;
                                     }
-                                    if let Some(conversation_id) =
-                                        thread_conversation_id(&materialized)
-                                    {
-                                        run_updates.push(conversation_id);
-                                    }
+                                    run_updates.extend(thread_conversation_ids(
+                                        self.db.sqlite_conn(),
+                                        &materialized,
+                                    ));
                                     if super::row::needs_post_commit(&materialized) {
                                         post_commit.push(materialized);
                                     }
