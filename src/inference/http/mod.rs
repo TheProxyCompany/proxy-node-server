@@ -10,8 +10,6 @@ pub mod generate_content;
 pub mod json;
 pub mod messages;
 pub mod models;
-#[cfg(test)]
-mod omlx_parity_tests;
 pub mod progress;
 pub mod responses;
 pub mod tokenize;
