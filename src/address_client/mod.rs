@@ -21,8 +21,11 @@ pub struct RemoteMessagesPage {
 }
 
 pub const AVATAR_TINTABLE_HEADER: &str = "x-proxy-avatar-tintable";
+pub const ACCENT_COLOR_HEADER: &str = "x-proxy-accent-color";
 pub const TOKEN_REVOKED_HEADER: &str = "x-proxy-token-revoked";
 pub const MAX_AVATAR_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_SEAT_AVATARS_PER_REQUEST: usize = 16;
+pub const MAX_SEAT_AVATARS_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
 const NO_SUCH_CLIENT: &str = "No client with that client_id has registered here";
 const READ_AT_MOST: usize = 64 * 1024;
 
@@ -183,6 +186,7 @@ pub enum AskProgress {
     Waiting,
     LetIn(String),
     Refused,
+    Redeemed,
     Gone,
 }
 
@@ -329,6 +333,42 @@ pub struct Avatar {
     pub bytes: Vec<u8>,
     pub extension: &'static str,
     pub tintable: bool,
+    pub accent_color: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteSeatAvatar {
+    pub address: String,
+    pub agent: String,
+    pub name: String,
+    pub data_base64: Option<String>,
+    pub extension: Option<String>,
+    pub tintable: bool,
+    pub clear: bool,
+}
+
+pub(crate) fn seat_avatars_payload(seat_avatars: &[RemoteSeatAvatar]) -> Value {
+    Value::Array(
+        seat_avatars
+            .iter()
+            .map(|seat| {
+                let mut item = json!({
+                    "address": seat.address,
+                    "agent": seat.agent,
+                    "name": seat.name,
+                    "tintable": seat.tintable,
+                    "clear": seat.clear,
+                });
+                if let Some(data) = seat.data_base64.as_deref() {
+                    item["data_base64"] = json!(data);
+                }
+                if let Some(ext) = seat.extension.as_deref() {
+                    item["extension"] = json!(ext);
+                }
+                item
+            })
+            .collect(),
+    )
 }
 
 pub fn is_loopback(base_url: &str) -> bool {
