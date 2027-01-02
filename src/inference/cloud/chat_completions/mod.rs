@@ -4,7 +4,15 @@
 
 #![allow(unused_imports)]
 pub mod build;
+mod metadata;
 pub mod stream;
+pub(crate) use metadata::{
+    google_extra_content, message_google_metadata, signature, valid_thought_signature_str,
+};
+pub use metadata::{
+    google_tool_extra_content, google_tool_metadata, is_gemini_model, targets_gemini,
+    valid_thought_signature,
+};
 #[path = "../chat_completions_types.rs"]
 pub(crate) mod types;
 
@@ -73,7 +81,9 @@ pub async fn stream(
         ));
     }
 
-    Ok(stream_response_for_model(response, &request.model).await)
+    let gemini = targets_gemini(&request);
+    let anthropic = anthropic_reasoning::is_anthropic_model_id(&request.model);
+    Ok(stream_response_with_flags(response, request.model.name, gemini, anthropic).await)
 }
 
 /// Parse the shared OpenAI streaming protocol, including incremental tool calls and trailing usage.
@@ -121,76 +131,6 @@ pub fn is_openrouter_route(base_url: Option<&str>, credential_provider: &str) ->
         || base_url
             .map(|url| url.to_ascii_lowercase().contains("openrouter.ai"))
             .unwrap_or(false)
-}
-
-/// Restrict Google replay metadata to Google/Gemini provider routes.
-pub fn is_gemini_model(model: &str) -> bool {
-    let model = model
-        .trim()
-        .strip_prefix("proxy-credits:")
-        .unwrap_or(model.trim());
-    let lower = model.to_ascii_lowercase();
-    lower.starts_with("google/") || lower.starts_with("gemini/")
-}
-
-pub fn targets_gemini(request: &InferenceRequest) -> bool {
-    request.model.api_format == crate::inference::ApiFormat::GenerateContent
-        || request
-            .model
-            .auth_provider
-            .as_deref()
-            .is_some_and(|p| p.eq_ignore_ascii_case("google") || p.eq_ignore_ascii_case("gemini"))
-        || is_gemini_model(&request.model.name)
-        || request
-            .model
-            .proxy_credits_model
-            .as_ref()
-            .is_some_and(|paid| {
-                is_gemini_model(&paid.api_model_id) || is_gemini_model(&paid.stripe_model_id)
-            })
-}
-
-fn is_xai_model(model: &str) -> bool {
-    let model = model.trim().to_ascii_lowercase();
-    let model = model
-        .strip_prefix("proxy-credits:")
-        .unwrap_or(&model)
-        .trim();
-    model.starts_with("xai/") || model.starts_with("x-ai/") || model.starts_with("grok-")
-}
-
-fn targets_xai(request: &InferenceRequest) -> bool {
-    let model = &request.model;
-    model.auth_provider.as_deref().is_some_and(|provider| {
-        provider.eq_ignore_ascii_case("xai") || provider.eq_ignore_ascii_case("x-ai")
-    }) || is_xai_model(&model.name)
-        || model.proxy_credits_model.as_ref().is_some_and(|paid| {
-            is_xai_model(&paid.api_model_id) || is_xai_model(&paid.stripe_model_id)
-        })
-        || model.endpoint.as_deref().is_some_and(|endpoint| {
-            reqwest::Url::parse(endpoint).is_ok_and(|url| url.host_str() == Some("api.x.ai"))
-        })
-}
-
-pub fn valid_thought_signature(value: &Value) -> Option<&str> {
-    value
-        .as_str()
-        .filter(|signature| !signature.is_empty() && signature.len() <= 131_072)
-}
-
-/// Preserve the opaque signature, never arbitrary provider fields.
-pub fn google_tool_metadata(tool_call: &Value) -> Option<Value> {
-    valid_thought_signature(&tool_call["extra_content"]["google"]["thought_signature"])
-        .map(|signature| serde_json::json!({ "thoughtSignature": signature }))
-}
-
-pub fn google_tool_extra_content(model: &str, metadata: Option<&Value>) -> Option<Value> {
-    if !is_gemini_model(model) {
-        return None;
-    }
-    metadata
-        .and_then(|metadata| valid_thought_signature(&metadata["thoughtSignature"]))
-        .map(|signature| serde_json::json!({ "google": { "thought_signature": signature } }))
 }
 
 pub fn non_empty_tool_name(name: &str) -> String {

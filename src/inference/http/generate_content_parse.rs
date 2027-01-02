@@ -283,11 +283,7 @@ pub(crate) fn build_inference_request(
                 {
                     msg.content.push(ContentBlock::ProviderReasoning {
                         provider: "google".to_string(),
-                        block: json!({
-                            "thought": true,
-                            "text": "",
-                            "thoughtSignature": s,
-                        }),
+                        block: json!({"thoughtSignature": s}),
                     });
                 }
                 msg.content.push(ContentBlock::Text {

@@ -199,6 +199,17 @@ pub(crate) async fn stream_chat_responses(
                     },
                     None,
                 ),
+                ResponseEvent::OutputItemDone(crate::inference::responses_wire::OutputItemDoneEvent {
+                    item: ResponseOutputItem::Reasoning(reasoning), ..
+                }) => {
+                    let Some(extra_content) = crate::inference::cloud::chat_completions::google_extra_content(
+                        reasoning.provider_metadata.as_ref(),
+                    ) else { continue };
+                    ChatCompletionChunk::with_choice(
+                        &completion_id, created_at, &requested_model, index,
+                        ChatMessageDelta { extra_content: Some(extra_content), ..Default::default() }, None,
+                    )
+                }
                 ResponseEvent::OutputItemDone(payload) => {
                     let next_tool_index = tool_indices
                         .get(&(index, payload.output_index))

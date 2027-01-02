@@ -190,6 +190,12 @@ pub(crate) fn parse_sse_event_with_state(
         events.push(Ok(ProviderChunk::ReasoningDelta(reasoning)));
     }
 
+    if state.gemini
+        && let Some(metadata) = google_tool_metadata(delta)
+    {
+        events.push(Ok(ProviderChunk::ReasoningMetadata(metadata)));
+    }
+
     // Check for tool calls
     if let Some(tool_calls) = delta["tool_calls"].as_array() {
         for tc in tool_calls {

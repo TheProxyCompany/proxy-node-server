@@ -104,23 +104,9 @@ pub(crate) struct GeminiFunctionDeclaration {
 }
 
 pub(crate) fn thought_signature(metadata: Option<&Value>) -> Option<String> {
-    let metadata = metadata?;
     metadata
-        .get("thoughtSignature")
-        .or_else(|| metadata.get("thought_signature"))
-        .or_else(|| {
-            metadata
-                .get("google")
-                .and_then(|g| g.get("thought_signature"))
-        })
-        .or_else(|| {
-            metadata
-                .get("google")
-                .and_then(|g| g.get("thoughtSignature"))
-        })
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+        .and_then(crate::inference::cloud::chat_completions::signature)
+        .map(str::to_owned)
 }
 
 #[derive(Serialize)]

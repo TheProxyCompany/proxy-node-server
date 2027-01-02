@@ -124,6 +124,7 @@ pub fn build_request_for_endpoint(
 
         let name_prefix = msg.name.as_deref();
         let mut is_first_text = true;
+        let mut text_signature = None;
         let has_tool_use = msg
             .content
             .iter()
@@ -169,6 +170,10 @@ pub fn build_request_for_endpoint(
                             !signatures::is_known_foreign_thought_signature(endpoint_key, s)
                         })
                     };
+                    if text.is_empty() && block["thought"] != true && sig.is_some() {
+                        text_signature = sig;
+                        continue;
+                    }
                     if text.is_empty() && sig.is_none() {
                         continue;
                     }
@@ -192,7 +197,7 @@ pub fn build_request_for_endpoint(
                     };
                     non_call_parts.push(GeminiPart::Text {
                         text,
-                        thought_signature: None,
+                        thought_signature: text_signature.take(),
                     });
                 }
                 ContentBlock::Image { source } => match source.clone().into_normalized() {
@@ -287,6 +292,23 @@ pub fn build_request_for_endpoint(
             }
         }
 
+        if let Some(sig) = text_signature {
+            if let Some(GeminiPart::Text {
+                thought_signature, ..
+            }) = non_call_parts
+                .iter_mut()
+                .rev()
+                .find(|p| matches!(p, GeminiPart::Text { .. }))
+            {
+                *thought_signature = Some(sig);
+            } else {
+                non_call_parts.push(GeminiPart::Thought {
+                    thought: true,
+                    text: String::new(),
+                    thought_signature: Some(sig),
+                });
+            }
+        }
         if role == "user" {
             pending_user_parts.extend(non_call_parts);
         } else if !non_call_parts.is_empty() || !model_calls.is_empty() {
@@ -315,11 +337,13 @@ pub fn build_request_for_endpoint(
         &mut pending_fn_responses,
         &mut pending_user_parts,
     );
-    while !contents.is_empty()
-        && (contents[0].role == "model" || contents[0].parts.iter().any(is_function_response_part))
-    {
-        contents.remove(0);
-    }
+    let orphan_count = contents
+        .iter()
+        .take_while(|turn| {
+            turn.role == "model" || turn.parts.first().is_some_and(is_function_response_part)
+        })
+        .count();
+    contents.drain(..orphan_count);
     if contents.is_empty() || contents.last().is_some_and(|last| last.role == "model") {
         contents.push(GeminiContent {
             role: "user".into(),

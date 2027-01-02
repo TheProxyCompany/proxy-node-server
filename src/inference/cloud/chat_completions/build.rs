@@ -1,5 +1,6 @@
+use super::metadata::{google_extra_content, targets_xai};
 use super::types::*;
-use super::{google_tool_extra_content, is_gemini_model, non_empty_tool_name, targets_gemini};
+use super::{non_empty_tool_name, targets_gemini};
 use crate::inference::anthropic_reasoning;
 use crate::inference::openrouter_reasoning;
 use crate::inference::{
@@ -155,35 +156,45 @@ pub(crate) fn image_source_to_openai_part(
     }
 }
 
+fn resolved_tool_name(
+    name: Option<&str>,
+    tool_use_id: &str,
+    tool_name_by_id: &HashMap<&str, String>,
+    is_paid_route: bool,
+) -> Option<String> {
+    if let Some(name) = name {
+        return Some(name.to_owned());
+    }
+    if let Some(name) = tool_name_by_id.get(tool_use_id) {
+        return Some(name.clone());
+    }
+    if is_paid_route {
+        return None;
+    }
+    let prefix = tool_use_id
+        .split_once(':')
+        .map_or("", |(name, _)| name.trim());
+    Some(non_empty_tool_name(
+        prefix.strip_prefix("functions.").unwrap_or(prefix),
+    ))
+}
+
 pub(crate) fn build_request_with_reasoning(
     request: &InferenceRequest,
     is_openrouter_route: bool,
     allow_openrouter_reasoning: bool,
     is_paid_route: bool,
 ) -> OpenAIRequest {
-    let _ = is_gemini_model;
-    // Proxy Credits chooses between xAI and OpenRouter at the gateway.
-    let xai = !is_paid_route && !is_openrouter_route && super::targets_xai(request);
+    let xai = !is_openrouter_route && !is_paid_route && targets_xai(request);
     let mut messages: Vec<OpenAIMessage> = Vec::new();
-    let allow_video = targets_gemini(request);
-    let openrouter_video = is_openrouter_route && allow_video;
+    let gemini = targets_gemini(request);
+    let openrouter_video = is_openrouter_route && gemini;
     // The caller's prompt-cache marks mean something only to Anthropic models.
     let carry_cache_marks =
         is_paid_route && anthropic_reasoning::is_anthropic_model_id(&request.model);
 
     // Kimi-class chat models require every `tool` message to carry a resolvable name.
     let mut tool_name_by_id: HashMap<&str, String> = HashMap::new();
-    for msg in &request.messages {
-        if xai || msg.role != Role::Assistant {
-            continue;
-        }
-        for block in &msg.content {
-            if let ContentBlock::ToolUse { id, name, .. } = block {
-                tool_name_by_id.insert(id.as_str(), non_empty_tool_name(name));
-            }
-        }
-    }
-
     // Add system message if present
     if let Some(system) = &request.system {
         messages.push(OpenAIMessage {
@@ -196,6 +207,7 @@ pub(crate) fn build_request_with_reasoning(
     // Add conversation messages
     let mut pending_tool_images: Vec<OpenAIContentPart> = Vec::new();
     for msg in &request.messages {
+        let name = msg.name.as_deref().map(str::trim).filter(|s| !s.is_empty());
         let role = match msg.role {
             Role::User => "user",
             Role::Assistant => "assistant",
@@ -221,22 +233,18 @@ pub(crate) fn build_request_with_reasoning(
             .collect::<Vec<_>>();
         if !tool_results.is_empty() {
             for (tool_use_id, content, cache_control) in tool_results {
-                let resolved_name = (!xai).then(|| {
-                    tool_name_by_id
-                        .get(tool_use_id.as_str())
-                        .cloned()
-                        .or_else(|| {
-                            tool_use_id
-                                .split_once(':')
-                                .map(|(prefix, _)| prefix.trim())
-                                .filter(|prefix| !prefix.is_empty())
-                                .map(str::to_string)
-                        })
-                        .unwrap_or_else(|| "unnamed_tool".to_string())
-                });
                 messages.push(OpenAIMessage {
                     role: "tool".into(),
-                    name: resolved_name,
+                    name: if xai {
+                        None
+                    } else {
+                        resolved_tool_name(
+                            name,
+                            tool_use_id,
+                            &tool_name_by_id,
+                            is_paid_route,
+                        )
+                    },
                     content: Some(OpenAIContent::Text(content.clone())),
                     tool_call_id: Some(tool_use_id.clone()),
                     cache_control: cache_control.clone().filter(|_| carry_cache_marks),
@@ -246,7 +254,7 @@ pub(crate) fn build_request_with_reasoning(
             for block in &msg.content {
                 match block {
                     ContentBlock::Image { source } => pending_tool_images.push(
-                        image_source_to_openai_part(source, allow_video, openrouter_video),
+                        image_source_to_openai_part(source, gemini, openrouter_video),
                     ),
                     ContentBlock::Text {
                         text,
@@ -286,15 +294,18 @@ pub(crate) fn build_request_with_reasoning(
                         else {
                             return None;
                         };
+                        let name = non_empty_tool_name(name);
+                        if !xai {
+                            tool_name_by_id.insert(id, name.clone());
+                        }
                         Some(OpenAIToolCall {
                             id: id.clone(),
                             r#type: "function".into(),
-                            extra_content: google_tool_extra_content(
-                                &request.model.name,
-                                provider_metadata.as_ref(),
-                            ),
+                            extra_content: gemini
+                                .then(|| google_extra_content(provider_metadata.as_ref()))
+                                .flatten(),
                             function: OpenAIFunctionCall {
-                                name: non_empty_tool_name(name),
+                                name,
                                 arguments: serde_json::to_string(input).unwrap_or_default(),
                             },
                         })
@@ -316,7 +327,7 @@ pub(crate) fn build_request_with_reasoning(
                 }),
                 ContentBlock::Image { source } => Some(image_source_to_openai_part(
                     source,
-                    allow_video,
+                    gemini,
                     openrouter_video,
                 )),
                 _ => None,
@@ -340,8 +351,16 @@ pub(crate) fn build_request_with_reasoning(
         } else {
             Vec::new()
         };
-        let extra_content =
-            (!thinking.is_empty()).then(|| serde_json::json!({"anthropic":{"thinking":thinking}}));
+        let extra_content = if gemini && msg.role == Role::Assistant {
+            msg.content.iter().rev().find_map(|b| match b {
+                ContentBlock::ProviderReasoning { provider, block } if provider == "google" => {
+                    google_extra_content(Some(block))
+                }
+                _ => None,
+            })
+        } else {
+            (!thinking.is_empty()).then(|| serde_json::json!({"anthropic":{"thinking":thinking}}))
+        };
         let details = if msg.role == Role::Assistant && allow_openrouter_reasoning {
             openrouter_reasoning::history_details(&msg.content)
         } else {
@@ -389,11 +408,9 @@ pub(crate) fn build_request_with_reasoning(
 
         messages.push(OpenAIMessage {
             role: role.into(),
-            name: msg
-                .name
-                .as_ref()
+            name: name
                 .filter(|_| !xai || msg.role == Role::User)
-                .cloned(),
+                .map(str::to_owned),
             reasoning_content,
             reasoning_details,
             extra_content,
@@ -410,7 +427,6 @@ pub(crate) fn build_request_with_reasoning(
         });
     }
 
-    let gemini = targets_gemini(request);
     let tools: Option<Vec<OpenAITool>> = request.core_tools.as_ref().map(|tools| {
         tools
             .iter()

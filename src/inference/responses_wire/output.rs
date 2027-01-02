@@ -128,6 +128,8 @@ pub struct OutputMessage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OutputFunctionCall {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_signature: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
@@ -214,7 +216,14 @@ impl<'de> Deserialize<'de> for ResponseOutputItem {
             .ok_or_else(|| serde::de::Error::missing_field("type"))?;
         match kind {
             "message" => serde_json::from_value(value).map(Self::Message),
-            "function_call" => serde_json::from_value(value).map(Self::FunctionCall),
+            "function_call" => {
+                let signature =
+                    crate::inference::cloud::chat_completions::signature(&value).map(str::to_owned);
+                serde_json::from_value(value).map(|mut call: OutputFunctionCall| {
+                    call.thought_signature = signature;
+                    Self::FunctionCall(call)
+                })
+            }
             "custom_tool_call" => serde_json::from_value(value).map(Self::CustomToolCall),
             "reasoning" => serde_json::from_value(value).map(Self::Reasoning),
             _ => return Ok(Self::Other(value)),
@@ -259,6 +268,12 @@ pub fn response_input_items(
             tool_call_id: None,
         },
         ResponseOutputItem::FunctionCall(call) => ResponseInputItem::FunctionCall {
+            thought_signature: call.thought_signature.clone().or_else(|| {
+                call.metadata
+                    .as_ref()
+                    .and_then(crate::inference::cloud::chat_completions::signature)
+                    .map(str::to_owned)
+            }),
             namespace: call.namespace.clone(),
             call_id: call.call_id.clone(),
             name: call.name.clone(),

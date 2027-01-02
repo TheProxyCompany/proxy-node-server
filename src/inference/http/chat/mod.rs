@@ -70,8 +70,7 @@ impl ChatToolCall {
         id: String,
         name: String,
         arguments: String,
-        model: &str,
-        metadata: Option<&Value>,
+        extra_content: Option<Value>,
     ) -> Self {
         Self {
             index,
@@ -81,7 +80,7 @@ impl ChatToolCall {
                 name: Some(name),
                 arguments: Some(arguments),
             },
-            extra_content: google_tool_extra_content(model, metadata),
+            extra_content,
         }
     }
 
@@ -96,7 +95,6 @@ impl ChatToolCall {
                 call.call_id.clone(),
                 call.name.clone(),
                 serde_json::json!({"input": call.input}).to_string(),
-                model,
                 None,
             )),
             ResponseOutputItem::FunctionCall(call) => Some(Self::from_call(
@@ -104,8 +102,13 @@ impl ChatToolCall {
                 call.call_id.clone(),
                 call.name.clone(),
                 call.arguments.clone(),
-                model,
-                call.metadata.as_ref(),
+                call.thought_signature
+                    .as_deref()
+                    .and_then(
+                        crate::inference::cloud::chat_completions::valid_thought_signature_str,
+                    )
+                    .map(|sig| serde_json::json!({"google": {"thought_signature": sig}}))
+                    .or_else(|| google_tool_extra_content(model, call.metadata.as_ref())),
             )),
             _ => None,
         }
