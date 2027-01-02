@@ -275,13 +275,7 @@ pub(super) fn write_row_if_newer(
     if let Some(result) = super::address_connection::intercept_row_write(conn, effective_op)? {
         return Ok(result);
     }
-    let applied = crate::sqlite::rows::project_row_if_newer(
-        conn,
-        crate::mesh_sync::op::STORE_ID,
-        effective_op,
-        order_key,
-        remote_writable_tables(),
-    )?;
+    let applied = host.write_sanitized_row_if_newer_in_txn(conn, effective_op, order_key)?;
     if applied == RowWrite::Changed
         && op.table == "party_files"
         && let Some((party_id, path)) = op.row_pk().split_once('\u{1f}')
@@ -323,7 +317,7 @@ fn write_conversation(
     {
         scope.preserve(columns);
     }
-    let result = write(op)?;
+    let result = host.write_projected_conversation_in_txn(conn, op, order_key)?;
     if result != RowWrite::Refused
         && let Mutation::Upsert { columns } = &signed.mutation
         && !super::close_gate::is_newer_than_applied(conn, &signed, order_key)?
