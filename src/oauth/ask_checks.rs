@@ -8,8 +8,8 @@ use crate::device_identity::DeviceIdentityHandle;
 use crate::mesh_sync::host::{MeshDbHost, MeshPoolHost};
 use crate::oauth::Ask;
 use crate::oauth::ask_proof::{
-    AskProof, AskRefusal, AskSender, KeyBook, PROXY_ING_API, PartyScope, Signed,
-    first_sighting_conn, now, sign_with_identity, verify_party_ask_signature,
+    AskProof, AskRefusal, AskSender, KeyBook, PartyScope, Signed, first_sighting_conn, now,
+    sign_with_identity, verify_party_ask_signature,
 };
 use crate::sqlite::SqliteError;
 
@@ -24,17 +24,15 @@ pub struct ProxyIngKeys {
 impl Default for ProxyIngKeys {
     fn default() -> Self {
         Self {
-            origin: std::env::var("PROXY_ING_API_URL")
-                .ok()
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty())
-                .unwrap_or_else(|| PROXY_ING_API.to_string()),
+            origin: crate::network_env::ProxyNetworkEnv::current().api_base_url(),
         }
     }
 }
 
 impl KeyBook for ProxyIngKeys {
     fn key(&self, user: &str, key_id: &str) -> Result<Option<Vec<u8>>, String> {
+        let env = crate::network_env::ProxyNetworkEnv::current();
+        env.validate_outbound_url(&self.origin)?;
         let url = format!(
             "{}/v1/proxy-ing/addresses/{user}/keys/{key_id}",
             self.origin.trim_end_matches('/')
@@ -46,12 +44,14 @@ impl KeyBook for ProxyIngKeys {
                 .build()
                 .map_err(|error| error.to_string())?;
             runtime.block_on(async move {
-                let response = reqwest::Client::builder()
+                let client = reqwest::Client::builder()
                     .timeout(Duration::from_secs(10))
                     .build()
-                    .map_err(|error| error.to_string())?
-                    .get(&url)
-                    .header("accept", "application/json")
+                    .map_err(|error| error.to_string())?;
+                let response = env
+                    .apply_staging_access_headers(
+                        client.get(&url).header("accept", "application/json"),
+                    )
                     .send()
                     .await
                     .map_err(|error| format!("proxy.ing did not answer: {error}"))?;

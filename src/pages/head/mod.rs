@@ -101,7 +101,11 @@ pub(super) fn head_block(meta: &PageMeta, existing: DocumentHead) -> String {
     let url = meta.url();
     let title = escape_html(meta.title.trim());
     let description = escape_html(meta.description.trim());
-    let site_name = escape_html(&format!("{}.proxy.ing", meta.username));
+    let site_name = escape_html(&format!(
+        "{}.{}",
+        meta.username,
+        crate::network_env::ProxyNetworkEnv::current().address_domain()
+    ));
     let image = meta
         .og_image
         .as_ref()

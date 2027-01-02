@@ -5,7 +5,8 @@ pub(super) const LIVE_SESSIONS_PATH: &str = "/v1/live/sessions";
 pub async fn live_session_websocket_request(
     context: &RemoteOrchardContext<impl crate::mesh_sync::host::MeshPoolHost>,
 ) -> Result<tokio_tungstenite::tungstenite::handshake::client::Request, InferenceError> {
-    live_session_websocket_request_at_origin(context, ORIGIN).await
+    let origin = default_origin()?;
+    live_session_websocket_request_at_origin(context, &origin).await
 }
 
 pub async fn live_session_websocket_request_at_origin(
@@ -86,6 +87,9 @@ fn signed_websocket_request(
     username: &str,
     device_id: &str,
 ) -> Result<tokio_tungstenite::tungstenite::handshake::client::Request, InferenceError> {
+    let env = crate::network_env::ProxyNetworkEnv::current();
+    env.validate_outbound_url(ws_url)
+        .map_err(InferenceError::InvalidRequest)?;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
     let mut request = ws_url.into_client_request().map_err(|e| {
         InferenceError::InvalidRequest(format!("Invalid Live speech endpoint: {e}"))
@@ -122,6 +126,19 @@ fn signed_websocket_request(
                 InferenceError::Internal(format!("Invalid Proxy Credits header: {e}"))
             })?,
         );
+    }
+    if let Some((client_id, client_secret)) = env.staging_access_headers() {
+        for (name, value) in [
+            ("cf-access-client-id", client_id),
+            ("cf-access-client-secret", client_secret),
+        ] {
+            headers.insert(
+                name,
+                value.parse().map_err(|e| {
+                    InferenceError::Internal(format!("Invalid Cloudflare Access header: {e}"))
+                })?,
+            );
+        }
     }
     Ok(request)
 }

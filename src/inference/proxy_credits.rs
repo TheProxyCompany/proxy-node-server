@@ -14,7 +14,12 @@ use super::remote_orchard::{RemoteOrchardContext, canonical_payload};
 use super::{ApiFormat, InferenceError, InferenceRequest, InferenceStream, ModelId};
 
 pub const MODEL_PREFIX: &str = "proxy-credits:";
-const ORIGIN: &str = "https://api.theproxycompany.com";
+
+pub(super) fn default_origin() -> Result<String, InferenceError> {
+    crate::network_env::ProxyNetworkEnv::current()
+        .checked_api_base_url()
+        .map_err(InferenceError::InvalidRequest)
+}
 const PATH: &str = "/v1/chat/completions";
 const COMPACT_PATH: &str = "/v1/responses/compact";
 
@@ -137,7 +142,8 @@ pub async fn compact(
     input: Vec<Value>,
     instructions: Option<&str>,
 ) -> Result<super::cloud::responses::CompactedWindow, InferenceError> {
-    compact_at_origin(context, http, model, input, instructions, ORIGIN).await
+    let origin = default_origin()?;
+    compact_at_origin(context, http, model, input, instructions, &origin).await
 }
 
 async fn compact_at_origin(
@@ -163,7 +169,8 @@ pub async fn stream(
     http: &Client,
     request: InferenceRequest,
 ) -> Result<InferenceStream, InferenceError> {
-    stream_at_origin(context, http, request, ORIGIN).await
+    let origin = default_origin()?;
+    stream_at_origin(context, http, request, &origin).await
 }
 
 pub async fn stream_at_origin(
@@ -267,7 +274,8 @@ fn billing_identity(
 async fn resolve_billing_identity(
     context: &RemoteOrchardContext<impl MeshPoolHost>,
 ) -> Result<ProxyBillingIdentity, InferenceError> {
-    ProxyCreditsSigner::new(context, ORIGIN)
+    let origin = default_origin()?;
+    ProxyCreditsSigner::new(context, &origin)
         .billing_identity()
         .await
 }
@@ -306,5 +314,6 @@ pub async fn post_raw_responses(
     request_id: &str,
     body: Vec<u8>,
 ) -> Result<reqwest::Response, InferenceError> {
-    http_transport::post_raw_responses_at_origin(context, http, ORIGIN, request_id, body).await
+    let origin = default_origin()?;
+    http_transport::post_raw_responses_at_origin(context, http, &origin, request_id, body).await
 }

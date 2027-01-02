@@ -169,7 +169,8 @@ pub struct PublishOutcome {
 
 /// Public URL of a page: `https://<username>.proxy.ing/p/<slug>/`.
 pub fn page_url(username: &str, slug: &str) -> String {
-    format!("https://{username}.proxy.ing/p/{slug}/")
+    let domain = crate::network_env::ProxyNetworkEnv::current().address_domain();
+    format!("https://{username}.{domain}/p/{slug}/")
 }
 
 /// The metadata injected into a page's `<head>`.
