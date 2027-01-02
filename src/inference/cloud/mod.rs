@@ -77,13 +77,32 @@ where
             true
         };
 
+        // Bound idle time between upstream SSE chunks so a wedged provider
+        // connection cannot hold local /inference/v1/* keepalives open forever.
+        const UPSTREAM_SSE_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+
         loop {
             let chunk_result = tokio::select! {
                 biased;
                 _ = tx.closed() => return,
-                chunk = stream.next() => match chunk {
-                    Some(chunk) => chunk,
-                    None => break,
+                timed = tokio::time::timeout(UPSTREAM_SSE_IDLE_TIMEOUT, stream.next()) => match timed {
+                    Ok(Some(chunk)) => chunk,
+                    Ok(None) => break,
+                    Err(_) => {
+                        tracing::warn!(
+                            status = status.as_u16(),
+                            elapsed_ms = started_at.elapsed().as_millis() as u64,
+                            idle_timeout_secs = UPSTREAM_SSE_IDLE_TIMEOUT.as_secs(),
+                            bytes = bytes_received,
+                            events = events_emitted,
+                            "upstream SSE stream idle timeout"
+                        );
+                        let _ = tx.send(Err(InferenceError::Network(format!(
+                            "upstream SSE stream stalled with no data for {}s",
+                            UPSTREAM_SSE_IDLE_TIMEOUT.as_secs()
+                        ))));
+                        return;
+                    }
                 },
             };
             let chunk = match chunk_result {
