@@ -95,7 +95,7 @@ fn signed_pull_bytes(peer: &DeviceIdentity) -> Vec<u8> {
         store: None,
         issued_at_ms: now as i64,
     };
-    serde_json::to_vec(&sign_pull_request(&request, peer, Hlc(now << 16)).unwrap()).unwrap()
+    sign_pull_request(&request, peer, Hlc(now << 16)).unwrap()
 }
 
 #[tokio::test]
@@ -152,6 +152,7 @@ async fn coverage_priming_precedes_peer_trust_gate_across_http_and_socket_auth()
         &server_key,
         &mut None,
         false,
+        false,
     )
     .await
     .unwrap();
@@ -184,6 +185,7 @@ async fn coverage_priming_precedes_peer_trust_gate_across_http_and_socket_auth()
         &server2_id,
         &server2_key,
         &mut None,
+        false,
         false,
     )
     .await
