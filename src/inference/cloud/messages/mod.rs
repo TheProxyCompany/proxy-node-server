@@ -146,7 +146,7 @@ pub async fn stream(
         .send()
         .await?;
 
-    finish_messages_response(response, credential_provider, request.model.name).await
+    finish_messages_response(response, credential_provider, request.model.name, None).await
 }
 
 pub async fn stream_proxy_credits(
@@ -154,8 +154,9 @@ pub async fn stream_proxy_credits(
     signer: &crate::inference::proxy_credits::ProxyCreditsSigner,
     request: InferenceRequest,
 ) -> Result<InferenceStream, InferenceError> {
+    let seat_participant = request.seat_participant.clone();
     let body = serde_json::to_value(validated_request(&request)?)?;
-    let response = signer
+    let (request_id, response) = signer
         .post_json(
             http,
             "/v1/messages",
@@ -163,13 +164,20 @@ pub async fn stream_proxy_credits(
             &body,
         )
         .await?;
-    finish_messages_response(response, "proxy-credits", request.model.name).await
+    finish_messages_response(
+        response,
+        "proxy-credits",
+        request.model.name,
+        Some((seat_participant, request_id)),
+    )
+    .await
 }
 
 pub async fn finish_messages_response(
     response: reqwest::Response,
     credential_provider: &str,
     model: String,
+    credits_meta: Option<(Option<String>, String)>,
 ) -> Result<InferenceStream, InferenceError> {
     let status = response.status();
     if !status.is_success() {
@@ -193,10 +201,33 @@ pub async fn finish_messages_response(
         ));
     }
 
+    let credits_guard = credits_meta.map(|(seat, id)| {
+        crate::inference::cloud::ProxyCreditsStreamGuard::arm(seat.as_deref(), &id)
+    });
     let mut state = AnthropicStreamState::default();
-    let provider_rx = spawn_sse_parser(response, move |event_type, data| {
-        parse_sse_event(event_type, data, &mut state)
-    })
+    let provider_rx = crate::inference::cloud::spawn_sse_parser_with_guard(
+        response,
+        credits_guard,
+        move |event_type, data, mut guard| {
+            let chunks = parse_sse_event(event_type, data, &mut state);
+            if let Some(guard) = guard.as_deref_mut() {
+                for chunk in &chunks {
+                    match chunk {
+                        Ok(ProviderChunk::Usage(u)) if u.billed_cost_usd.is_some() => {
+                            guard.mark_usage(u.input_tokens, u.output_tokens);
+                        }
+                        Ok(ProviderChunk::Done { usage, .. })
+                            if usage.billed_cost_usd.is_some() =>
+                        {
+                            guard.mark_usage(usage.input_tokens, usage.output_tokens);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            chunks
+        },
+    )
     .await;
     Ok(adapt_provider_stream(model, provider_rx))
 }

@@ -132,6 +132,7 @@ pub fn attachment_extension(filename: Option<&str>, mime_type: Option<&str>) -> 
                 | "image/webp"
                 | "image/heic"
                 | "image/heif"
+                | "image/tiff"
                 | "video/mp4"
                 | "video/quicktime"
                 | "video/webm"
@@ -166,6 +167,7 @@ fn mime_extension(mime_type: &str) -> String {
         "image/jpeg" => "jpg".to_string(),
         "image/gif" => "gif".to_string(),
         "image/webp" => "webp".to_string(),
+        "image/tiff" => "tiff".to_string(),
         "image/svg+xml" => "svg".to_string(),
         "video/x-msvideo" => "avi".to_string(),
         "video/quicktime" => "mov".to_string(),

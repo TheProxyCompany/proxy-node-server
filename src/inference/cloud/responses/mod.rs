@@ -59,7 +59,7 @@ pub async fn stream(
     }
     let response = request_builder.json(&body).send().await?;
 
-    finish_responses_stream(response, credential_provider_label, &request).await
+    finish_responses_stream(response, credential_provider_label, &request, None).await
 }
 
 pub async fn stream_proxy_credits(
@@ -68,14 +68,15 @@ pub async fn stream_proxy_credits(
     request: InferenceRequest,
 ) -> Result<InferenceStream, InferenceError> {
     let body = build_request(&request);
-    let response = signer.post_json(http, "/v1/responses", &[], &body).await?;
-    finish_responses_stream(response, "proxy-credits", &request).await
+    let (request_id, response) = signer.post_json(http, "/v1/responses", &[], &body).await?;
+    finish_responses_stream(response, "proxy-credits", &request, Some(&request_id)).await
 }
 
 async fn finish_responses_stream(
     response: reqwest::Response,
     credential_provider_label: &str,
     request: &InferenceRequest,
+    credits_request_id: Option<&str>,
 ) -> Result<InferenceStream, InferenceError> {
     let status = response.status();
     if !status.is_success() {
@@ -87,37 +88,81 @@ async fn finish_responses_stream(
         ));
     }
 
+    let credits_guard = credits_request_id.map(|id| {
+        crate::inference::cloud::ProxyCreditsStreamGuard::arm(
+            request.seat_participant.as_deref(),
+            id,
+        )
+    });
     let mut sequence_number = 0u64;
     let metadata = InferenceStreamMetadataHandle::default();
     let parser_metadata = metadata.clone();
     if request.native_responses.is_some() {
-        let events_rx = spawn_sse_parser(response, move |kind, data| {
-            if data.is_empty() {
-                return vec![];
-            }
-            let mut events =
-                parse_sse_event(kind, data, &mut sequence_number, &parser_metadata).into_iter();
-            let event = match events.next().transpose() {
-                Ok(e) => e,
-                Err(e) => return vec![Err(e)],
-            };
-            let mut frames = vec![Ok(ResponseFrame {
-                event,
-                wire: Some((kind.to_string(), data.to_string())),
-            })];
-            frames.extend(events.map(|event| event.map(Into::into)));
-            frames
-        })
+        let events_rx = crate::inference::cloud::spawn_sse_parser_with_guard(
+            response,
+            credits_guard,
+            move |kind, data, mut guard| {
+                if data.is_empty() {
+                    return vec![];
+                }
+                let mut events =
+                    parse_sse_event(kind, data, &mut sequence_number, &parser_metadata).into_iter();
+                let event = match events.next().transpose() {
+                    Ok(e) => e,
+                    Err(e) => return vec![Err(e)],
+                };
+                if let (Some(guard), Some(ev)) = (guard.as_deref_mut(), event.as_ref()) {
+                    observe_responses_event_guard(guard, ev);
+                }
+                let mut frames = vec![Ok(ResponseFrame {
+                    event,
+                    wire: Some((kind.to_string(), data.to_string())),
+                })];
+                for next in events {
+                    if let (Some(guard), Ok(ev)) = (guard.as_deref_mut(), next.as_ref()) {
+                        observe_responses_event_guard(guard, ev);
+                    }
+                    frames.push(next.map(Into::into));
+                }
+                frames
+            },
+        )
         .await;
         return Ok(InferenceStream::from_responses(events_rx, metadata));
     }
-    let events_rx = spawn_sse_parser(response, move |event_type, data| {
-        parse_sse_event(event_type, data, &mut sequence_number, &parser_metadata)
-    })
+    let events_rx = crate::inference::cloud::spawn_sse_parser_with_guard(
+        response,
+        credits_guard,
+        move |event_type, data, mut guard| {
+            let events = parse_sse_event(event_type, data, &mut sequence_number, &parser_metadata);
+            if let Some(guard) = guard.as_deref_mut() {
+                for ev in events.iter().flatten() {
+                    observe_responses_event_guard(guard, ev);
+                }
+            }
+            events
+        },
+    )
     .await;
     Ok(InferenceStream::from_channel_with_metadata(
         events_rx, metadata,
     ))
+}
+
+fn observe_responses_event_guard(
+    guard: &mut crate::inference::cloud::ProxyCreditsStreamGuard,
+    event: &ResponseEvent,
+) {
+    let usage = match event {
+        ResponseEvent::ResponseCompleted(p) => p.response.usage.as_ref(),
+        ResponseEvent::ResponseIncomplete(p) => p.response.usage.as_ref(),
+        ResponseEvent::ResponseFailed(p) => p.response.usage.as_ref(),
+        ResponseEvent::Error(p) => p.usage.as_ref(),
+        _ => None,
+    };
+    if let Some(u) = usage.filter(|u| u.billed_cost_usd.is_some()) {
+        guard.mark_usage(u64::from(u.input_tokens), u64::from(u.output_tokens));
+    }
 }
 
 /// Render messages into Responses API input items.

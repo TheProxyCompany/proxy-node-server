@@ -34,13 +34,105 @@ use uuid::Uuid;
 
 use super::stream::{InferenceStreamMetadataHandle, TurnUsageExtras};
 
-/// Parse SSE lines from a streaming response.
+pub struct ProxyCreditsStreamGuard {
+    request_id: String,
+    seat_token: Option<String>,
+    origin_turn: Option<String>,
+    usage_observed: bool,
+    eof_reached: bool,
+    read_error: bool,
+}
+
+impl ProxyCreditsStreamGuard {
+    pub fn arm(seat_participant: Option<&str>, request_id: &str) -> Self {
+        let seat_token = seat_participant.map(crate::inference::seat_usage::seat_token);
+        let origin_turn =
+            seat_participant.and_then(crate::inference::seat_usage::current_active_turn);
+        crate::inference::seat_usage::record_credits_observation_with_turn(
+            seat_token.as_deref(),
+            request_id,
+            origin_turn.as_deref(),
+            crate::inference::seat_usage::CreditsStreamObservation::InFlight,
+        );
+        Self {
+            request_id: request_id.to_owned(),
+            seat_token,
+            origin_turn,
+            usage_observed: false,
+            eof_reached: false,
+            read_error: false,
+        }
+    }
+
+    pub fn mark_usage(&mut self, input_tokens: u64, output_tokens: u64) {
+        self.usage_observed = true;
+        crate::inference::seat_usage::record_credits_observation_with_turn(
+            self.seat_token.as_deref(),
+            &self.request_id,
+            self.origin_turn.as_deref(),
+            crate::inference::seat_usage::CreditsStreamObservation::UsageObserved {
+                input_tokens,
+                output_tokens,
+            },
+        );
+    }
+
+    pub fn mark_eof(&mut self) {
+        self.eof_reached = true;
+    }
+
+    pub fn mark_read_error(&mut self) {
+        self.read_error = true;
+    }
+}
+
+impl Drop for ProxyCreditsStreamGuard {
+    fn drop(&mut self) {
+        if self.usage_observed {
+            return;
+        }
+        let final_obs = if self.read_error {
+            crate::inference::seat_usage::CreditsStreamObservation::StreamReadError {
+                output_chars: 0,
+            }
+        } else if self.eof_reached {
+            crate::inference::seat_usage::CreditsStreamObservation::EndedWithoutUsage {
+                output_chars: 0,
+            }
+        } else {
+            crate::inference::seat_usage::CreditsStreamObservation::CancelledByClient {
+                output_chars: 0,
+            }
+        };
+        crate::inference::seat_usage::record_credits_observation_with_turn(
+            self.seat_token.as_deref(),
+            &self.request_id,
+            self.origin_turn.as_deref(),
+            final_obs,
+        );
+    }
+}
+
 pub async fn spawn_sse_parser<F, T>(
     response: Response,
     mut parser: F,
 ) -> mpsc::UnboundedReceiver<Result<T, InferenceError>>
 where
     F: FnMut(&str, &str) -> Vec<Result<T, InferenceError>> + Send + 'static,
+    T: Send + 'static,
+{
+    spawn_sse_parser_with_guard(response, None, move |event, data, _| parser(event, data)).await
+}
+
+pub async fn spawn_sse_parser_with_guard<F, T>(
+    response: Response,
+    mut credits_guard: Option<ProxyCreditsStreamGuard>,
+    mut parser: F,
+) -> mpsc::UnboundedReceiver<Result<T, InferenceError>>
+where
+    F: FnMut(&str, &str, Option<&mut ProxyCreditsStreamGuard>) -> Vec<Result<T, InferenceError>>
+        + Send
+        + 'static,
     T: Send + 'static,
 {
     let (tx, rx) = mpsc::unbounded_channel();
@@ -57,7 +149,8 @@ where
 
         let mut dispatch_line = |line: &str,
                                  current_event_type: &mut Option<String>,
-                                 events_emitted: &mut usize|
+                                 events_emitted: &mut usize,
+                                 credits_guard: Option<&mut ProxyCreditsStreamGuard>|
          -> bool {
             if line.is_empty() {
                 *current_event_type = None;
@@ -67,7 +160,7 @@ where
                 *current_event_type = Some(event_data.trim().to_string());
             } else if let Some(data) = line.strip_prefix("data:") {
                 let event_type = current_event_type.as_deref().unwrap_or("");
-                for result in parser(event_type, data.trim_start()) {
+                for result in parser(event_type, data.trim_start(), credits_guard) {
                     *events_emitted += 1;
                     if tx.send(result).is_err() {
                         return false;
@@ -83,12 +176,20 @@ where
                 _ = tx.closed() => return,
                 chunk = stream.next() => match chunk {
                     Some(chunk) => chunk,
-                    None => break,
+                    None => {
+                        if let Some(guard) = credits_guard.as_mut() {
+                            guard.mark_eof();
+                        }
+                        break;
+                    },
                 },
             };
             let chunk = match chunk_result {
                 Ok(bytes) => bytes,
                 Err(e) => {
+                    if let Some(guard) = credits_guard.as_mut() {
+                        guard.mark_read_error();
+                    }
                     tracing::warn!(
                         status = status.as_u16(),
                         elapsed_ms = started_at.elapsed().as_millis() as u64,
@@ -106,7 +207,12 @@ where
             buffer.extend_from_slice(&chunk);
 
             while let Some(line) = take_complete_line(&mut buffer) {
-                if !dispatch_line(&line, &mut current_event_type, &mut events_emitted) {
+                if !dispatch_line(
+                    &line,
+                    &mut current_event_type,
+                    &mut events_emitted,
+                    credits_guard.as_mut(),
+                ) {
                     return;
                 }
             }
@@ -115,7 +221,12 @@ where
         if !buffer.is_empty() {
             let trailing = String::from_utf8_lossy(&buffer).trim().to_string();
             if !trailing.is_empty()
-                && !dispatch_line(&trailing, &mut current_event_type, &mut events_emitted)
+                && !dispatch_line(
+                    &trailing,
+                    &mut current_event_type,
+                    &mut events_emitted,
+                    credits_guard.as_mut(),
+                )
             {
                 return;
             }
@@ -156,6 +267,7 @@ pub enum ProviderFinishReason {
 #[derive(Clone, Debug)]
 pub enum ProviderChunk {
     Started,
+    Usage(ProviderUsage),
     TextDelta(String),
     ReasoningDelta(String),
     ReasoningStart(Value),
@@ -185,6 +297,8 @@ pub enum ProviderChunk {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProviderUsage {
+    pub billed_cost_usd: Option<f64>,
+    pub request_id: Option<String>,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub total_tokens: Option<u64>,

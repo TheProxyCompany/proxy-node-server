@@ -119,6 +119,8 @@ pub struct InferenceRequest {
     /// Number of top log probabilities to return
     #[serde(skip_serializing_if = "Option::is_none")]
     pub top_logprobs: Option<i32>,
+    #[serde(skip)]
+    pub seat_participant: Option<String>,
 }
 
 pub fn is_default_image_input_mode(mode: &ImageInputMode) -> bool {
@@ -193,10 +195,9 @@ impl InferenceRequest {
                 } = block
                     && url.trim().starts_with("proxy://")
                 {
-                    return Err(format!(
-                        "Unresolved internal content reference `{}`: backing file is missing or unreadable in the active Proxy content directory",
-                        url.trim()
-                    ));
+                    return Err(
+                        crate::inference::content_cache::unresolved_internal_media_error(url),
+                    );
                 }
             }
         }
@@ -235,6 +236,7 @@ impl InferenceRequest {
             reasoning_effort: None,
             task_name: None,
             top_logprobs: None,
+            seat_participant: None,
         }
     }
 

@@ -72,8 +72,20 @@ pub struct OutputTokensDetails {
     pub reasoning_tokens: u32,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ResponseUsage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billed_cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(
+        default,
+        rename = "cost",
+        alias = "cost_usd",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cost_usd: Option<f64>,
     pub input_tokens: u32,
     /// All generated tokens; output_tokens_details.reasoning_tokens is a subset.
     pub output_tokens: u32,
@@ -381,10 +393,12 @@ pub struct StreamErrorDetail {
     pub error_type: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StreamErrorEvent {
     pub sequence_number: u64,
     pub error: StreamErrorDetail,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<ResponseUsage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

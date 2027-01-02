@@ -80,7 +80,7 @@ pub async fn stream(
 pub async fn stream_response(response: reqwest::Response, model: String) -> InferenceStream {
     let gemini = is_gemini_model(&model);
     let anthropic = anthropic_reasoning::is_anthropic_model(&model);
-    stream_response_with_flags(response, model, gemini, anthropic).await
+    stream_response_with_flags(response, model, gemini, anthropic, None).await
 }
 
 pub async fn stream_response_for_model(
@@ -94,7 +94,17 @@ pub async fn stream_response_for_model(
             .is_some_and(|p| p.eq_ignore_ascii_case("google") || p.eq_ignore_ascii_case("gemini"))
         || is_gemini_model(&model.name);
     let anthropic = anthropic_reasoning::is_anthropic_model_id(model);
-    stream_response_with_flags(response, model.name.clone(), gemini, anthropic).await
+    stream_response_with_flags(response, model.name.clone(), gemini, anthropic, None).await
+}
+
+pub async fn stream_response_with_guard(
+    response: reqwest::Response,
+    model: String,
+    credits_guard: Option<crate::inference::cloud::ProxyCreditsStreamGuard>,
+) -> InferenceStream {
+    let gemini = is_gemini_model(&model);
+    let anthropic = anthropic_reasoning::is_anthropic_model(&model);
+    stream_response_with_flags(response, model, gemini, anthropic, credits_guard).await
 }
 
 async fn stream_response_with_flags(
@@ -102,6 +112,7 @@ async fn stream_response_with_flags(
     model: String,
     gemini: bool,
     anthropic: bool,
+    credits_guard: Option<crate::inference::cloud::ProxyCreditsStreamGuard>,
 ) -> InferenceStream {
     let mut parse_state = StreamParseState {
         started: false,
@@ -109,9 +120,29 @@ async fn stream_response_with_flags(
         anthropic,
         ..Default::default()
     };
-    let provider_rx = spawn_sse_parser(response, move |event_type, data| {
-        parse_sse_event_with_state(event_type, data, &mut parse_state)
-    })
+    let provider_rx = crate::inference::cloud::spawn_sse_parser_with_guard(
+        response,
+        credits_guard,
+        move |event_type, data, mut guard| {
+            let chunks = parse_sse_event_with_state(event_type, data, &mut parse_state);
+            if let Some(guard) = guard.as_deref_mut() {
+                for chunk in &chunks {
+                    match chunk {
+                        Ok(ProviderChunk::Usage(u)) if u.billed_cost_usd.is_some() => {
+                            guard.mark_usage(u.input_tokens, u.output_tokens);
+                        }
+                        Ok(ProviderChunk::Done { usage, .. })
+                            if usage.billed_cost_usd.is_some() =>
+                        {
+                            guard.mark_usage(usage.input_tokens, usage.output_tokens);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            chunks
+        },
+    )
     .await;
     adapt_provider_stream(model, provider_rx)
 }

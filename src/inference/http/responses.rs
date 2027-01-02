@@ -189,11 +189,12 @@ pub(super) async fn handle_response_request(
         Err(response) => return response,
     };
 
-    let inference_request = match build_inference_request(&model, &request) {
+    let mut inference_request = match build_inference_request(&model, &request) {
         Ok(inference_request) => inference_request,
         Err(message) => return super::json_detail_response(StatusCode::BAD_REQUEST, message),
     };
 
+    inference_request.seat_participant = seat_req.participant().map(str::to_owned);
     state
         .backend
         .record_seat_wire_composition(seat_req.participant(), &inference_request);
@@ -303,6 +304,11 @@ pub(super) async fn handle_response_request(
                             usage: payload.response.usage.clone(),
                             error_message: wire_msg
                                 .unwrap_or_else(|| "Response failed".to_string()),
+                        });
+                    }
+                    Some(ResponseEvent::Error(payload)) if payload.usage.is_some() => {
+                        terminal = Some(TerminalAccounting::Failed {
+                            usage: payload.usage.clone(), error_message: payload.error.message.clone(),
                         });
                     }
                     Some(ResponseEvent::Error(payload)) => match &mut terminal {
