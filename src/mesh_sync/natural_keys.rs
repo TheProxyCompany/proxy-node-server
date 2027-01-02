@@ -53,7 +53,6 @@ const NATURAL_KEYS: &[NaturalKey] = &[
         id_references: &[
             ("loadout_skills", "loadout_id"),
             ("loadout_skillsets", "loadout_id"),
-            ("loadout_integrations", "loadout_id"),
             ("loadout_equipment_removals", "loadout_id"),
             ("thread_source_endpoints", "loadout_id"),
             ("conversation_participants", "loadout_id"),

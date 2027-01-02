@@ -270,13 +270,19 @@ fn reconcile_row_page(
                             && let Some(merged) =
                                 super::conversation_image::preserve_party(&live, &columns)
                         {
-                            let repaired = super::ProxyDbOp {
+                            let id = key_fields(key);
+                            let mut repaired = super::ProxyDbOp {
                                 table: table.into(),
-                                key: key_fields(key),
+                                key: id,
                                 mutation: super::Mutation::Upsert {
                                     columns: merged.clone(),
                                 },
                             };
+                            super::conversation_image::preserve_local_bearer(
+                                conn,
+                                &repaired.row_pk(),
+                                &mut repaired.mutation,
+                            )?;
                             crate::sqlite::rows::write_row(
                                 conn,
                                 &repaired,
