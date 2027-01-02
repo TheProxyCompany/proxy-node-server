@@ -10,6 +10,9 @@ use std::sync::Arc;
 pub struct CompactedWindow {
     pub items: Vec<Value>,
     pub usage: Option<ResponseUsage>,
+    pub model: Option<String>,
+    pub request_id: Option<String>,
+    pub billing_address: Option<String>,
 }
 
 /// Compact a conversation window through the OpenAI `/v1/responses/compact`
@@ -72,6 +75,7 @@ pub fn build_compact_request(model: &str, input: Vec<Value>, instructions: Optio
 /// echo as a compaction marker, which then became the next call's input. One
 /// party thread grew from 30 KB to 6 MB that way.
 pub fn parse_compact_window(body: Value) -> Result<CompactedWindow, InferenceError> {
+    let model = body.get("model").and_then(Value::as_str).map(str::to_owned);
     let (items, usage) = match body {
         Value::Array(items) => (Some(items), None),
         Value::Object(mut object) => {
@@ -88,5 +92,11 @@ pub fn parse_compact_window(body: Value) -> Result<CompactedWindow, InferenceErr
     let items = items.ok_or_else(|| {
         InferenceError::StreamParse("Compact response carried no item list".to_string())
     })?;
-    Ok(CompactedWindow { items, usage })
+    Ok(CompactedWindow {
+        items,
+        usage,
+        model,
+        request_id: None,
+        billing_address: None,
+    })
 }

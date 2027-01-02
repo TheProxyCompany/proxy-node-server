@@ -4,6 +4,15 @@ use rand_core::{OsRng, RngCore};
 const PROXY_CREDITS_USER_AGENT: &str = "Proxy/1.0 (proxy-credits)";
 const MAX_EDGE_RETRIES: u8 = 3;
 
+pub async fn post_raw_responses(
+    context: &RemoteOrchardContext<impl crate::mesh_sync::host::MeshPoolHost>,
+    http: &Client,
+    request_id: &str,
+    body: Vec<u8>,
+) -> Result<(reqwest::Response, String), InferenceError> {
+    post_raw_responses_with_sink(context, http, request_id, body, &PaidAttemptSink::default()).await
+}
+
 pub async fn request_raw(
     context: &RemoteOrchardContext<impl crate::mesh_sync::host::MeshPoolHost>,
     http: &Client,
@@ -30,8 +39,29 @@ pub async fn post_raw_responses_at_origin(
     origin: &str,
     request_id: &str,
     body: Vec<u8>,
-) -> Result<reqwest::Response, InferenceError> {
-    send_signed_response(
+) -> Result<(reqwest::Response, String), InferenceError> {
+    post_raw_responses_at_origin_with_sink(
+        context,
+        http,
+        origin,
+        request_id,
+        body,
+        &PaidAttemptSink::default(),
+    )
+    .await
+}
+
+pub async fn post_raw_responses_at_origin_with_sink(
+    context: &RemoteOrchardContext<impl crate::mesh_sync::host::MeshPoolHost>,
+    http: &Client,
+    origin: &str,
+    request_id: &str,
+    body: Vec<u8>,
+    sink: &PaidAttemptSink,
+) -> Result<(reqwest::Response, String), InferenceError> {
+    let identity = resolve_billing_identity(context).await?;
+    sink.record(request_id, &identity.username);
+    let response = send_signed_response(
         http,
         &ProxyCreditsSigner::new(context, origin),
         reqwest::Method::POST,
@@ -41,7 +71,8 @@ pub async fn post_raw_responses_at_origin(
         request_id,
         body,
     )
-    .await
+    .await?;
+    Ok((response, identity.username.to_ascii_lowercase()))
 }
 
 pub async fn request_raw_at_origin(
@@ -246,6 +277,7 @@ pub(super) async fn compact_signed(
     model: &str,
     input: Vec<Value>,
     instructions: Option<&str>,
+    sink: &PaidAttemptSink,
 ) -> Result<super::responses::CompactedWindow, InferenceError> {
     let request_id = uuid::Uuid::new_v4().to_string();
     let mut payload = json!({
@@ -255,6 +287,8 @@ pub(super) async fn compact_signed(
     if let Some(instructions) = instructions {
         payload["instructions"] = json!(instructions);
     }
+    let identity = signer.billing_identity().await?;
+    sink.record(&request_id, &identity.username);
     let response = send_signed_bytes(
         http,
         signer,
@@ -268,7 +302,10 @@ pub(super) async fn compact_signed(
     let body: Value = response.json().await.map_err(|e| {
         InferenceError::StreamParse(format!("Failed to parse compact response: {e}"))
     })?;
-    super::responses::parse_compact_window(body)
+    let mut window = super::responses::parse_compact_window(body)?;
+    window.request_id = Some(request_id);
+    window.billing_address = Some(identity.username.to_ascii_lowercase());
+    Ok(window)
 }
 
 fn retryable_admission_rejection(status: u16, body: &str) -> bool {

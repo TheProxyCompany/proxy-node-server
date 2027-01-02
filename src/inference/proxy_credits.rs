@@ -18,6 +18,10 @@ const ORIGIN: &str = "https://api.theproxycompany.com";
 const PATH: &str = "/v1/chat/completions";
 const COMPACT_PATH: &str = "/v1/responses/compact";
 
+#[path = "paid_attempt_sink.rs"]
+mod paid_attempt_sink;
+pub use paid_attempt_sink::PaidAttemptSink;
+
 #[path = "proxy_credits_models.rs"]
 mod models;
 pub use models::{
@@ -30,16 +34,28 @@ pub struct ProxyCreditsSigner {
     identity: crate::device_identity::DeviceIdentityHandle,
     origin: String,
     resolve: std::sync::Arc<dyn Fn() -> Result<ProxyBillingIdentity, InferenceError> + Send + Sync>,
+    last_request_id: std::sync::Mutex<Option<String>>,
+    sink: PaidAttemptSink,
 }
 
 impl ProxyCreditsSigner {
     fn new(context: &RemoteOrchardContext<impl MeshPoolHost>, origin: &str) -> Self {
+        Self::new_with_sink(context, origin, PaidAttemptSink::default())
+    }
+
+    fn new_with_sink(
+        context: &RemoteOrchardContext<impl MeshPoolHost>,
+        origin: &str,
+        sink: PaidAttemptSink,
+    ) -> Self {
         let pool = context.pool.clone();
         let key = hex::encode(context.identity.public_key_sec1());
         Self {
             identity: context.identity.clone(),
             origin: origin.to_owned(),
             resolve: std::sync::Arc::new(move || billing_identity(pool.as_ref(), &key)),
+            last_request_id: Default::default(),
+            sink,
         }
     }
 
@@ -59,6 +75,12 @@ impl ProxyCreditsSigner {
     ) -> Result<reqwest::Response, InferenceError> {
         let request_id = uuid::Uuid::new_v4().to_string();
         let body = serde_json::to_vec(payload)?;
+        let billing = self.billing_identity().await?;
+        self.sink.record(&request_id, &billing.username);
+        *self
+            .last_request_id
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(request_id.clone());
         send_signed_response(
             http,
             self,
@@ -137,16 +159,36 @@ pub async fn compact(
     input: Vec<Value>,
     instructions: Option<&str>,
 ) -> Result<super::cloud::responses::CompactedWindow, InferenceError> {
-    compact_at_origin(context, http, model, input, instructions, ORIGIN).await
+    compact_with_sink(
+        context,
+        http,
+        model,
+        input,
+        instructions,
+        &PaidAttemptSink::default(),
+    )
+    .await
 }
 
-async fn compact_at_origin(
+pub async fn compact_with_sink(
+    context: &RemoteOrchardContext<impl crate::mesh_sync::host::MeshPoolHost>,
+    http: &Client,
+    model: &str,
+    input: Vec<Value>,
+    instructions: Option<&str>,
+    sink: &PaidAttemptSink,
+) -> Result<responses::CompactedWindow, InferenceError> {
+    compact_at_origin_with_sink(context, http, model, input, instructions, ORIGIN, sink).await
+}
+
+pub async fn compact_at_origin_with_sink(
     context: &RemoteOrchardContext<impl crate::mesh_sync::host::MeshPoolHost>,
     http: &Client,
     model: &str,
     input: Vec<Value>,
     instructions: Option<&str>,
     origin: &str,
+    sink: &PaidAttemptSink,
 ) -> Result<super::cloud::responses::CompactedWindow, InferenceError> {
     compact_signed(
         http,
@@ -154,6 +196,7 @@ async fn compact_at_origin(
         model,
         input,
         instructions,
+        sink,
     )
     .await
 }
@@ -163,14 +206,33 @@ pub async fn stream(
     http: &Client,
     request: InferenceRequest,
 ) -> Result<InferenceStream, InferenceError> {
-    stream_at_origin(context, http, request, ORIGIN).await
+    stream_with_sink(context, http, request, &PaidAttemptSink::default()).await
+}
+
+pub async fn stream_with_sink(
+    context: &RemoteOrchardContext<impl crate::mesh_sync::host::MeshPoolHost>,
+    http: &Client,
+    request: InferenceRequest,
+    sink: &PaidAttemptSink,
+) -> Result<InferenceStream, InferenceError> {
+    stream_at_origin_with_sink(context, http, request, ORIGIN, sink).await
 }
 
 pub async fn stream_at_origin(
     context: &RemoteOrchardContext<impl crate::mesh_sync::host::MeshPoolHost>,
     http: &Client,
+    request: InferenceRequest,
+    origin: &str,
+) -> Result<InferenceStream, InferenceError> {
+    stream_at_origin_with_sink(context, http, request, origin, &PaidAttemptSink::default()).await
+}
+
+pub async fn stream_at_origin_with_sink(
+    context: &RemoteOrchardContext<impl crate::mesh_sync::host::MeshPoolHost>,
+    http: &Client,
     mut request: InferenceRequest,
     origin: &str,
+    sink: &PaidAttemptSink,
 ) -> Result<InferenceStream, InferenceError> {
     if request.n.is_some_and(|count| count != 1) {
         return Err(InferenceError::InvalidRequest(
@@ -182,9 +244,9 @@ pub async fn stream_at_origin(
     request.model.name = qualified;
     request.model.api_format = native_format;
 
-    let signer = ProxyCreditsSigner::new(context, origin);
+    let signer = ProxyCreditsSigner::new_with_sink(context, origin, sink.clone());
 
-    match native_format {
+    let stream = match native_format {
         ApiFormat::Messages => messages::stream_proxy_credits(http, &signer, request).await,
         ApiFormat::GenerateContent => {
             generate_content::stream_proxy_credits(http, &signer, request).await
@@ -205,7 +267,19 @@ pub async fn stream_at_origin(
             }
             Ok(chat_completions::stream_response(response, model).await)
         }
+    }?;
+    let last_request_id = signer
+        .last_request_id
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    if let Some(id) = last_request_id {
+        let username = signer.billing_identity().await?.username;
+        stream
+            .metadata_handle()
+            .set_billing_request(id, username.to_ascii_lowercase());
     }
+    Ok(stream)
 }
 
 fn billing_identity(
@@ -279,7 +353,10 @@ fn setup_required() -> InferenceError {
 #[path = "proxy_credits_http.rs"]
 pub mod http_transport;
 use http_transport::{compact_signed, send_signed_response};
-pub use http_transport::{request_raw, request_raw_at_origin};
+pub use http_transport::{
+    post_raw_responses, post_raw_responses_at_origin, post_raw_responses_at_origin_with_sink,
+    request_raw, request_raw_at_origin,
+};
 
 #[path = "proxy_credits_live.rs"]
 pub mod live;
@@ -290,21 +367,12 @@ pub use live::{
     live_session_websocket_request_at_origin, live_session_websocket_request_for_endpoint,
 };
 
-pub async fn post_raw_responses_at_origin(
-    context: &RemoteOrchardContext<impl crate::mesh_sync::host::MeshPoolHost>,
-    http: &Client,
-    origin: &str,
-    request_id: &str,
-    body: Vec<u8>,
-) -> Result<reqwest::Response, InferenceError> {
-    http_transport::post_raw_responses_at_origin(context, http, origin, request_id, body).await
-}
-
-pub async fn post_raw_responses(
+pub async fn post_raw_responses_with_sink(
     context: &RemoteOrchardContext<impl crate::mesh_sync::host::MeshPoolHost>,
     http: &Client,
     request_id: &str,
     body: Vec<u8>,
-) -> Result<reqwest::Response, InferenceError> {
-    http_transport::post_raw_responses_at_origin(context, http, ORIGIN, request_id, body).await
+    sink: &PaidAttemptSink,
+) -> Result<(reqwest::Response, String), InferenceError> {
+    post_raw_responses_at_origin_with_sink(context, http, ORIGIN, request_id, body, sink).await
 }
