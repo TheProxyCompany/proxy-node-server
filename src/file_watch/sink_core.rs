@@ -51,6 +51,13 @@ pub trait ImportSink: Send + Sync {
     fn party_missing(&self, _id: &str) -> bool {
         true
     }
+
+    /// True while the host is draining a mesh catch-up backlog. The watcher
+    /// then defers due targets and coalesces their scans into one pass after
+    /// the backlog settles instead of reimporting throughout the drain.
+    fn catchup_active(&self) -> bool {
+        false
+    }
 }
 
 pub const PAGE_MISSING_GRACE: Duration = Duration::from_secs(5);

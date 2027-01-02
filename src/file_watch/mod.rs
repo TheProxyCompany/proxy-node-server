@@ -108,6 +108,10 @@ pub(crate) const RETRY_BACKOFF: [Duration; 3] = [
 /// finish before detaching the task.
 pub(crate) const STOP_GRACE: Duration = Duration::from_secs(5);
 
+/// Recheck cadence for targets deferred while a mesh catch-up drain owns the
+/// writer. Deferred targets merge with new filesystem events until it ends.
+pub(crate) const CATCHUP_DEFER_INTERVAL: Duration = Duration::from_millis(500);
+
 /// What a filesystem event resolves to: the unit of targeted reimport.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum SyncTarget {
@@ -445,6 +449,19 @@ pub(crate) fn record_hash(key: PathBuf, hash: u64) {
 pub(crate) fn forget_hash(key: &Path) {
     if let Ok(mut map) = synced_hashes().lock() {
         map.remove(key);
+    }
+}
+
+/// Record `folder` as already imported at its current bytes. Replicated party
+/// materialization writes files straight from rows that are already in the
+/// database, so marking the folder here keeps the watcher from reimporting
+/// the same content and dirtying pages during a catch-up drain.
+pub fn record_party_folder_synced(folder: &Path) {
+    let key = folder
+        .canonicalize()
+        .unwrap_or_else(|_| folder.to_path_buf());
+    if let TargetHash::Ready(hash) = party_hash(folder) {
+        record_hash(key, hash);
     }
 }
 

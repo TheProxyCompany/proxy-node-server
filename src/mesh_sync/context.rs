@@ -1,7 +1,7 @@
 //! Process-wide mesh runtime state (`MeshContext`), candidate roster, and peer URL resolution.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -41,6 +41,10 @@ pub struct MeshContext {
     party_wake_conversations: Mutex<HashSet<String>>,
     pending_mesh_wake_claims: Mutex<HashMap<String, PendingMeshPartyWake>>,
     pub party_wakes_changed: Notify,
+    /// Number of live drains currently catching up on a peer backlog. While
+    /// non-zero, the host coalesces WAL checkpoints and file-sync scans so a
+    /// multi-page catch-up folds its WAL once instead of once per row batch.
+    catchup_drains: AtomicUsize,
 }
 
 #[derive(Debug, Clone)]
@@ -88,6 +92,7 @@ impl MeshContext {
             party_wake_conversations: Mutex::new(HashSet::new()),
             pending_mesh_wake_claims: Mutex::new(HashMap::new()),
             party_wakes_changed: Notify::new(),
+            catchup_drains: AtomicUsize::new(0),
         }
     }
 }
@@ -278,6 +283,35 @@ impl MeshContext {
         if !self.row_reconcile_requested.swap(true, Ordering::AcqRel) {
             self.row_reconcile_changed.notify_one();
         }
+    }
+
+    /// Enter mesh catch-up mode while a drain applies a multi-page backlog.
+    /// Host maintenance (WAL checkpoints, file-sync flushes) reads this signal
+    /// to coalesce its passes until the backlog settles.
+    pub fn begin_catchup(&self) {
+        self.catchup_drains.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Leave mesh catch-up mode. Saturates at zero so an unbalanced shutdown
+    /// path can never wrap the counter into a permanent catch-up state.
+    pub fn end_catchup(&self) {
+        let mut current = self.catchup_drains.load(Ordering::Acquire);
+        while current > 0 {
+            match self.catchup_drains.compare_exchange_weak(
+                current,
+                current - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    /// True while any mesh drain is applying a catch-up backlog.
+    pub fn is_catchup_active(&self) -> bool {
+        self.catchup_drains.load(Ordering::Acquire) > 0
     }
 
     pub fn take_row_reconcile_request(&self) -> bool {
