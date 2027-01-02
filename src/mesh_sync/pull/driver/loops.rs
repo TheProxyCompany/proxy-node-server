@@ -235,11 +235,13 @@ pub(crate) async fn peer_link_loop<
                 if applied > 0 {
                     mesh.kick_pages(PagesKick::Drain);
                     let materialize_pool = Arc::clone(&pool);
+                    let materialize_graph = graph.clone();
                     let outcome = tokio::task::spawn_blocking(move || {
                         let db = materialize_pool.get()?;
                         let data_root = db.data_dir().to_path_buf();
                         let policy = party_files::PartyAuthorPolicy::from_env();
                         let report = party_files::materialize(&db, &data_root, &policy);
+                        materialize_graph.after_party_files_materialize(&db, &data_root);
                         Ok::<Vec<String>, SqliteError>(report)
                     })
                     .await;

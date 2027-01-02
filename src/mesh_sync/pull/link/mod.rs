@@ -71,7 +71,7 @@ impl PeerLink {
         }
     }
 
-    pub(in crate::mesh_sync::pull) fn new_authenticated(
+    pub fn new_authenticated(
         source: HttpPullSource,
         base_url: Option<String>,
         peer: DeviceId,

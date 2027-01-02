@@ -280,10 +280,7 @@ pub fn fire_target_for_device(db: &impl MeshDbHost, spec: &str, party_id: &str) 
 
 /// True when `candidate_hex` matches either local identity surface: the active
 /// mesh signing key or any `devices` row flagged `is_local = 1`.
-pub(super) fn is_local_device_id(
-    db: &impl MeshDbHost,
-    candidate_hex: &str,
-) -> Result<bool, SqliteError> {
+pub fn is_local_device_id(db: &impl MeshDbHost, candidate_hex: &str) -> Result<bool, SqliteError> {
     if let Some(mesh) = db.mesh_context()
         && mesh
             .identity

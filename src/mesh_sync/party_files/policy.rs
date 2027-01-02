@@ -67,7 +67,7 @@ impl PartyAuthorPolicy {
         Ok(self.evaluate(db, author)? == AuthorVerdict::Allowed)
     }
 
-    pub(super) fn evaluate(
+    pub fn evaluate(
         &self,
         db: &impl MeshDbHost,
         author: &str,
@@ -115,7 +115,7 @@ impl PartyAuthorPolicy {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::mesh_sync) enum AuthorVerdict {
+pub enum AuthorVerdict {
     Allowed,
     DeniedPolicy,
     DeniedUnvouched,

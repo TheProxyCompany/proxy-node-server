@@ -15,7 +15,14 @@ pub const EXCLUDE_NONE: crate::OpId = crate::OpId::from_bytes([0; 32]);
 pub fn volatile_columns(table: &str) -> &'static [&'static str] {
     match table {
         "agents" => &["updated_at", "pending_update"],
-        "agent_loadouts" | "skillsets" | "party_files" | "widget_files" | "app_config" => {
+        "agent_loadouts" => &[
+            "updated_at",
+            "working_directory",
+            "harness_overrides",
+            "device_id",
+            "harness_id",
+        ],
+        "agent_files" | "skillsets" | "party_files" | "widget_files" | "app_config" => {
             &["updated_at"]
         }
         "harnesses" => &["configured_binary_path", "updated_at"],
@@ -30,6 +37,12 @@ pub fn volatile_columns(table: &str) -> &'static [&'static str] {
 /// mesh or overwritten by incoming peer ops.
 pub fn device_local_columns(table: &str) -> &'static [&'static str] {
     match table {
+        "agent_loadouts" => &[
+            "working_directory",
+            "harness_overrides",
+            "device_id",
+            "harness_id",
+        ],
         "harnesses" => &["configured_binary_path"],
         _ => &[],
     }
