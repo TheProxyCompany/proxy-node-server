@@ -12,7 +12,10 @@ pub mod store;
 mod tests;
 
 pub use mime::{ParsedMimeMessage, build_raw_rfc5322, parse_raw_rfc5322};
-pub use router::{OutboundMailer, mail_router, webmail_router};
+pub use router::{
+    EdgeMailDeliverySecretSource, OutboundMailer, mail_router, mail_router_with_edge_secret,
+    webmail_router,
+};
 pub use store::{FileMailStore, MailMessagePatch, MailStore, MemoryMailStore};
 
 use serde::{Deserialize, Serialize};
@@ -92,6 +95,13 @@ pub struct MailDraft {
 
 /// Inbound email delivery payload posted by the `.proxy.ing` edge email worker
 /// (`POST /client/v1/proxy-ing/mail/inbound` or `POST /v1/mail/inbound`).
+///
+/// The worker signs every delivery with an HMAC-SHA256 over the version, a unix
+/// timestamp, the recipient mailbox and the raw JSON body, and this origin
+/// verifies it before storing anything. The canonical string and the header
+/// names are defined once in `proxy-web-services`,
+/// `cloudflare/workers/_shared/edge-mail-signature.ts`, and mirrored in
+/// [`crate::net::gate::edge_mail_delivery_canonical`]. Change one, change both.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct InboundEmailPayload {
     #[serde(default)]
