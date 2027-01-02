@@ -46,22 +46,40 @@ pub fn list_worktrees(project_root: &Path) -> Result<Vec<WorktreeEntry>, String>
 
 pub fn remove_worktree(project_root: &Path, worktree_path: &Path) -> Result<(), String> {
     git_quiet(worktree_path, &["fsmonitor--daemon", "stop"]);
-    git(
-        project_root,
-        &[
-            "worktree",
-            "remove",
-            "--force",
-            "--",
-            worktree_path.to_str().ok_or("invalid worktree path")?,
-        ],
-    )?;
+    let registered = list_worktrees(project_root)?
+        .iter()
+        .any(|tree| same_path(&tree.path, worktree_path));
+    if registered {
+        git(
+            project_root,
+            &[
+                "worktree",
+                "remove",
+                "--force",
+                "--",
+                worktree_path.to_str().ok_or("invalid worktree path")?,
+            ],
+        )?;
+    } else {
+        git_quiet(project_root, &["worktree", "prune", "--expire", "now"]);
+        if worktree_path.exists() {
+            std::fs::remove_dir_all(worktree_path)
+                .map_err(|error| format!("remove {}: {error}", worktree_path.display()))?;
+        }
+    }
     if let Some(parent) = worktree_path.parent()
         && parent != project_root
     {
         let _ = std::fs::remove_dir_all(parent);
     }
     Ok(())
+}
+
+fn same_path(left: &Path, right: &Path) -> bool {
+    match (left.canonicalize(), right.canonicalize()) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => left == right,
+    }
 }
 
 pub fn free_disk_gb(path: &Path) -> Option<f64> {
