@@ -261,7 +261,7 @@ pub fn classify_pull_request_error(message: &str) -> StatusCode {
 }
 
 /// Verify a signed pull request envelope against `socket`'s key lookup,
-/// peer trust check, and coverage priming gate.
+/// coverage priming gate, and peer trust check.
 pub fn authenticate_pull_request<S: MeshPullSocket + ?Sized>(
     socket: &S,
     bytes: &[u8],
@@ -284,22 +284,22 @@ pub fn authenticate_pull_request<S: MeshPullSocket + ?Sized>(
         (classify_pull_request_error(&message), message)
     })?;
 
-    match socket.is_peer_trusted(&peer) {
-        Ok(true) => {}
-        Ok(false) => {
-            return Err((
-                StatusCode::FORBIDDEN,
-                "Pull requester is not a trusted device".to_string(),
-            ));
-        }
-        Err(error) => return Err((StatusCode::INTERNAL_SERVER_ERROR, error.to_string())),
-    }
     match socket.is_coverage_primed() {
         Ok(true) => {}
         Ok(false) => {
             return Err((
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Origin coverage is still priming".to_string(),
+            ));
+        }
+        Err(error) => return Err((StatusCode::INTERNAL_SERVER_ERROR, error.to_string())),
+    }
+    match socket.is_peer_trusted(&peer) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Pull requester is not a trusted device".to_string(),
             ));
         }
         Err(error) => return Err((StatusCode::INTERNAL_SERVER_ERROR, error.to_string())),
@@ -381,12 +381,12 @@ pub fn pull_router<H: PullHandler>(handler: H) -> axum::Router {
                         );
                     }
                 };
-                match verify_handler.is_peer_trusted(&peer) {
+                match verify_handler.is_coverage_primed() {
                     Ok(true) => {}
                     Ok(false) => {
                         return Err((
-                            StatusCode::FORBIDDEN,
-                            "Pull requester is not a trusted device",
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "Origin coverage is still priming",
                         )
                             .into_response());
                     }
@@ -394,12 +394,12 @@ pub fn pull_router<H: PullHandler>(handler: H) -> axum::Router {
                         return Err((StatusCode::INTERNAL_SERVER_ERROR, message).into_response());
                     }
                 }
-                match verify_handler.is_coverage_primed() {
+                match verify_handler.is_peer_trusted(&peer) {
                     Ok(true) => {}
                     Ok(false) => {
                         return Err((
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            "Origin coverage is still priming",
+                            StatusCode::FORBIDDEN,
+                            "Pull requester is not a trusted device",
                         )
                             .into_response());
                     }
