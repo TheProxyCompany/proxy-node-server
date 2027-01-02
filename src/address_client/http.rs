@@ -299,7 +299,8 @@ pub async fn revoke(base_url: &str, token: &str) -> Result<(), ClientError> {
 
 mod messages;
 pub use messages::{
-    PassiveMessageRequest, ThreadCreateRequest, create_thread, send_message, send_passive_message,
+    MessageRequest, PassiveMessageRequest, ThreadCreateRequest, create_thread, send_message,
+    send_passive_message,
 };
 
 pub async fn queue_idle(base_url: &str, token: &str, thread_id: &str) -> Result<bool, ClientError> {

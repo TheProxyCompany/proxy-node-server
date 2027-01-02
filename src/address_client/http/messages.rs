@@ -5,6 +5,7 @@ pub struct ThreadCreateRequest<'a> {
     pub party_title: &'a str,
     pub agent: &'a str,
     pub message: &'a str,
+    pub party_prompt: Option<&'a Value>,
     pub attachments: &'a [RemoteAttachment],
     pub part_roles: &'a [&'a str],
     pub seat_avatars: &'a [RemoteSeatAvatar],
@@ -16,6 +17,10 @@ pub struct PassiveMessageRequest<'a> {
     pub role: &'a str,
     pub content: &'a str,
     pub attachments: &'a [RemoteAttachment],
+    pub agent_id: Option<&'a str>,
+    pub author_kind: Option<&'a str>,
+    pub seat_avatars: &'a [RemoteSeatAvatar],
+    pub party_prompt: Option<&'a Value>,
     pub sender_address: Option<&'a str>,
     pub party_message_id: Option<&'a str>,
 }
@@ -46,6 +51,9 @@ pub async fn create_thread(
         "message": req.message,
         "worksite": "none",
     });
+    if let Some(prompt) = req.party_prompt {
+        payload["party_prompt"] = prompt.clone();
+    }
     attach_part_roles(&mut payload, req.part_roles);
     if !req.attachments.is_empty() {
         payload["attachments"] = attachments_payload(req.attachments);
@@ -65,29 +73,36 @@ pub async fn create_thread(
         .ok_or_else(|| ClientError::Transport("the new thread has no id".into()))
 }
 
-#[allow(clippy::too_many_arguments)]
+pub struct MessageRequest<'a> {
+    pub thread_id: &'a str,
+    pub content: &'a str,
+    pub party_title: Option<&'a str>,
+    pub party_prompt: Option<&'a Value>,
+    pub attachments: &'a [RemoteAttachment],
+    pub seat_avatars: &'a [RemoteSeatAvatar],
+    pub part_roles: &'a [&'a str],
+}
+
 pub async fn send_message(
     base_url: &str,
     token: &str,
-    thread_id: &str,
-    content: &str,
-    party_title: Option<&str>,
-    attachments: &[RemoteAttachment],
-    part_roles: &[&str],
-    seat_avatars: &[RemoteSeatAvatar],
+    req: MessageRequest<'_>,
 ) -> Result<(), ClientError> {
-    let mut payload = json!({"content": content});
-    attach_part_roles(&mut payload, part_roles);
-    if !attachments.is_empty() {
-        payload["attachments"] = attachments_payload(attachments);
+    let mut payload = json!({"content": req.content});
+    attach_part_roles(&mut payload, req.part_roles);
+    if !req.attachments.is_empty() {
+        payload["attachments"] = attachments_payload(req.attachments);
     }
-    if let Some(title) = party_title {
+    if let Some(title) = req.party_title {
         payload["party_title"] = json!(title);
     }
-    if !seat_avatars.is_empty() {
-        payload["seat_avatars"] = seat_avatars_payload(seat_avatars);
+    if !req.seat_avatars.is_empty() {
+        payload["seat_avatars"] = seat_avatars_payload(req.seat_avatars);
     }
-    post_message(base_url, token, thread_id, &payload).await
+    if let Some(prompt) = req.party_prompt {
+        payload["party_prompt"] = prompt.clone();
+    }
+    post_message(base_url, token, req.thread_id, &payload).await
 }
 
 pub async fn send_passive_message(
@@ -101,7 +116,18 @@ pub async fn send_passive_message(
         "author_display_name": req.author_display_name,
         "role": req.role,
     });
-    if req.role.eq_ignore_ascii_case("assistant") || req.role.eq_ignore_ascii_case("agent") {
+    if !req.seat_avatars.is_empty() {
+        payload["seat_avatars"] = seat_avatars_payload(req.seat_avatars);
+    }
+    if let Some(prompt) = req.party_prompt {
+        payload["party_prompt"] = prompt.clone();
+    }
+    if let Some(id) = req.agent_id {
+        payload["agent_id"] = json!(id);
+    }
+    if let Some(kind) = req.author_kind {
+        payload["author_kind"] = json!(kind);
+    } else if req.role.eq_ignore_ascii_case("assistant") || req.role.eq_ignore_ascii_case("agent") {
         payload["author_kind"] = json!("agent");
     }
     if let Some(addr) = req.sender_address.map(str::trim).filter(|s| !s.is_empty()) {
