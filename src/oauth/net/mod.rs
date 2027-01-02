@@ -1,28 +1,33 @@
 //! The OAuth routes (feature `pull-http`): [`router`] mounted under `/oauth`,
 //! and [`well_known_router`] mounted under `/.well-known`.
 
+mod page;
 #[cfg(test)]
 mod tests;
+mod tokens;
+mod well_known;
 
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Router;
-use axum::extract::{Form, Path, Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use serde::Serialize;
 
-use crate::identity::DeviceIdentity;
-
 use super::cimd::{CIMD_CACHE_TTL_SECS, fetch_cimd, is_cimd_client_id};
-use super::oidc::{jwks, openid_configuration, userinfo as build_userinfo};
 use super::{
     AuthorizeRequest, Consent, Progress, Refusal, Registered, Registration, Server, Store,
-    TokenRequest, family_words, insufficient_scope, redirect_origin, resource_metadata,
-    scope_families, scope_has_openid, scope_oidc, server_metadata, www_authenticate,
+    redirect_origin,
 };
+
+pub use page::scope_words;
+pub use well_known::{well_known_router, well_known_router_with_signer};
+
+use page::{page, waiting_page};
+use tokens::{revoke, token, userinfo};
 
 const SOURCE_HEADER: &str = "cf-connecting-ip";
 
@@ -46,10 +51,10 @@ pub fn silent() -> Audit {
     Arc::new(|_| {})
 }
 
-struct At<S: Store, C: Consent> {
-    server: Arc<Server<S, C>>,
-    issuer: Issuer,
-    audit: Audit,
+pub(super) struct At<S: Store, C: Consent> {
+    pub(super) server: Arc<Server<S, C>>,
+    pub(super) issuer: Issuer,
+    pub(super) audit: Audit,
 }
 
 impl<S: Store, C: Consent> Clone for At<S, C> {
@@ -104,46 +109,7 @@ fn slowed(window_secs: u64, description: &str) -> Response {
     response
 }
 
-#[derive(Clone)]
-struct WellKnownState {
-    issuer: Issuer,
-    signer: Option<Arc<DeviceIdentity>>,
-}
-
-/// `/oauth-authorization-server`, `/oauth-protected-resource`,
-/// `/openid-configuration`, and `/jwks.json`: mount under `/.well-known`.
-pub fn well_known_router(issuer: Issuer) -> Router {
-    well_known_router_with_signer(issuer, None)
-}
-
-/// [`well_known_router`] with an explicit [`DeviceIdentity`] signer so
-/// `/.well-known/jwks.json` publishes the node's P-256 ES256 verification key.
-pub fn well_known_router_with_signer(
-    issuer: Issuer,
-    signer: Option<Arc<DeviceIdentity>>,
-) -> Router {
-    Router::new()
-        .route(
-            "/oauth-authorization-server",
-            get(authorization_server_metadata).options(preflight),
-        )
-        .route(
-            "/oauth-protected-resource",
-            get(protected_resource_metadata).options(preflight),
-        )
-        .route(
-            "/oauth-protected-resource/{*rest}",
-            get(protected_resource_metadata).options(preflight),
-        )
-        .route(
-            "/openid-configuration",
-            get(openid_configuration_metadata).options(preflight),
-        )
-        .route("/jwks.json", get(jwks_metadata).options(preflight))
-        .with_state(WellKnownState { issuer, signer })
-}
-
-fn address(issuer: &Issuer) -> Result<String, Box<Response>> {
+pub(super) fn address(issuer: &Issuer) -> Result<String, Box<Response>> {
     issuer()
         .map(|issuer| issuer.trim_end_matches('/').to_string())
         .filter(|issuer| !issuer.is_empty())
@@ -155,7 +121,7 @@ fn address(issuer: &Issuer) -> Result<String, Box<Response>> {
         })
 }
 
-fn cors(mut response: Response) -> Response {
+pub(super) fn cors(mut response: Response) -> Response {
     let headers = response.headers_mut();
     headers.insert(
         "access-control-allow-origin",
@@ -174,7 +140,7 @@ fn cors(mut response: Response) -> Response {
     response
 }
 
-fn json<T: Serialize>(status: StatusCode, body: &T) -> Response {
+pub(super) fn json<T: Serialize>(status: StatusCode, body: &T) -> Response {
     let bytes = serde_json::to_vec(body).unwrap_or_default();
     cors(
         (
@@ -189,43 +155,18 @@ fn json<T: Serialize>(status: StatusCode, body: &T) -> Response {
     )
 }
 
-async fn preflight() -> Response {
+pub(super) async fn preflight() -> Response {
     cors(StatusCode::NO_CONTENT.into_response())
 }
 
-async fn authorization_server_metadata(State(state): State<WellKnownState>) -> Response {
-    match address(&state.issuer) {
-        Ok(issuer) => json(StatusCode::OK, &server_metadata(&issuer)),
-        Err(response) => *response,
-    }
-}
-
-async fn protected_resource_metadata(State(state): State<WellKnownState>) -> Response {
-    match address(&state.issuer) {
-        Ok(issuer) => json(StatusCode::OK, &resource_metadata(&issuer)),
-        Err(response) => *response,
-    }
-}
-
-async fn openid_configuration_metadata(State(state): State<WellKnownState>) -> Response {
-    match address(&state.issuer) {
-        Ok(issuer) => json(StatusCode::OK, &openid_configuration(&issuer)),
-        Err(response) => *response,
-    }
-}
-
-async fn jwks_metadata(State(state): State<WellKnownState>) -> Response {
-    json(StatusCode::OK, &jwks(state.signer.as_deref()))
-}
-
-fn failed(error: super::OAuthError) -> Response {
+pub(super) fn failed(error: super::OAuthError) -> Response {
     json(
         StatusCode::INTERNAL_SERVER_ERROR,
         &serde_json::json!({ "error": "server_error", "error_description": error.to_string() }),
     )
 }
 
-async fn blocking<S, C, T>(
+pub(super) async fn blocking<S, C, T>(
     server: Arc<Server<S, C>>,
     run: impl FnOnce(&Server<S, C>) -> T + Send + 'static,
 ) -> Result<T, Box<Response>>
@@ -508,266 +449,4 @@ where
         Ok(Err(error)) => failed(error),
         Err(response) => *response,
     }
-}
-
-async fn token<S, C>(
-    State(At { server, .. }): State<At<S, C>>,
-    body: Result<Form<TokenRequest>, axum::extract::rejection::FormRejection>,
-) -> Response
-where
-    S: Store + 'static,
-    C: Consent + 'static,
-{
-    let request = match body {
-        Ok(Form(request)) => request,
-        Err(rejection) => {
-            return json(
-                StatusCode::BAD_REQUEST,
-                &serde_json::json!({ "error": "invalid_request", "error_description": rejection.body_text() }),
-            );
-        }
-    };
-    let at = now();
-    match blocking(server, move |server| server.token(request, at)).await {
-        Ok(Ok(Ok(issued))) => json(StatusCode::OK, &issued),
-        Ok(Ok(Err(refusal))) => json(
-            StatusCode::from_u16(refusal.status()).unwrap_or(StatusCode::BAD_REQUEST),
-            &refusal,
-        ),
-        Ok(Err(error)) => failed(error),
-        Err(response) => *response,
-    }
-}
-
-#[derive(serde::Deserialize)]
-struct Revocation {
-    token: Option<String>,
-}
-
-async fn revoke<S, C>(
-    State(At { server, .. }): State<At<S, C>>,
-    body: Result<Form<Revocation>, axum::extract::rejection::FormRejection>,
-) -> Response
-where
-    S: Store + 'static,
-    C: Consent + 'static,
-{
-    let Ok(Form(Revocation { token: Some(token) })) = body else {
-        return json(
-            StatusCode::BAD_REQUEST,
-            &serde_json::json!({ "error": "invalid_request", "error_description": "token is required." }),
-        );
-    };
-    let at = now();
-    match blocking(server, move |server| server.revoke(&token, at)).await {
-        Ok(Ok(())) => cors(StatusCode::OK.into_response()),
-        Ok(Err(error)) => failed(error),
-        Err(response) => *response,
-    }
-}
-
-fn bearer_from(headers: &HeaderMap) -> Option<String> {
-    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
-    let (scheme, token) = raw.split_once(char::is_whitespace)?;
-    if !scheme.eq_ignore_ascii_case("bearer") {
-        return None;
-    }
-    let token = token.trim();
-    (!token.is_empty()).then(|| token.to_string())
-}
-
-async fn userinfo<S, C>(
-    State(At { server, issuer, .. }): State<At<S, C>>,
-    headers: HeaderMap,
-) -> Response
-where
-    S: Store + 'static,
-    C: Consent + 'static,
-{
-    let issuer = match address(&issuer) {
-        Ok(issuer) => issuer,
-        Err(response) => return *response,
-    };
-    let unauthorized = || {
-        let mut response = json(
-            StatusCode::UNAUTHORIZED,
-            &serde_json::json!({
-                "error": "invalid_token",
-                "error_description": "A valid Bearer token with openid scope is required."
-            }),
-        );
-        if let Ok(value) = www_authenticate(&issuer, Some("openid")).parse() {
-            response
-                .headers_mut()
-                .insert(header::WWW_AUTHENTICATE, value);
-        }
-        response
-    };
-    let Some(bearer) = bearer_from(&headers) else {
-        return unauthorized();
-    };
-    let at = now();
-    let token = match blocking(server, move |server| server.admit(&bearer, at)).await {
-        Ok(Ok(Some(token))) => token,
-        Ok(Ok(None)) => return unauthorized(),
-        Ok(Err(error)) => return failed(error),
-        Err(response) => return *response,
-    };
-    if !scope_has_openid(token.scope.as_deref()) {
-        let mut response = json(
-            StatusCode::FORBIDDEN,
-            &serde_json::json!({
-                "error": "insufficient_scope",
-                "error_description": "This token does not grant the openid scope."
-            }),
-        );
-        if let Ok(value) = insufficient_scope(&issuer, "openid").parse() {
-            response
-                .headers_mut()
-                .insert(header::WWW_AUTHENTICATE, value);
-        }
-        return response;
-    }
-    json(
-        StatusCode::OK,
-        &build_userinfo(&issuer, token.scope.as_deref()),
-    )
-}
-
-fn escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
-fn address_of(issuer: &str) -> String {
-    issuer
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .to_string()
-}
-
-/// Human-readable description of what `scope` opens.
-pub fn scope_words(scope: Option<&str>) -> String {
-    let words: Vec<&str> = scope_families(scope)
-        .into_iter()
-        .chain(scope_oidc(scope))
-        .map(family_words)
-        .filter(|text| !text.is_empty())
-        .collect();
-    match words.as_slice() {
-        [] => "nothing at your address itself".to_string(),
-        [one] => (*one).to_string(),
-        [first @ .., last] => format!("{}, and {last}", first.join(", ")),
-    }
-}
-
-fn waiting_page(issuer: &str, ask: &super::Ask) -> Response {
-    let address = escape(&address_of(issuer));
-    let client = escape(&ask.client_name);
-    let origin = escape(&redirect_origin(&ask.redirect_uri));
-    let asks_for = escape(&scope_words(ask.scope.as_deref()));
-    let lede = format!(
-        "<strong>{client}</strong> wants to connect to <strong>{address}</strong> and be \
-         sent back to <strong>{origin}</strong>. It asks to {asks_for}, for thirty days. \
-         Let it in from Proxy on your Mac or phone, or reject it there."
-    );
-    let html = page(
-        issuer,
-        "Let it in?",
-        &lede,
-        Some((ask.client_name.as_str(), ask.id.as_str())),
-    );
-    cors(
-        (
-            StatusCode::OK,
-            [(header::CACHE_CONTROL, "no-store")],
-            Html(html),
-        )
-            .into_response(),
-    )
-}
-
-const WAITING_SCRIPT: &str = r#"<script>
-(function () {
-  var note = document.getElementById("note");
-  var client = note.dataset.client;
-  var ask = new URL("ask/" + note.dataset.ask, location.href);
-  var tick = function () {
-    fetch(ask, { cache: "no-store" }).then(function (r) { return r.json(); }).then(function (answer) {
-      if (answer.status === "let_in") {
-        note.textContent = "Let in. Taking you back to " + client + "\u2026";
-        location.replace(answer.redirect);
-      } else if (answer.status === "refused") {
-        note.textContent = "Not let in. Nothing changed. Taking you back\u2026";
-        location.replace(answer.redirect);
-      } else if (answer.status === "gone") {
-        note.textContent = "This ask is no longer open. Start again from " + client + ".";
-      } else {
-        setTimeout(tick, 2000);
-      }
-    }).catch(function () { setTimeout(tick, 4000); });
-  };
-  tick();
-})();
-</script>"#;
-
-fn page(issuer: &str, title: &str, lede_html: &str, waiting: Option<(&str, &str)>) -> String {
-    let address = escape(&address_of(issuer));
-    let title = escape(title);
-    let (note, script) = match waiting {
-        Some((client_name, ask_id)) => (
-            format!(
-                r#"<p id="note" class="note" data-client="{}" data-ask="{}">Waiting for you&hellip;</p>"#,
-                escape(client_name),
-                escape(ask_id)
-            ),
-            WAITING_SCRIPT,
-        ),
-        None => (
-            r#"<p id="note" class="note">Go back to where you started and try again.</p>"#
-                .to_string(),
-            "",
-        ),
-    };
-    format!(
-        r#"<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{title} · {address}</title>
-<style>
-  :root {{ color-scheme: light dark; --ink: #18181b; --muted: #71717a; --paper: #fafafa; --line: #e4e4e7; }}
-  @media (prefers-color-scheme: dark) {{ :root {{ --ink: #fafafa; --muted: #a1a1aa; --paper: #09090b; --line: #27272a; }} }}
-  body {{ margin: 0; background: var(--paper); color: var(--ink); font: 17px/1.5 -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif; }}
-  main {{ max-width: 34rem; margin: 18vh auto 0; padding: 0 16px; }}
-  h1 {{ font-size: 1.5rem; margin: 0 0 .75rem; }}
-  p {{ margin: 0 0 1rem; }}
-  .note {{ color: var(--muted); border-top: 1px solid var(--line); padding-top: 1rem; }}
-  .address {{ color: var(--muted); font-size: .9rem; }}
-</style>
-</head>
-<body>
-<main>
-  <p class="address">{address}</p>
-  <h1>{title}</h1>
-  <p>{lede}</p>
-  {note}
-</main>
-{script}
-</body>
-</html>
-"#,
-        lede = lede_html,
-    )
 }

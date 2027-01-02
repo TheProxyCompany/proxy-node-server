@@ -4,11 +4,14 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
 use super::{git, git_bounded, git_quiet};
+
+static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub(super) struct ReferencePool {
     common_dir: PathBuf,
@@ -71,7 +74,8 @@ impl ReferencePool {
         let name = cache_dir_name(norm_url);
         let cache_dir = cache_root.join(&name);
         if !is_git_dir(&cache_dir) {
-            let tmp = cache_root.join(format!(".tmp-{}-{name}", std::process::id()));
+            let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = cache_root.join(format!(".tmp-{}-{seq}-{name}", std::process::id()));
             let _ = fs::remove_dir_all(&tmp);
             let tmp_s = tmp.to_string_lossy();
             let seeded = self.ephemeral_seeds.get(norm_url).is_some_and(|seed| {
