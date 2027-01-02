@@ -50,7 +50,7 @@ pub fn effective_attachment_extension(
     )
 }
 
-/// Store attachment bytes in content-addressed storage (enforcing `1..=20 MiB` and
+/// Store attachment bytes in content-addressed storage (enforcing `1..=50 MiB` and
 /// sniffing magic bytes when metadata is absent) and return the SHA-256 hash.
 pub fn store_attachment_bytes(
     data_dir: &Path,
