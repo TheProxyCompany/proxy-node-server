@@ -357,54 +357,90 @@ pub fn pull_router<H: PullHandler>(handler: H) -> axum::Router {
         State(handler): State<H>,
         body: axum::body::Bytes,
     ) -> Response {
-        let now_ms = handler.now_ms();
-        let mut lookup_error: Option<String> = None;
-        let (peer, request) =
-            match verify_pull_request(&body, now_ms, |id| match handler.lookup_peer_sec1(id) {
-                Ok(key) => Ok(key),
-                Err(error) => {
-                    lookup_error = Some(error.clone());
-                    Err(error)
-                }
-            }) {
-                Ok(verified) => verified,
-                Err(message) => {
-                    if let Some(error) = lookup_error {
-                        return (StatusCode::INTERNAL_SERVER_ERROR, error).into_response();
+        let verify_handler = handler.clone();
+        let verified =
+            tokio::task::spawn_blocking(move || -> Result<(DeviceId, PullRequest), Response> {
+                let now_ms = verify_handler.now_ms();
+                let mut lookup_error: Option<String> = None;
+                let (peer, request) = match verify_pull_request(&body, now_ms, |id| {
+                    match verify_handler.lookup_peer_sec1(id) {
+                        Ok(key) => Ok(key),
+                        Err(error) => {
+                            lookup_error = Some(error.clone());
+                            Err(error)
+                        }
                     }
-                    return (classify_pull_request_error(&message), message).into_response();
+                }) {
+                    Ok(verified) => verified,
+                    Err(message) => {
+                        if let Some(error) = lookup_error {
+                            return Err((StatusCode::INTERNAL_SERVER_ERROR, error).into_response());
+                        }
+                        return Err(
+                            (classify_pull_request_error(&message), message).into_response()
+                        );
+                    }
+                };
+                match verify_handler.is_peer_trusted(&peer) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Err((
+                            StatusCode::FORBIDDEN,
+                            "Pull requester is not a trusted device",
+                        )
+                            .into_response());
+                    }
+                    Err(message) => {
+                        return Err((StatusCode::INTERNAL_SERVER_ERROR, message).into_response());
+                    }
                 }
-            };
-        match handler.is_peer_trusted(&peer) {
-            Ok(true) => {}
-            Ok(false) => {
+                match verify_handler.is_coverage_primed() {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Err((
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "Origin coverage is still priming",
+                        )
+                            .into_response());
+                    }
+                    Err(message) => {
+                        return Err((StatusCode::INTERNAL_SERVER_ERROR, message).into_response());
+                    }
+                }
+                Ok((peer, request))
+            })
+            .await;
+        let (peer, request) = match verified {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(response)) => return response,
+            Err(error) => {
                 return (
-                    StatusCode::FORBIDDEN,
-                    "Pull requester is not a trusted device",
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("pull verify join error: {error}"),
                 )
                     .into_response();
             }
-            Err(message) => return (StatusCode::INTERNAL_SERVER_ERROR, message).into_response(),
-        }
-        match handler.is_coverage_primed() {
-            Ok(true) => {}
-            Ok(false) => {
-                return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "Origin coverage is still priming",
-                )
-                    .into_response();
-            }
-            Err(message) => return (StatusCode::INTERNAL_SERVER_ERROR, message).into_response(),
-        }
+        };
         let page = match handler.admit_pull_ack(&peer, &request).await {
             Ok(Some(reset)) => reset,
-            Ok(None) => match handler.serve_pull(&peer, request) {
-                Ok(page) => page,
-                Err(message) => {
-                    return (StatusCode::INTERNAL_SERVER_ERROR, message).into_response();
+            Ok(None) => {
+                let serve_handler = handler.clone();
+                match tokio::task::spawn_blocking(move || serve_handler.serve_pull(&peer, request))
+                    .await
+                {
+                    Ok(Ok(page)) => page,
+                    Ok(Err(message)) => {
+                        return (StatusCode::INTERNAL_SERVER_ERROR, message).into_response();
+                    }
+                    Err(error) => {
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("pull serve join error: {error}"),
+                        )
+                            .into_response();
+                    }
                 }
-            },
+            }
             Err(message) => return (StatusCode::INTERNAL_SERVER_ERROR, message).into_response(),
         };
         match seal_pull_page(&page, handler.identity(), handler.response_hlc()) {
