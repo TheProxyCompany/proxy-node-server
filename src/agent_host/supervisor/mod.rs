@@ -6,6 +6,7 @@
 //! fsynced `accepted` event completes `submit`.
 
 mod event_log;
+mod history_reader;
 pub mod input_state;
 mod ops_control;
 mod ops_submit;

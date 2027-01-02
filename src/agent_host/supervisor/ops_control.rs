@@ -1,5 +1,5 @@
+use super::history_reader::{HistoryRecord, read_history_event};
 use super::*;
-use std::io::BufRead;
 use std::io::BufReader;
 use std::time::Duration;
 
@@ -168,7 +168,7 @@ impl EventSubscription {
 
     pub async fn recv(&mut self) -> Result<HostEvent, HostError> {
         loop {
-            {
+            let written = {
                 let log = self.agent.log.lock().unwrap();
                 if let Some(first_mem) = log.recent.front().map(|e| e.sequence)
                     && self.after_sequence + 1 >= first_mem
@@ -181,14 +181,22 @@ impl EventSubscription {
                     self.after_sequence = found.sequence;
                     return Ok(found);
                 }
-                let mut line = String::new();
-                while self.reader.read_line(&mut line)? != 0 {
-                    let event: HostEvent = serde_json::from_str(&line)?;
-                    line.clear();
-                    if event.sequence > self.after_sequence {
-                        self.after_sequence = event.sequence;
-                        return Ok(event);
-                    }
+                log.sequence
+            };
+            // Read history without the log lock: new input needs that lock. Every
+            // record up to `written` is already complete on disk.
+            while self.after_sequence < written {
+                let Some(record) = read_history_event(&mut self.reader)? else {
+                    break;
+                };
+                let event = match record {
+                    HistoryRecord::Event(event) => event,
+                    HistoryRecord::Omitted { event, terminated } if terminated => event,
+                    HistoryRecord::Omitted { .. } | HistoryRecord::Torn => break,
+                };
+                if event.sequence > self.after_sequence {
+                    self.after_sequence = event.sequence;
+                    return Ok(event);
                 }
             }
             self.updates

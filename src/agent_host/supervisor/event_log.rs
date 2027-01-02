@@ -1,11 +1,12 @@
 use super::supervise::resolve_retryable_input_id_with_seat_state;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Seek, Write};
+use std::io::{BufReader, Seek, Write};
 use std::path::Path;
 
 use serde_json::Value;
 
+use super::history_reader::{HistoryRecord, read_history_event};
 use super::{HostError, HostEvent};
 
 pub fn host_stop_message(event: &Value) -> Option<String> {
@@ -356,13 +357,17 @@ pub(super) fn open_log(path: &Path, id: &str) -> Result<EventLog, HostError> {
 }
 
 fn repair_log_sequences(path: &Path, id: &str) -> Result<(), HostError> {
-    let raw = std::fs::read_to_string(path)?;
+    // Repair streams the log for the same reason reads do: one oversized record
+    // must not be loaded whole. An omitted record is rewritten as its placeholder.
+    let mut reader = BufReader::with_capacity(1 << 20, File::open(path)?);
     let mut repaired = Vec::new();
     let mut seq = 0u64;
     let mut creator_id: Option<String> = None;
-    for line in raw.lines() {
-        let Ok(mut event) = serde_json::from_str::<HostEvent>(line) else {
-            continue;
+    while let Some(record) = read_history_event(&mut reader)? {
+        let mut event = match record {
+            HistoryRecord::Event(event) => event,
+            HistoryRecord::Omitted { event, terminated } if terminated => event,
+            HistoryRecord::Omitted { .. } | HistoryRecord::Torn => break,
         };
         if event.agent_id != id {
             continue;
@@ -391,8 +396,7 @@ pub(super) fn read_log(
     id: &str,
     repair_incomplete_tail: bool,
 ) -> Result<EventLog, HostError> {
-    let mut reader = BufReader::new(file.try_clone()?);
-    let mut line = String::new();
+    let mut reader = BufReader::with_capacity(1 << 20, file.try_clone()?);
     let mut log = EventLog {
         file,
         sequence: 0,
@@ -421,18 +425,27 @@ pub(super) fn read_log(
         creator_id: None,
     };
     let mut valid_end = 0;
-    loop {
-        line.clear();
-        if reader.read_line(&mut line)? == 0 {
-            break;
-        }
-        if !line.ends_with('\n') {
-            if repair_incomplete_tail {
-                log.file.set_len(valid_end)?;
+    // The boot path reads history a record at a time, so a single huge tool
+    // output is skipped by its header instead of being loaded into memory.
+    while let Some(record) = read_history_event(&mut reader)? {
+        let event = match record {
+            HistoryRecord::Event(event) => event,
+            HistoryRecord::Omitted { event, terminated } => {
+                if !terminated {
+                    if repair_incomplete_tail {
+                        log.file.set_len(valid_end)?;
+                    }
+                    break;
+                }
+                event
             }
-            break;
-        }
-        let event: HostEvent = serde_json::from_str(&line)?;
+            HistoryRecord::Torn => {
+                if repair_incomplete_tail {
+                    log.file.set_len(valid_end)?;
+                }
+                break;
+            }
+        };
         if event.sequence != log.sequence + 1 || event.agent_id != id {
             return Err(HostError::Invalid(
                 "host event log sequence is corrupt".into(),
